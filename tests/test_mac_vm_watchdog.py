@@ -111,6 +111,74 @@ class RuntimeWatchdogTest(unittest.TestCase):
         self.assertEqual(watchdog.urllib.parse.parse_qs(watchdog.urllib.parse.urlparse(url).query)["group"], ["A股实盘"])
 
 
+class SyncWatchTest(unittest.TestCase):
+    """2026-11-30（用户要求）：同步断开要自动处理，报警分清“同步断了”和“同步连着但虚拟机没写日志”。"""
+
+    def setUp(self) -> None:
+        self.now = datetime(2026, 11, 29, 22, 5, tzinfo=timezone.utc)   # 北京时间 11-30 06:05
+        self.config = {"syncthing_url": "http://127.0.0.1:8384", "syncthing_api_key": "test-only",
+                       "syncthing_folder": "a-system"}
+
+    def _run(self, state, *, heartbeat, connected, restart_ok=True, notify_ok=True, ts=None):
+        ts = self.now.timestamp() if ts is None else ts
+        with patch.object(watchdog, "_heartbeat_status", return_value=heartbeat), \
+                patch.object(watchdog, "_sync_peer_connected", return_value=connected), \
+                patch.object(watchdog, "_restart_local_sync", return_value=restart_ok) as restart, \
+                patch.object(watchdog, "_notify", return_value=notify_ok) as notify, \
+                patch.object(watchdog, "_save_state"):
+            result = watchdog._check_runtime(self.config, state, self.now, ts, 3600)
+        return result, restart, notify
+
+    def test_disconnect_restarts_mac_sync_on_second_check_and_alerts_on_third(self):
+        healthy = {"status": "HEALTHY", "age_sec": 300}
+        state = {}
+        result, restart, notify = self._run(state, heartbeat=healthy, connected=False)
+        self.assertEqual((result, restart.call_count, notify.call_count), (0, 0, 0))
+        result, restart, notify = self._run(state, heartbeat=healthy, connected=False, ts=self.now.timestamp() + 300)
+        self.assertEqual((result, restart.call_count, notify.call_count), (0, 1, 0))
+        result, restart, notify = self._run(state, heartbeat=healthy, connected=False, ts=self.now.timestamp() + 600)
+        self.assertEqual(result, 1)
+        restart.assert_not_called()                                   # 15分钟内不重复重启
+        self.assertEqual(notify.call_args.args[1], "⚠️ Mac和虚拟机的同步断开")
+        self.assertIn("Mac已自动重启本机同步程序", notify.call_args.args[2])
+        self.assertIn("不影响虚拟机里的交易", notify.call_args.args[2])
+        result, restart, notify = self._run(state, heartbeat=healthy, connected=True, ts=self.now.timestamp() + 900)
+        self.assertEqual(result, 0)
+        self.assertIn("心跳已恢复", notify.call_args.args[1])
+        self.assertNotIn("sync_down_checks", state)
+
+    def test_stale_heartbeat_with_sync_down_says_sync(self):
+        state = {"sync_down_checks": 5, "last_sync_restart": self.now.timestamp() - 60}
+        result, restart, notify = self._run(state, heartbeat={"status": "STALE", "age_sec": 2040}, connected=False)
+        self.assertEqual(result, 1)
+        restart.assert_not_called()
+        self.assertIn("34分钟收不到虚拟机的日志", notify.call_args.args[2])
+        self.assertNotIn("交易程序未确认运行", notify.call_args.args[1])
+
+    def test_stale_heartbeat_with_sync_up_points_at_the_forwarder(self):
+        result, restart, notify = self._run({}, heartbeat={"status": "STALE", "age_sec": 2040}, connected=True)
+        self.assertEqual(result, 1)
+        self.assertEqual(notify.call_args.args[1], "🛑 虚拟机开着，但交易程序未确认运行")
+        self.assertIn("同步是连着的", notify.call_args.args[2])
+
+    def test_unknown_sync_keeps_the_old_message_and_does_not_restart(self):
+        state = {"sync_down_checks": 9}
+        result, restart, notify = self._run(state, heartbeat={"status": "STALE", "age_sec": 2040}, connected=None)
+        restart.assert_not_called()
+        self.assertEqual(state["sync_down_checks"], 9)
+        self.assertEqual(notify.call_args.args[1], "🛑 虚拟机开着，但交易程序未确认运行")
+
+    def test_peer_connection_is_read_from_local_api_only(self):
+        reply = io.BytesIO(json.dumps({"connections": {"WIN": {"connected": False}}}).encode())
+        with patch.object(watchdog.urllib.request, "urlopen", return_value=reply) as urlopen:
+            self.assertIs(watchdog._sync_peer_connected(self.config), False)
+        request = urlopen.call_args.args[0]
+        self.assertTrue(request.full_url.startswith("http://127.0.0.1:8384/rest/system/connections"))
+        self.assertIsNone(watchdog._sync_peer_connected({**self.config, "syncthing_url": "http://example.com:8384"}))
+        with patch.object(watchdog.urllib.request, "urlopen", side_effect=TimeoutError):
+            self.assertIsNone(watchdog._sync_peer_connected(self.config))
+
+
 class InstallerFirstCheckTest(unittest.TestCase):
     """2026-11-23：装完等哨兵第一次检查并打印结果，旧状态文件不能冒充这次的检查。"""
 

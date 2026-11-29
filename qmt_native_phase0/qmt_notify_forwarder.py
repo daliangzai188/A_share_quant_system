@@ -27,6 +27,10 @@ the trading switch (value TradeCalendar); the strategy merges the future days.
 QMT 2.1.33 stops every Python strategy while its own process holds a connection outside its
 whitelist; such a stop (in QMT's own log XtClient_YYYYMMDD.log) is pushed at once with what to do.
 
+Every 20 s it asks the local Syncthing whether it is connected to the Mac; after 1 minute disconnected it
+restarts Syncthing (or starts it when it is not running) and pushes once it is back (11-30: qn_sync_watch.py,
+docs/incident_20261130_sync_stall.md).
+
 The live copy's state (11-08: no longer in the broker's key-value store, whose calls froze QMT when
 the trade server dropped) comes as [A_SYSTEM_STATE live] lines; qn_state_sink.StateSink (same
 folder) stores it in the registry key HKCU\\Software\\A_System\\QmtNative\\StateLive and a disk copy
@@ -78,6 +82,7 @@ EXPORT_DIR = BASE / 'qmt_export'
 STATE_DIR = BASE / 'state'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import qn_state_sink  # noqa: E402
+import qn_sync_watch  # noqa: E402
 CHECKS = Path(__file__).resolve().with_name('qmt_external_checks.py')
 CHECKS_DIR = BASE / 'external_checks'
 # 2026-11-14：实盘成交汇总在 C:\A_System 里再放一份，随两端双向同步实时到 Mac（AppData 不在同步文件夹里）
@@ -90,6 +95,7 @@ BJ = dt.timezone(dt.timedelta(hours=8))
 REMIND_SECONDS = 3600
 QUIET_HOURS = ('2300', '0700')  # no repeated stall reminders at night (the first alarm still goes out)
 STALL_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'timeSensitive', 'sound': 'alarm'})
+INFO_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'passive'})
 
 
 def log(text: str) -> None:
@@ -611,6 +617,28 @@ def stall_path(title: str, body: str) -> str:
     return '/%s/%s%s' % (urllib.parse.quote(title), urllib.parse.quote(body), STALL_QUERY)
 
 
+def info_path(title: str, body: str) -> str:
+    """不响铃的通知（只进通知列表）：已经自动处理好的事，夜里不吵醒用户。"""
+    return '/%s/%s%s' % (urllib.parse.quote(title), urllib.parse.quote(body), INFO_QUERY)
+
+
+def watch_sync(state: dict, base: str, now: float, probe=None, act=None) -> str:
+    """2026-11-30（用户要求）：同步和 Mac 断开满 1 分钟就自动重启 Syncthing，做法和理由见 qn_sync_watch.py。"""
+    key = qn_sync_watch.api_key()
+    result = (probe or qn_sync_watch.probe)(key)
+
+    def default_act(kind: str) -> bool:
+        return qn_sync_watch.restart(key) if kind == 'restart' else qn_sync_watch.start(ROOT)
+
+    def push(title: str, body: str, urgent: bool) -> bool:
+        if not base:
+            log('BARK_URL missing; sync notice not sent: %s' % title)
+            return False
+        return send(base, stall_path(title, body) if urgent else info_path(title, body))
+
+    return qn_sync_watch.tick(state.setdefault('sync', {}), now, result, act or default_act, push, log, clock=bj_clock)
+
+
 def check_stall(state: dict, base: str, now: float, stall_seconds: float, stopped_at: float | None = None) -> None:
     """Push an alarm when the live copy has printed no status line for stall_seconds.
 
@@ -792,6 +820,9 @@ def main() -> None:
         if watch and time.time() - state.get('qmt_checked', 0) >= QMT_CHECK_SECONDS:
             state['qmt_checked'] = time.time()
             watch_qmt_process(state, base, time.time(), qmt_running(), (ROOT / '.manual_stop.json').is_file())
+        if watch and time.time() - state.get('sync_checked', 0) >= qn_sync_watch.CHECK_SECONDS:
+            state['sync_checked'] = time.time()
+            watch_sync(state, base, time.time())
         if watch:
             refresh_calendar(state, time.time())
             watch_client_stops(args.client_logs, args.strategy, state, base,

@@ -31,6 +31,12 @@ STATE_PATH = SUPPORT_DIR / "vm_watchdog_state.json"
 BEIJING = ZoneInfo("Asia/Shanghai")
 HEARTBEAT_FILE = "logs/qmt_notify_forwarder.log"   # 相对项目同步目录
 HEARTBEAT_STALE_SEC = 1800
+# 2026-11-30（用户要求）：同步断开要自动处理。虚拟机里的转发程序断开满1分钟就重启那边的同步程序（qn_sync_watch.py）；
+# 本哨兵每5分钟一次做备用：连续2次没连上就重启Mac自己的同步程序（15分钟内最多一次），连续3次没连上就报警，
+# 不必等心跳过期30分钟；报警写清是“同步断了”还是“同步连着但虚拟机那边没写日志”。
+SYNC_RESTART_AFTER_CHECKS = 2
+SYNC_ALERT_AFTER_CHECKS = 3
+SYNC_RESTART_GAP_SEC = 900
 
 
 def _load_json(path: Path) -> dict:
@@ -89,17 +95,67 @@ def _in_morning_recovery_window(now: datetime) -> bool:
     return now.weekday() < 5 and clock_time(7, 45) <= now.time() <= clock_time(9, 10)
 
 
+def _local_syncthing(config: dict) -> tuple[str, str]:
+    """本机Syncthing接口地址和密钥；只许本机地址，密钥不写日志。"""
+    base = str(config.get("syncthing_url", "") or "").rstrip("/")
+    parsed = urllib.parse.urlparse(base)
+    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError("未配置本机Syncthing心跳检查地址")
+    return base, str(config.get("syncthing_api_key", "") or "")
+
+
+def _sync_peer_connected(config: dict) -> bool | None:
+    """Mac上的同步程序有没有连着虚拟机；查不清返回None（不当成断开）。"""
+    try:
+        base, key = _local_syncthing(config)
+        if not key:
+            return None
+        request = urllib.request.Request(base + "/rest/system/connections", headers={"X-API-Key": key})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            payload = json.load(response)
+    except Exception:
+        return None
+    conns = payload.get("connections") if isinstance(payload, dict) else None
+    if not isinstance(conns, dict) or not conns:
+        return None
+    return any(isinstance(item, dict) and item.get("connected") for item in conns.values())
+
+
+def _restart_local_sync(config: dict) -> bool:
+    try:
+        base, key = _local_syncthing(config)
+        request = urllib.request.Request(base + "/rest/system/restart", data=b"", method="POST",
+                                         headers={"X-API-Key": key})
+        with urllib.request.urlopen(request, timeout=10):
+            return True
+    except Exception:
+        return False
+
+
+def _check_sync(config: dict, state: dict, now_ts: float) -> bool | None:
+    """记连续几次没连上；够次数就重启Mac自己的同步程序（只重启同步，不碰虚拟机和交易）。"""
+    connected = _sync_peer_connected(config)
+    if connected is None:
+        return None
+    if connected:
+        state.pop("sync_down_checks", None)
+        return True
+    checks = int(state.get("sync_down_checks", 0) or 0) + 1
+    state["sync_down_checks"] = checks
+    last = float(state.get("last_sync_restart", 0.0) or 0.0)
+    if checks >= SYNC_RESTART_AFTER_CHECKS and now_ts - last >= SYNC_RESTART_GAP_SEC:
+        state["last_sync_restart"] = now_ts
+        state["last_sync_restart_ok"] = _restart_local_sync(config)
+    return False
+
+
 def _heartbeat_status(config: dict, now_ts: float) -> dict:
     """只读本机同步索引；旧文件、断同步和无法检查都不能冒充交易程序健康。
 
     使用 local 而非 global 记录：Windows刚发布但Mac尚未收到的心跳不算验收。
     不直接读取Desktop，也不保存Windows密码或尝试绕过登录。
     """
-    base = str(config.get("syncthing_url", "") or "").rstrip("/")
-    parsed = urllib.parse.urlparse(base)
-    if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
-        raise ValueError("未配置本机Syncthing心跳检查地址")
-    key = str(config.get("syncthing_api_key", "") or "")
+    base, key = _local_syncthing(config)
     folder = str(config.get("syncthing_folder", "") or "")
     if not key or not folder:
         raise ValueError("Syncthing心跳检查配置不完整")
@@ -136,19 +192,34 @@ def _check_runtime(config: dict, state: dict, now: datetime, now_ts: float, aler
     state.update({"was_down": False, "last_seen_running": now.isoformat(timespec="seconds"),
                   "runtime_status": runtime["status"], "runtime_checked_at": now.isoformat(timespec="seconds"),
                   "heartbeat": runtime})
-    if runtime["status"] == "HEALTHY":
-        if previous in {"STALE", "UNKNOWN"}:
-            _notify(config, "✅ 交易程序心跳已恢复", "Mac独立哨兵已确认交易心跳重新更新。", critical=False)
+    sync = _check_sync(config, state, now_ts)   # 先读心跳再查同步：同一次检查里两次请求互不影响
+    sync_down = sync is False and int(state.get("sync_down_checks", 0) or 0) >= SYNC_ALERT_AFTER_CHECKS
+    if runtime["status"] == "HEALTHY" and not sync_down:
+        if previous in {"STALE", "UNKNOWN"} or state.get("sync_alerted"):
+            _notify(config, "✅ 交易程序心跳已恢复", "Mac独立哨兵已确认交易心跳重新更新、同步正常。", critical=False)
         state.pop("last_runtime_alert", None)
+        state.pop("sync_alerted", None)
         _save_state(state)
         return 0
     last_alert = float(state.get("last_runtime_alert", 0.0) or 0.0)
     if now_ts - last_alert >= alert_gap:
-        detail = (f"QMT外通知转发程序的日志已有{runtime['age_sec'] // 60}分钟没有同步到Mac。"
-                  if runtime["status"] == "STALE" else "无法读取本机同步心跳索引，交易程序状态未知。")
-        if _notify(config, "🛑 虚拟机开着，但交易程序未确认运行",
-                   detail + "请检查Windows是否停在登录界面，以及QMT、通知转发程序和同步是否运行。"):
+        age = f"{runtime['age_sec'] // 60}分钟" if runtime["status"] != "UNKNOWN" else "一段时间"
+        if sync is False:
+            restarted = "，Mac已自动重启本机同步程序" if state.get("last_sync_restart_ok") else ""
+            title = "⚠️ Mac和虚拟机的同步断开"
+            body = (f"Mac已有{age}收不到虚拟机的日志：Mac上的同步程序没连上虚拟机{restarted}。虚拟机里的转发程序会在断开"
+                    "1分钟后自动重启那边的同步程序。同步断开本身不影响虚拟机里的交易，但Mac这边确认不了交易状态；"
+                    "若迟迟不恢复，请检查虚拟机网络和Windows是否停在登录界面。")
+        else:
+            detail = (f"QMT外通知转发程序的日志已有{age}没有同步到Mac。"
+                      if runtime["status"] == "STALE" else "无法读取本机同步心跳索引，交易程序状态未知。")
+            if sync:
+                detail += "同步是连着的，说明虚拟机那边的通知转发程序没在写日志。"
+            title = "🛑 虚拟机开着，但交易程序未确认运行"
+            body = detail + "请检查Windows是否停在登录界面，以及QMT、通知转发程序和同步是否运行。"
+        if _notify(config, title, body):
             state["last_runtime_alert"] = now_ts
+            state["sync_alerted"] = sync is False
     _save_state(state)
     return 1
 
