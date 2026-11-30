@@ -128,6 +128,33 @@ class WinRegistry(object):
         return out
 
 
+def read_committed_snapshot(folder, paths):
+    """Read selected files from the latest committed disk snapshot, verifying their hashes."""
+    with open(os.path.join(folder, 'pointer.json'), encoding='utf-8') as handle:
+        mid = json.load(handle)['Pointer']
+    if not re.fullmatch('[0-9a-f]{32}', mid):
+        raise ValueError('invalid state snapshot id')
+    with open(os.path.join(folder, 'M_' + mid), 'rb') as handle:
+        packed = handle.read()
+    if hashlib.sha256(packed).hexdigest()[:32] != mid:
+        raise ValueError('state manifest checksum mismatch')
+    manifest = json.loads(zlib.decompress(base64.b64decode(packed)))
+    files = {}
+    for rel in paths:
+        entry = manifest['files'].get(rel)
+        if not entry or not entry[0]:
+            continue
+        bid, _mtime, size, _chunks = entry
+        if not re.fullmatch('[0-9a-f]{32}', bid):
+            raise ValueError('invalid state body id')
+        with open(os.path.join(folder, 'B_' + bid), 'rb') as handle:
+            data = zlib.decompress(base64.b64decode(handle.read()))
+        if len(data) != size or hashlib.sha256(data).hexdigest()[:32] != bid:
+            raise ValueError('state body checksum mismatch for %s' % rel)
+        files[rel] = data
+    return manifest['saved_at'], files
+
+
 class StateSink(object):
     def __init__(self, registry, mode='live', disk_dir=None, log=None):
         self.reg = registry

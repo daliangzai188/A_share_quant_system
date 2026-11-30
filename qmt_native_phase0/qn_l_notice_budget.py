@@ -1,0 +1,154 @@
+# -*- coding: utf-8 -*-
+"""Read-only L budget preview for the evening notification outside QMT."""
+from __future__ import annotations
+
+import csv
+import io
+import json
+import math
+import re
+
+from qn_state_sink import read_committed_snapshot
+
+DECISION = 'data/state/equity_curve_stop_decision.json'
+ACCOUNT = 'reports/execution_tracking/account_daily.csv'
+TRADES = 'reports/execution_tracking/trade_completion_summary.csv'
+POSITIONS = 'data/processed/positions.json'
+DATE_LINE = re.compile(r'^┃ 信号日：(\d{8})；操作日：(\d{8})$')
+ACE_BUY = re.compile(r'^┃ ★ 开仓计划：策略[ACE] (\d{6}\.[A-Z]{2}) ')
+
+
+def close_ace_plan(path, signal_date, buy_date):
+    """Return the close decision's ACE code, '' for no plan, or None for an unreadable plan."""
+    code = None
+    matching = final = False
+    try:
+        with path.open(encoding='utf-8', errors='replace') as handle:
+            for line in handle:
+                line = line.strip()
+                match = DATE_LINE.fullmatch(line)
+                if match:
+                    matching = match.groups() == (signal_date, buy_date)
+                    if matching:
+                        code = None
+                    final = False
+                elif matching and line.startswith('┃━━━━━━━━━━━━━━ 最终开仓计划 '):
+                    final = True
+                elif final and line.startswith('┃ ★ '):
+                    match = ACE_BUY.match(line)
+                    if match:
+                        code = match[1]
+                    elif line.startswith(('┃ ★ 明日A/C/E均无开仓计划', '┃ ★ 不开新仓：')):
+                        code = ''
+                    matching = final = False
+    except OSError:
+        return None
+    return code
+
+
+def _streak(files, buy_date, config):
+    from collections import defaultdict
+
+    import pandas as pd
+    from src.live_performance import completed_live_trades
+    from src.portfolio_ace_m import ALL_LEGS, loss_streak_multiplier
+    from src.strategy_identity import normalize_strategy_record
+
+    raw = pd.read_csv(io.BytesIO(files[TRADES]), dtype=str, keep_default_na=False, encoding='utf-8-sig')
+    if raw['trade_key'].duplicated().any() or raw.duplicated(['strategy_leg', 'ts_code', 'entry_date']).any():
+        raise ValueError('duplicate trade keys')
+    # 使用现有扣费净盈亏。连亏只看净收益正负，与执行按买入总成本作分母同号。
+    trades, _ = completed_live_trades(raw, {**config.get('analysis', {}), 'active_legs': ALL_LEGS})
+    by_trade = {(row.strategy_leg, row.ts_code, row.entry_date, row.exit_date): row.net_return
+                for row in trades.itertuples()}
+    positions = json.loads(files[POSITIONS])
+    if not isinstance(positions, list):
+        raise ValueError('invalid position ledger')
+    groups = defaultdict(list)
+    for raw_position in positions:
+        p = normalize_strategy_record(raw_position)
+        if p['strategy_leg'] in ALL_LEGS:
+            groups[p['strategy_leg'], p['ts_code'], str(p['buy_date']).replace('-', '')].append(p)
+    closed = []
+    for (leg, code, entry), parts in groups.items():
+        if any(p.get('status', '').lower() != 'closed' for p in parts):
+            continue
+        exit_day = max(str(p.get('sell_date') or '').replace('-', '')[:8] for p in parts)
+        if exit_day and exit_day < buy_date:
+            closed.append((exit_day, entry, {'L': 1, 'M': 2}.get(leg, 0), code, leg))
+    # 若持仓已平但汇总还没反映最新成交，不拿更早的两笔推算连亏状态。
+    recent = sorted(closed)[-2:]
+    return loss_streak_multiplier([by_trade[leg, code, entry, exit_day] for exit_day, entry, _, code, leg in recent])
+
+
+def _pct(number):
+    return ('%.2f' % (number * 100)).rstrip('0').rstrip('.') + '%'
+
+
+def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
+    """Show the applicable ratio and, with enough information, the close-based order budget."""
+    from src.equity_curve_stop import METHOD_ID, load_settings
+    from src.portfolio_ace_m import GATE_FULL, GATE_REDUCED, ace_limits, l_budget, l_target_pct
+
+    buy_date = str(plan['planned_buy_date'])
+    saved_at, files = read_committed_snapshot(state_dir / 'live', (DECISION, ACCOUNT, TRADES, POSITIONS))
+    close = signal_date + '1505'
+    if not close <= re.sub(r'\D', '', saved_at)[:12] < buy_date + '0920':
+        return '预计开仓比例和金额待盘前核定（收盘状态未核实）。'
+    settings = load_settings(config, state_dir)
+    allowed = True
+    if settings.enabled:
+        decision = json.loads(files[DECISION])
+        allowed = decision.get('allowed')
+        if (decision.get('signal_date') != signal_date or decision.get('action_date') != buy_date
+                or decision.get('method_id') != METHOD_ID or decision.get('ma_window') != settings.ma_window
+                or decision.get('lag_trading_days') != settings.lag_trading_days
+                or decision.get('diagnostic_dataset_reused') is True or not isinstance(allowed, bool)):
+            return '预计开仓比例和金额待盘前核定（方案甲状态未核实）。'
+        producer = decision.get('producer_identity')
+        if config['equity_curve_stop'].get('require_producer_identity') and (
+            not isinstance(producer, dict) or producer.get('signal_date') != signal_date
+            or not producer.get('source_sha256') or not producer.get('raw_inventory_sha256')
+        ):
+            return '预计开仓比例和金额待盘前核定（方案甲判定来源未核实）。'
+    gate = GATE_FULL if allowed else GATE_REDUCED
+    own = plan.get('l_allowed')
+    if not isinstance(own, bool):
+        return '预计开仓比例和金额待盘前核定（L自身状态未核实）。'
+    streak = _streak(files, buy_date, config)
+    target = l_target_pct(ace_mode=gate, l_self_allowed=own, streak_mult=streak)
+    phase = '方案甲正常期' if allowed else '方案甲停手期'
+    shrink = '，连亏降仓×%.1f' % streak if streak < 1 else ''
+    head = f'本次目标仓位{_pct(target)}（{phase}{shrink}）'
+    rows = list(csv.DictReader(io.StringIO(files.get(ACCOUNT, b'').decode('utf-8-sig'))))
+    daily = [row for row in rows if row['date'] == signal_date]
+    if held is None or len(daily) != 1:
+        return f'{head}。预估开仓金额待盘前核定（收盘账户或持仓快照未核实）。'
+    row = daily[0]
+    if not close <= re.sub(r'\D', '', row['recorded_at'])[:12] <= signal_date + '2359':
+        return f'{head}。预估开仓金额待盘前核定（收盘账户快照未核实）。'
+    total, cash, ace, m, l_value = (float(row[key]) for key in (
+        'total_asset', 'available_cash', 'ace_market_value', 'm_market_value', 'l_market_value'))
+    buffer = float(config.get('live_trade', {}).get('cash_buffer_amount', 1000))
+    legs = {p['leg'] for p in held}
+    if (total <= 0 or cash > total or not all(math.isfinite(x) and x >= 0 for x in (total, cash, ace, m, l_value, buffer))
+            or l_value or bool(m) != ('M' in legs) or bool(ace) != bool(legs & {'A', 'C', 'E', 'D'})):
+        return f'{head}。预估开仓金额待盘前核定（收盘账户与持仓需核对）。'
+
+    ace_code = close_ace_plan(log_dir / f'XtClient_FormulaOutput_{signal_date}.log', signal_date, buy_date)
+    if ace_code == plan['ts_code']:
+        return f'{head}。按收盘计划与ACE同票，预计开仓0元，盘前复核。'
+    args = dict(total_asset=total, available_cash=cash, target_pct=target, ace_value=ace, m_value=m,
+                cash_buffer=buffer)
+    reserve = ace_limits(gate, total, m, streak_mult=streak)['target_amount']
+    amount = l_budget(**args, ace_unfilled_target=reserve if ace_code else 0.0)['amount']
+    if ace_code is None:
+        after_reserve = l_budget(**args, ace_unfilled_target=reserve)['amount']
+        if abs(amount - after_reserve) >= 0.01:
+            return (f'{head}。若与ACE不同票，按收盘快照预估开仓{after_reserve / 10000:.2f}–{amount / 10000:.2f}万元'
+                    '（取决于ACE资金预留，执行前重算）。')
+    if amount <= 0:
+        return f'{head}。按收盘快照预估可用预算0元，执行前复核。'
+    condition = '若与ACE不同票，' if ace_code is None else ''
+    return (f'{head}。{condition}预估开仓约{amount / 10000:.2f}万元，占收盘总资产{_pct(amount / total)}'
+            f'（总资产{total / 10000:.2f}万元，执行前按现金、ACE预留和总仓位上限重算）。')

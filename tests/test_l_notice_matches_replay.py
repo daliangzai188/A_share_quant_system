@@ -6,10 +6,15 @@
 - 收盘和 08:50 的开仓计划推送（open_plan_notification.l_plan_notice）先看 L 持仓，写明持有哪只、哪天卖；
 - 回测（ace_m_replay.replay_ace_m_l）在同样情况下确实不买。
 """
+import base64
+import hashlib
 import importlib.util
 import json
 import tempfile
+import zlib
 from pathlib import Path
+
+import pytest
 
 from src import portfolio_ace_m as PM
 from src import strategy_l as SL
@@ -20,6 +25,8 @@ PATH = Path(__file__).resolve().parents[1] / "qmt_native_phase0" / "qmt_notify_f
 spec = importlib.util.spec_from_file_location("qmt_notify_forwarder_l_notice_test", PATH)
 F = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(F)
+from qn_l_notice_budget import ACCOUNT, DECISION, POSITIONS, TRADES
+from src.equity_curve_stop import METHOD_ID
 
 HEADER = ("trade_key,entry_date,ts_code,name,strategy_leg,signal_date,planned_exit_date,entry_filled_qty,"
           "exit_date,exit_filled_qty\n")
@@ -64,7 +71,7 @@ def test_evening_push_buys_when_nothing_blocks(monkeypatch):
     with tempfile.TemporaryDirectory() as tmp:
         title, body = _forwarder_message(monkeypatch, tmp, [C_DONE])
     assert title == "📋 明日L计划：凡拓数创"
-    assert "11-30买入" in body and "如果ACE当天计划买同一只，L不买" in body
+    assert "计划买入日11-30" in body and "如果ACE当天计划买同一只，L不买" in body
 
 
 def test_evening_push_does_not_judge_with_stale_positions(monkeypatch):
@@ -77,6 +84,93 @@ def test_evening_push_does_not_judge_with_stale_positions(monkeypatch):
 def test_evening_push_position_carried_over():
     assert F.l_exit_words("20261127", "20261130") == "原计划11-27卖出、还没卖掉（顺延）"
     assert F.l_exit_words("20261130", "20261130") == "计划11-30收盘卖出"
+
+
+def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, losing, missing_fill):
+    folder = root / 'state' / 'live'
+    folder.mkdir(parents=True)
+    decision = dict(signal_date=decision_date, action_date='20261130', allowed=allowed, method_id=METHOD_ID,
+                    ma_window=60, lag_trading_days=6)
+    pnl = '9000' if losing else '11000'
+    l_exit = '' if missing_fill else pnl
+    files = {
+        DECISION: json.dumps(decision),
+        ACCOUNT: ('date,recorded_at,total_asset,available_cash,ace_market_value,m_market_value,l_market_value\n'
+                  f'{account_date},2026-11-27 15:05:04,179039.40,{cash},0,0,0\n'),
+        TRADES: ('trade_key,entry_date,exit_date,ts_code,strategy_leg,entry_filled_qty,entry_fill_amount,'
+                 'exit_filled_qty,exit_fill_amount\n'
+                 f'a,20261126,20261127,300324.SZ,A,1000,10000,1000,{pnl}\n'
+                 f'l,20261126,20261127,300469.SZ,L,1000,10000,1000,{l_exit}\n'),
+        POSITIONS: json.dumps([
+            dict(buy_date='20261126', sell_date='20261127', ts_code=code, strategy_leg=leg, status='closed')
+            for code, leg in [('300324.SZ', 'A'), ('300469.SZ', 'L')]
+        ]),
+    }
+    entries = {}
+    for name, content in files.items():
+        data = content.encode()
+        bid = hashlib.sha256(data).hexdigest()[:32]
+        (folder / ('B_' + bid)).write_bytes(base64.b64encode(zlib.compress(data)))
+        entries[name] = [bid, 0.0, len(data), 0]
+    manifest = json.dumps({'files': entries, 'saved_at': '2026-11-27 17:54:50'}).encode()
+    packed = base64.b64encode(zlib.compress(manifest))
+    mid = hashlib.sha256(packed).hexdigest()[:32]
+    (folder / ('M_' + mid)).write_bytes(packed)
+    (folder / 'pointer.json').write_text(json.dumps({'Pointer': mid}), encoding='utf-8')
+
+
+@pytest.mark.parametrize(('allowed', 'own', 'losing', 'cash', 'ace_line', 'expected'), [
+    (False, True, False, 179039.40, '明日A/C/E均无开仓计划', ('60%', '10.74万元', '占收盘总资产60%')),
+    (True, True, False, 179039.40, '开仓计划：策略A 300324.SZ 旋极信息', ('25%', '3.03万元', '占收盘总资产16.94%')),
+    (False, True, False, 41000, '明日A/C/E均无开仓计划', ('60%', '4.00万元', '占收盘总资产22.34%')),
+    (True, False, True, 179039.40, '明日A/C/E均无开仓计划', ('4.36%', '0.78万元', '连亏降仓×0.3', '自身停手')),
+    (False, True, False, 179039.40, '开仓计划：策略A 301313.SZ 凡拓数创', ('与ACE同票', '预计开仓0元')),
+    (True, True, False, 179039.40, None, ('25%', '3.03–4.48万元', '取决于ACE资金预留')),
+    (False, True, False, 1000, '明日A/C/E均无开仓计划', ('60%', '预估可用预算0元')),
+])
+def test_close_budget_notice(monkeypatch, tmp_path, allowed, own, losing, cash, ace_line, expected):
+    title, body = _budget_message(monkeypatch, tmp_path, allowed=allowed, own=own, losing=losing, cash=cash,
+                                  ace_line=ace_line)
+    assert title == '📋 明日L计划：凡拓数创'
+    for piece in expected:
+        assert piece in body
+
+
+def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=False, cash=179039.40,
+                    ace_line=None, decision_date='20261127', account_date='20261127', corrupt=False,
+                    require_producer=False, missing_fill=False):
+    (tmp_path / 'config').mkdir()
+    config = {'equity_curve_stop': {'enabled': True, 'require_producer_identity': require_producer}}
+    (tmp_path / 'config/config.json').write_text(json.dumps(config), encoding='utf-8')
+    _write_budget_snapshot(tmp_path, allowed=allowed, decision_date=decision_date,
+                           account_date=account_date, cash=cash, losing=losing, missing_fill=missing_fill)
+    if corrupt:
+        body = next((tmp_path / 'state/live').glob('B_*'))
+        body.write_bytes(base64.b64encode(zlib.compress(b'changed')))
+    if ace_line is not None:
+        (tmp_path / 'XtClient_FormulaOutput_20261127.log').write_text(
+            '┃ 信号日：20261126；操作日：20261127\n┃━━━━━━━━━━━━━━ 最终开仓计划 ━━━━━━━━━━━━━━\n'
+            '┃ ★ 开仓计划：策略A 301313.SZ 凡拓数创\n'
+            '┃ 信号日：20261127；操作日：20261130\n┃━━━━━━━━━━━━━━ 最终开仓计划 ━━━━━━━━━━━━━━\n'
+            f'┃ ★ {ace_line}\n', encoding='utf-8')
+    monkeypatch.setattr(F, 'ROOT', tmp_path)
+    monkeypatch.setattr(F, 'STATE_DIR', tmp_path / 'state')
+    monkeypatch.setattr(F, 'LOG_MIRROR_DIR', tmp_path)
+    monkeypatch.setattr(F, 'log', lambda _message: None)
+    return _forwarder_message(monkeypatch, tmp_path, [C_DONE], plan=dict(PLAN, l_allowed=own))
+
+
+@pytest.mark.parametrize(('option', 'expected'), [
+    ({'account_date': '20261126'}, '本次目标仓位25%（方案甲正常期）。预估开仓金额待盘前核定'),
+    ({'decision_date': '20261126'}, '预计开仓比例和金额待盘前核定（方案甲状态未核实）'),
+    ({'require_producer': True}, '预计开仓比例和金额待盘前核定（方案甲判定来源未核实）'),
+    ({'corrupt': True}, '预计开仓比例和金额待盘前核定（收盘定仓数据未核实）'),
+    ({'missing_fill': True}, '预计开仓比例和金额待盘前核定（收盘定仓数据未核实）'),
+    ({'cash': 'nan'}, '预估开仓金额待盘前核定（收盘账户与持仓需核对）'),
+])
+def test_close_budget_notice_marks_missing_or_stale_inputs(monkeypatch, tmp_path, option, expected):
+    _, body = _budget_message(monkeypatch, tmp_path, **option)
+    assert expected in body and '万元' not in body
 
 
 def _notice(signal, occasion):

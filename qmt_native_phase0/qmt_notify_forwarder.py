@@ -81,6 +81,7 @@ EXPORT = re.compile(rb'\[A_SYSTEM_EXPORT (live|shadow)\] ([\x21-\x7e]+) ([0-9A-Z
 EXPORT_DIR = BASE / 'qmt_export'
 STATE_DIR = BASE / 'state'
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(ROOT))
 import qn_state_sink  # noqa: E402
 import qn_sync_watch  # noqa: E402
 CHECKS = Path(__file__).resolve().with_name('qmt_external_checks.py')
@@ -373,8 +374,8 @@ def open_positions_at_close(signal_date: str) -> list | None:
             text = (folder / 'trade_completion_summary.csv').read_text(encoding='utf-8-sig')
         except (OSError, ValueError, KeyError, TypeError):
             continue
-        if received < close:
-            return None
+        if received.tzinfo is None or received < close:
+            continue
         held = []
         for row in csv.DictReader(io.StringIO(text)):
             try:
@@ -439,13 +440,23 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
             return ('📋 %sL计划：不开新L（首选是%s的持仓）' % (label, owner),
                     '%s。但这只股票是%s的持仓，%s；L不买其他策略持有的股票，%s不买，也不递补（和回测一致）。%s' % (
                         head, owner, l_exit_words(x['exit'], buy), when, source_note))
-    own = '正常' if plan.get('l_allowed') else '自身停手（仓位×20/82.5）'
+    allowed = plan.get('l_allowed')
+    own = '待核实'
+    if isinstance(allowed, bool):
+        own = '正常' if allowed else '自身停手（仓位×20/82.5）'
+    try:
+        from qn_l_notice_budget import l_budget_text
+
+        config = json.loads((ROOT / 'config' / 'config.json').read_text(encoding='utf-8-sig'))
+        budget_text = l_budget_text(plan, signal_date, config=config, state_dir=STATE_DIR, log_dir=LOG_MIRROR_DIR, held=held)
+    except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, zlib.error) as exc:
+        log('L close budget unavailable for %s: %s' % (signal_date, exc))
+        budget_text = '预计开仓比例和金额待盘前核定（收盘定仓数据未核实）。'
     tail = ('如果ACE当天计划买同一只，L不买、不递补（08:50开仓计划推送会写明）。' if held is not None else
             '持仓数据还没更新到信号日收盘，%s买不买以开盘前持仓为准（08:50开仓计划推送会写明）。' % when)
     return ('📋 %sL计划：%s' % (label, name),
-            '%s，%s买入。L自身状态：%s。仓位在执行时定：方案甲正常期25%%、停手期60%%，'
-            '连亏2笔再×0.3，不超过账户总仓位99.5%%；09:20按涨停价-0.01预挂，开盘涨停不买、不递补，'
-            '买入后下一个交易日收盘卖出。%s%s' % (head, when, own, tail, source_note))
+            '%s，计划买入日%s。%s L自身状态：%s。09:20按涨停价-0.01预挂，开盘涨停不买、不递补，'
+            '买入后下一个交易日收盘卖出。%s%s' % (head, when, budget_text, own, tail, source_note))
 
 
 def l_push(title: str, body: str, alert: bool = False) -> bool:
