@@ -1,9 +1,13 @@
 """推送转发程序里的策略 L 晚间信号调度（qmt_native_phase0/qmt_notify_forwarder.py，2026-11-26）。"""
 import datetime as dt
 import importlib.util
+import json
+import os
 import tempfile
 import time
 from pathlib import Path
+
+import pytest
 
 PATH = Path(__file__).resolve().parents[1] / "qmt_native_phase0" / "qmt_notify_forwarder.py"
 spec = importlib.util.spec_from_file_location("qmt_notify_forwarder_l_test", PATH)
@@ -85,13 +89,14 @@ def test_missing_plan_alerts_once_each(monkeypatch):
         F.maybe_alert_l_missing(runner, dt.datetime(2026, 11, 26, 22, 59, tzinfo=BJ), DAYS, push)
         assert pushed == []                                                          # 23:00 前不提醒
         F.maybe_alert_l_missing(runner, dt.datetime(2026, 11, 26, 23, 1, tzinfo=BJ), DAYS, push)
-        assert len(pushed) == 1 and "08:20" in pushed[0][1] and pushed[0][2]
+        assert len(pushed) == 1 and "08:20" in pushed[0][1] and "东方财富" in pushed[0][1] and pushed[0][2]
         runner["l_alert_tried"] = 0
         F.maybe_alert_l_missing(runner, dt.datetime(2026, 11, 26, 23, 30, tzinfo=BJ), DAYS, push)
         assert len(pushed) == 1                                                      # 同一信号日只推一次
         runner["l_alert_tried"] = 0
         F.maybe_alert_l_missing(runner, dt.datetime(2026, 11, 27, 9, 15, tzinfo=BJ), DAYS, push)
         assert len(pushed) == 2 and "今日L不开仓" in pushed[1][0] and "甲·临时复核" in pushed[1][1]
+        assert "东方财富" in pushed[1][1]
         (Path(tmp) / "l_done_20261127.json").write_text("{}", encoding="utf-8")
         runner["l_alert_tried"] = 0
         F.maybe_alert_l_missing(runner, dt.datetime(2026, 11, 27, 23, 5, tzinfo=BJ), DAYS, push)
@@ -105,12 +110,209 @@ def test_plan_message_ready_and_empty(monkeypatch):
         monkeypatch.setattr(F, "L_PLAN_PATH", path)
         path.write_text(_json.dumps({"signals": [
             {"signal_date": "20261126", "planned_buy_date": "20261127", "status": "SIGNAL_READY", "ts_code": "300100.SZ",
-             "name": "龙一", "branch": 1, "l_allowed": False},
+             "name": "龙一", "branch": 1, "l_allowed": False, "lhb_source": "eastmoney"},
             {"signal_date": "20261125", "planned_buy_date": "20261126", "status": "NO_CANDIDATE", "ts_code": "",
              "branch": 2}]}, ensure_ascii=False), encoding="utf-8")
         title, body = F.l_plan_message("20261126", morning=False)
         assert title == "📋 明日L计划：龙一" and "300100.SZ" in body and "自身停手" in body and "不递补" in body
+        assert "本计划使用东方财富龙虎榜" in body
         title, body = F.l_plan_message("20261125", morning=True)
         assert title == "📋 今日L无计划"
         title, _ = F.l_plan_message("20261120", morning=False)
         assert "读不到" in title
+
+
+@pytest.fixture
+def l_task_paths(tmp_path, monkeypatch):
+    checks = tmp_path / "external_checks"
+    checks.mkdir()
+    signals = tmp_path / "l_signals_recent.json"
+    signals.write_text('{"signals": []}', encoding="utf-8")
+    audits = tmp_path / "l_reconciliation"
+    audits.mkdir()
+    monkeypatch.setattr(F, "CHECKS_DIR", checks)
+    monkeypatch.setattr(F, "L_PLAN_PATH", signals)
+    monkeypatch.setattr(F, "L_SIGNAL", PATH)
+    monkeypatch.setattr(F, "l_framework_on", lambda: True)
+    return checks, signals, audits
+
+
+def _write_plan(path, source="eastmoney", *, status="SIGNAL_READY", initial_source=None):
+    path.write_text(json.dumps({"signals": [{
+        "signal_date": "20261126", "planned_buy_date": "20261127",
+        "status": status, "ts_code": "300100.SZ" if status == "SIGNAL_READY" else "",
+        "lhb_source": source, "lhb_initial_source": initial_source,
+    }]}), encoding="utf-8")
+
+
+def _write_audit(audits, **result):
+    (audits / "20261126.json").write_text(json.dumps({"signal_date": "20261126", **result}), encoding="utf-8")
+
+
+def test_publishes_plan_before_starting_reconciliation_and_shares_process_slot(l_task_paths, monkeypatch):
+    checks, signals, audits = l_task_paths
+    monkeypatch.setattr(F, "l_plan_message", lambda sig, morning: ("计划", "正文"))
+    now = dt.datetime(2026, 11, 26, 17, 0, tzinfo=BJ)
+    runner, launched, pushed = {}, [], []
+    original = _Proc(None)
+
+    def popen(cmd, **kwargs):
+        launched.append(cmd[-4:])
+        return original if len(launched) == 1 else _Proc(3)
+
+    def push(title, body, alert):
+        pushed.append((title, alert))
+        return True
+
+    _write_plan(signals)
+    F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
+    F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
+    assert launched == [[str(PATH), "--signal-date", "20261126", "--write-registry"]]
+    assert not (checks / "l_done_20261126.json").is_file()
+    assert pushed == []
+
+    original.returncode = 0
+    F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
+    assert launched[-1] == ["--signal-date", "20261126", "--reconcile-only", "--write-registry"]
+    assert (checks / "l_done_20261126.json").is_file()
+    assert pushed == [("计划", False)]
+
+    _write_audit(audits, status="MATCHED", changed_candidates=False)
+    F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
+    F.maybe_run_l_signal("live", {}, now=now, days=DAYS, popen=popen, push=push)
+    assert len(launched) == 2
+    assert pushed == [("计划", False)]
+
+
+def test_pending_reconciliation_survives_restart_and_waits_twenty_minutes(l_task_paths):
+    checks, signals, audits = l_task_paths
+    now = dt.datetime(2026, 11, 27, 9, 10, tzinfo=BJ)
+    _write_plan(signals, status="NO_CANDIDATE")
+    (checks / "l_done_20261126.json").touch()
+    launched, pushed = [], []
+
+    def popen(cmd, **kwargs):
+        launched.append(cmd[-3:])
+        if len(launched) == 3:
+            _write_audit(audits, status="MATCHED", changed_candidates=False)
+            return _Proc(0)
+        return _Proc(3)
+
+    def push(title, body, alert):
+        pushed.append(title)
+        return True
+
+    def call(runner):
+        F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
+
+    runner = {}
+    call(runner)
+    call(runner)
+    call({})
+    assert launched == [["--signal-date", "20261126", "--reconcile-only"]]
+    for attempt in (2, 3):
+        then = time.time() - F.L_RETRY_SECONDS - 1
+        os.utime(checks / "l_reconciliation_20261126.log", (then, then))
+        runner = {}
+        call(runner)
+        assert len(launched) == attempt
+        call(runner)
+    call({})
+    assert len(launched) == 3 and pushed == []
+
+
+def test_due_new_signal_runs_before_older_reconciliation(l_task_paths):
+    checks, signals, _ = l_task_paths
+    _write_plan(signals)
+    (checks / "l_done_20261126.json").touch()
+    launched = []
+    F.maybe_run_l_signal("live", {}, now=dt.datetime(2026, 11, 27, 16, 30, tzinfo=BJ),
+                         days=DAYS + ["20261130"], popen=lambda cmd, **kw: launched.append(cmd[-3:]) or _Proc(3))
+    assert launched == [["--signal-date", "20261127", "--write-registry"]]
+
+
+def test_amount_only_difference_is_archived_without_another_push(l_task_paths):
+    checks, signals, audits = l_task_paths
+    _write_plan(signals)
+    (checks / "l_done_20261126.json").touch()
+    _write_audit(audits, status="MISMATCH", changed_candidates=False, public_first="300100.SZ",
+                 tushare_first="300100.SZ", plan_replaced=False)
+    now = dt.datetime(2026, 11, 26, 17, 0, tzinfo=BJ)
+    for _ in range(2):
+        F.maybe_run_l_signal("live", {}, now=now, days=DAYS,
+                             popen=lambda *a, **kw: pytest.fail("已完成审计不重复运行"),
+                             push=lambda *a: pytest.fail("候选一致不重复推送"))
+
+
+def test_changed_candidates_send_one_corrected_plan_after_restart(l_task_paths, monkeypatch):
+    checks, signals, audits = l_task_paths
+    _write_plan(signals, "tushare")
+    (checks / "l_done_20261126.json").touch()
+    _write_audit(audits, status="MISMATCH", changed_candidates=True, plan_replaced=True,
+                 public_first="300100.SZ", tushare_first="300200.SZ", tushare_count=9,
+                 tushare_candidates=[{"ts_code": "300200.SZ", "name": "龙一"}, "300300.SZ", "300400.SZ", "300500.SZ"])
+    monkeypatch.setattr(F, "l_plan_message", lambda sig, morning: ("今日L计划", "以300200.SZ为首选"))
+    now = dt.datetime(2026, 11, 27, 8, 30, tzinfo=BJ)
+    pushed = []
+
+    def push(title, body, alert):
+        pushed.append((title, body, alert))
+        return len(pushed) == 2
+
+    def call(runner):
+        F.maybe_run_l_signal("live", runner, now=now, days=DAYS,
+                             popen=lambda *a, **kw: pytest.fail("已更正计划不重跑"), push=push)
+
+    runner = {}
+    call(runner)
+    call(runner)
+    marker = checks / "l_reconciliation_notice_20261126.json"
+    assert len(pushed) == 1 and not marker.is_file()
+    runner["l_reconciliation_alert_tried"]["20261126"] -= F.L_PUSH_RETRY_SECONDS + 1
+    call(runner)
+    call({})
+    assert len(pushed) == 2 and marker.is_file()
+    assert pushed[-1][0] == "📋 L计划更新｜以Tushare为准"
+    assert "已更新正式计划" in pushed[-1][1] and "以300200.SZ为首选" in pushed[-1][1]
+    assert "共9只候选，前3名为龙一(300200.SZ)、300300.SZ、300400.SZ" in pushed[-1][1]
+    assert "300500.SZ" not in pushed[-1][1]
+
+
+def test_changed_candidates_after_cutoff_report_tushare_list_without_replacing_plan(l_task_paths, monkeypatch):
+    checks, signals, audits = l_task_paths
+    _write_plan(signals)
+    (checks / "l_done_20261126.json").touch()
+    _write_audit(audits, status="MISMATCH", changed_candidates=True, plan_replaced=False,
+                 public_first="300100.SZ", tushare_first="300200.SZ", tushare_count=2,
+                 tushare_candidates=[{"ts_code": "300200.SZ", "name": "龙一"}, {"ts_code": "300300.SZ"}])
+    monkeypatch.setattr(F, "l_plan_message", lambda *a, **kw: pytest.fail("已过截止不读取新计划"))
+    pushed = []
+    F.maybe_run_l_signal("live", {}, now=dt.datetime(2026, 11, 27, 10, 30, tzinfo=BJ),
+                        days=DAYS, popen=lambda *a, **kw: pytest.fail("已完成对账不重跑"),
+                        push=lambda title, body, alert: pushed.append(body) or True)
+    assert len(pushed) == 1 and "已过11-27开仓计划更新截止时间" in pushed[0]
+    assert "共2只候选，前2名为龙一(300200.SZ)、300300.SZ" in pushed[0]
+
+
+def test_restart_can_resume_an_interrupted_tushare_replacement(l_task_paths):
+    checks, signals, audits = l_task_paths
+    _write_plan(signals, "tushare", initial_source="eastmoney")
+    (checks / "l_done_20261126.json").touch()
+    _write_audit(audits, status="APPLYING", changed_candidates=True, plan_replaced=False,
+                 public_first="300100.SZ", tushare_first="300200.SZ")
+    launched = []
+    F.maybe_run_l_signal("live", {}, now=dt.datetime(2026, 11, 27, 8, 30, tzinfo=BJ),
+                        days=DAYS, popen=lambda cmd, **kw: launched.append(cmd[-4:]) or _Proc(3),
+                        push=lambda *a: pytest.fail("恢复完成之前不通知"))
+    assert launched == [["--signal-date", "20261126", "--reconcile-only", "--write-registry"]]
+
+
+@pytest.mark.parametrize("source,published", [(None, True), ("eastmoney", False), ("tushare", True)])
+def test_reconciliation_requires_published_fallback_plan(source, published, l_task_paths):
+    checks, signals, _ = l_task_paths
+    _write_plan(signals, source)
+    if published:
+        (checks / "l_done_20261126.json").touch()
+    F.maybe_run_l_signal("live", {}, now=dt.datetime(2026, 11, 27, 10, 0, tzinfo=BJ),
+                        days=DAYS, popen=lambda *a, **kw: pytest.fail("此计划无需对账"),
+                        push=lambda *a: True)

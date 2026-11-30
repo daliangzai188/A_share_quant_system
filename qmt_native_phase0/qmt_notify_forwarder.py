@@ -415,9 +415,11 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
             signal_date, exc))
     buy = str(plan.get('planned_buy_date', ''))
     when = '%s-%s' % (buy[4:6], buy[6:8]) if len(buy) == 8 else buy
+    source_note = ('本计划使用东方财富龙虎榜，Tushare 数据到齐后复核。'
+                   if plan.get('lhb_source') == 'eastmoney' else '')
     if str(plan.get('status', '')) != 'SIGNAL_READY' or not plan.get('ts_code'):
-        return ('📋 %sL无计划' % label, '龙虎榜信号日%s没有符合L规则的股票（分支%s），%s不开L；ACE和M照常。' % (
-            signal_date, plan.get('branch', ''), when))
+        return ('📋 %sL无计划' % label, '龙虎榜信号日%s没有符合L规则的股票（分支%s），%s不开L；ACE和M照常。%s' % (
+            signal_date, plan.get('branch', ''), when, source_note))
     code, name = str(plan.get('ts_code', '')), str(plan.get('name', ''))
     head = 'L首选%s(%s)，分支%s' % (name, code, plan.get('branch', ''))
     # 2026-11-27（用户要求通知和回测同一逻辑）：回测里持仓到卖出日收盘才释放；L 同一时间最多1只；
@@ -428,22 +430,22 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
         if own_l:
             x = own_l[0]
             return ('📋 %sL计划：不开新L（仍有L持仓）' % label,
-                    '%s。但L仍持有%s(%s)，%s；L同一时间最多1只，%s不买%s，也不递补（和回测一致）。' % (
-                        head, x['name'], x['code'], l_exit_words(x['exit'], buy), when, name))
+                    '%s。但L仍持有%s(%s)，%s；L同一时间最多1只，%s不买%s，也不递补（和回测一致）。%s' % (
+                        head, x['name'], x['code'], l_exit_words(x['exit'], buy), when, name, source_note))
         same = [x for x in held if x['code'] == code]
         if same:
             x = same[0]
             owner = 'M' if x['leg'] == 'M' else 'ACE（%s）' % x['leg']
             return ('📋 %sL计划：不开新L（首选是%s的持仓）' % (label, owner),
-                    '%s。但这只股票是%s的持仓，%s；L不买其他策略持有的股票，%s不买，也不递补（和回测一致）。' % (
-                        head, owner, l_exit_words(x['exit'], buy), when))
+                    '%s。但这只股票是%s的持仓，%s；L不买其他策略持有的股票，%s不买，也不递补（和回测一致）。%s' % (
+                        head, owner, l_exit_words(x['exit'], buy), when, source_note))
     own = '正常' if plan.get('l_allowed') else '自身停手（仓位×20/82.5）'
     tail = ('如果ACE当天计划买同一只，L不买、不递补（08:50开仓计划推送会写明）。' if held is not None else
             '持仓数据还没更新到信号日收盘，%s买不买以开盘前持仓为准（08:50开仓计划推送会写明）。' % when)
     return ('📋 %sL计划：%s' % (label, name),
             '%s，%s买入。L自身状态：%s。仓位在执行时定：方案甲正常期25%%、停手期60%%，'
             '连亏2笔再×0.3，不超过账户总仓位99.5%%；09:20按涨停价-0.01预挂，开盘涨停不买、不递补，'
-            '买入后下一个交易日收盘卖出。%s' % (head, when, own, tail))
+            '买入后下一个交易日收盘卖出。%s%s' % (head, when, own, tail, source_note))
 
 
 def l_push(title: str, body: str, alert: bool = False) -> bool:
@@ -478,11 +480,12 @@ def maybe_alert_l_missing(runner: dict, now: dt.datetime, days: list, push=None)
     log_name = 'external_checks/l_signal_%s.log' % sig
     if kind == 'late':
         title = '⚠️ 明日L计划还没生成'
-        body = ('龙虎榜数据到23:00还没取全，或L晚间信号出错（日志%s）；明早08:20会再试一次，再失败明日L不开仓。'
-                'ACE和M不受影响。' % log_name)
+        body = ('截至23:00尚未生成L计划，请查Tushare、东方财富数据和晚间任务日志（%s）。'
+                '明早08:20会再试一次，再失败明日L不开仓。ACE和M不受影响。' % log_name)
     else:
         title = '⛔ 今日L不开仓：L计划没生成'
-        body = ('信号日%s的L计划晚上和今早08:20兜底都没生成（日志%s），今日L不开仓，ACE和M照常。'
+        body = ('信号日%s的L计划晚上和今早08:20兜底都没生成。请查Tushare、东方财富数据和任务日志（%s）。'
+                '今日L不开仓，ACE和M照常。'
                 '请在Claude发送：甲·临时复核' % (sig, log_name))
     if push(title, body, True):
         CHECKS_DIR.mkdir(parents=True, exist_ok=True)
@@ -503,18 +506,106 @@ def l_signal_window(now: dt.datetime, days: list) -> str:
     return ''
 
 
+def l_published_plans(days: list, today: str) -> dict:
+    """只处理已完成发布流程的计划，包含无候选日以及已被 Tushare 更正的计划。"""
+    try:
+        payload = json.loads(L_PLAN_PATH.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return {}
+    signals = payload.get('signals', []) if isinstance(payload, dict) else payload
+    if not isinstance(signals, list):
+        return {}
+    trade_days = dict(zip(days, days[1:]))
+    eligible = {}
+    for item in signals:
+        if not isinstance(item, dict) or not item.get('lhb_source'):
+            continue
+        sig = str(item.get('signal_date', ''))
+        buy = str(item.get('planned_buy_date', ''))
+        status = item.get('status')
+        if not sig or sig > today or trade_days.get(sig) != buy:
+            continue
+        if status != 'NO_CANDIDATE' and (status != 'SIGNAL_READY' or not item.get('ts_code')):
+            continue
+        if (CHECKS_DIR / ('l_done_%s.json' % sig)).is_file():
+            eligible[sig] = item
+    return eligible
+
+
+def l_reconciliation_result(signal_date: str) -> dict:
+    path = L_PLAN_PATH.parent / 'l_reconciliation' / ('%s.json' % signal_date)
+    try:
+        result = json.loads(path.read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(result, dict) or result.get('signal_date') != signal_date:
+        return {}
+    return result if result.get('status') in ('MATCHED', 'MISMATCH') else {}
+
+
+def maybe_push_l_correction(signal_date: str, buy_date: str, today: str, result: dict, runner: dict, push) -> None:
+    marker = CHECKS_DIR / ('l_reconciliation_notice_%s.json' % signal_date)
+    if marker.is_file():
+        return
+    tried = runner.setdefault('l_reconciliation_alert_tried', {})
+    now = time.time()
+    if now - tried.get(signal_date, 0) < L_PUSH_RETRY_SECONDS:
+        return
+    tried[signal_date] = now
+    public_first = result.get('public_first') or '无候选'
+    tushare_first = result.get('tushare_first') or '无候选'
+    detail = '信号日%s，东方财富首选%s，Tushare 首选%s。' % (signal_date, public_first, tushare_first)
+    candidates = []
+    for item in (result.get('tushare_candidates') or [])[:3]:
+        if isinstance(item, dict):
+            code, name = str(item.get('ts_code') or ''), str(item.get('name') or '')
+            if code:
+                candidates.append('%s(%s)' % (name, code) if name else code)
+        elif item:
+            candidates.append(str(item))
+    total = result.get('tushare_count')
+    summary = ('Tushare 共%s只候选' % total if total is not None else 'Tushare 候选总数未记录')
+    lineup = '%s，前%s名为%s。' % (summary, len(candidates), '、'.join(candidates)) if candidates else summary + '。'
+    if result.get('plan_replaced'):
+        plan_title, plan_body = l_plan_message(signal_date, morning=(today == buy_date))
+        body = detail + lineup + '已更新正式计划。%s。%s' % (plan_title, plan_body)
+    else:
+        body = detail + lineup + '已过%s开仓计划更新截止时间，本次执行依据已发布的计划。' % _mmdd(buy_date)
+    if push('📋 L计划更新｜以Tushare为准', body, False):
+        marker.write_text(json.dumps({'signal_date': signal_date, 'at': now}), encoding='utf-8')
+        log('L correction pushed for %s (plan_replaced=%s): %s' %
+            (signal_date, bool(result.get('plan_replaced')), lineup))
+
+
+def start_l_task(runner: dict, signal_date: str, popen, *, reconcile: bool, write_registry: bool, log_path: Path) -> None:
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+    log_path.touch()  # 对账服务重启后仍能从日志时间保留重试间隔
+    mode = 'reconciliation' if reconcile else 'signal'
+    cmd = [sys.executable, str(L_SIGNAL), '--signal-date', signal_date]
+    if reconcile:
+        cmd.append('--reconcile-only')
+    if write_registry:
+        cmd.append('--write-registry')
+    with log_path.open('ab') as out:
+        runner['l_proc'] = popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT)
+    runner['l_proc_kind'], runner['l_proc_date'] = mode, signal_date
+    if not reconcile:
+        runner['l_signal_date'], runner['l_started'] = signal_date, time.time()
+    log('L %s started for %s' % (mode, signal_date))
+
+
 def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
                        popen=subprocess.Popen, push=None) -> None:
-    """在时间窗内每 20 分钟启动一次 run_strategy_l_signal.py（写注册表 LPlan），直到它返回 0（完成）；
-    完成后推送 L 计划，到点没完成推送提醒（ACE+M+L 新框架才跑，现行框架什么都不做）。"""
+    """计划生成与发布后的对账共用一个进程槽。已过执行截止的对账始终以只读模式启动。"""
     proc = runner.get('l_proc')
     now = now or dt.datetime.now(BJ)
     if proc is not None:
         if proc.poll() is None:
             return
-        code, sig = proc.returncode, runner.get('l_signal_date', '')
-        log('L signal for %s finished with exit code %s' % (sig, code))
-        if code == 0 and sig:
+        code, sig = proc.returncode, runner.pop('l_proc_date', '')
+        kind = runner.pop('l_proc_kind', 'signal')
+        log('L %s for %s finished with exit code %s' % (kind, sig, code))
+        if kind == 'signal' and code == 0 and sig:
             CHECKS_DIR.mkdir(parents=True, exist_ok=True)
             (CHECKS_DIR / ('l_done_%s.json' % sig)).write_text(json.dumps({'signal_date': sig, 'at': time.time()}),
                                                                  encoding='utf-8')
@@ -527,16 +618,31 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
     days = days if days is not None else open_dates()
     maybe_alert_l_missing(runner, now, days, push)
     sig = l_signal_window(now, days)
-    if not sig or (CHECKS_DIR / ('l_done_%s.json' % sig)).is_file():
-        return
-    if runner.get('l_signal_date') == sig and time.time() - runner.get('l_started', 0) < L_RETRY_SECONDS:
-        return
-    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
-    out = open(CHECKS_DIR / ('l_signal_%s.log' % sig), 'ab')
-    runner['l_proc'] = popen([sys.executable, str(L_SIGNAL), '--signal-date', sig, '--write-registry'], cwd=str(ROOT),
-                             stdout=out, stderr=subprocess.STDOUT)
-    runner['l_signal_date'], runner['l_started'] = sig, time.time()
-    log('L signal started for %s' % sig)
+    if sig and not (CHECKS_DIR / ('l_done_%s.json' % sig)).is_file():
+        if runner.get('l_signal_date') != sig or time.time() - runner.get('l_started', 0) >= L_RETRY_SECONDS:
+            start_l_task(runner, sig, popen, reconcile=False, write_registry=True,
+                         log_path=CHECKS_DIR / ('l_signal_%s.log' % sig))
+            return
+    today, hhmm = now.strftime('%Y%m%d'), now.strftime('%H%M')
+    plans = l_published_plans(days, today)
+    pending = []
+    for day in sorted(plans, reverse=True):
+        result = l_reconciliation_result(day)
+        if result.get('status') == 'MISMATCH' and result.get('changed_candidates'):
+            maybe_push_l_correction(day, str(plans[day]['planned_buy_date']), today, result, runner, push or l_push)
+        elif not result and 'eastmoney' in (plans[day].get('lhb_source'), plans[day].get('lhb_initial_source')):
+            pending.append(day)
+    for day in pending:
+        path = CHECKS_DIR / ('l_reconciliation_%s.log' % day)
+        try:
+            last_attempt = path.stat().st_mtime
+        except FileNotFoundError:
+            last_attempt = 0.
+        if time.time() - last_attempt >= L_RETRY_SECONDS:
+            buy_date = str(plans[day]['planned_buy_date'])
+            can_replace = today < buy_date or (today == buy_date and hhmm < '0910')
+            start_l_task(runner, day, popen, reconcile=True, write_registry=can_replace, log_path=path)
+            return
 
 
 def alive_pattern(strategy: str) -> re.Pattern:

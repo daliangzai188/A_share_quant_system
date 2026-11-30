@@ -1,7 +1,7 @@
 """策略 L 晚间信号（QMT 外运行；ACE+M+L 新框架，2026-11-26）。
 
-龙虎榜与席位只能从 Tushare 取（QMT 里没有，且 QMT 内置 Python 不能联网读写文件），所以 L 的选股在 QMT 外算：
-虚拟机上的推送转发程序 16:30 起每 20 分钟调本脚本，直到“取全”；次日 08:20 再兜底一次。规则见 docs/strategy_l.md。
+L 在 QMT 外计算。16:30 起由现有转发程序重试：东方财富完整时先生成计划，公开源不完整时用 Tushare。
+公开源计划发布后，转发程序另调本脚本复核 Tushare，同一结果不重复推送。规则见 docs/strategy_l.md。
 
 步骤：①补齐 T 日日线/每日指标（同生产第①步采集脚本）；②取 T 日龙虎榜与席位，每条公告都能对上席位才算取全；
 ③更新名称变更记录（判断历史时点 ST）；④按 src/strategy_l.py 算 T 日候选，首选即 T+1 计划；
@@ -16,9 +16,10 @@ import argparse
 import hashlib
 import json
 import math
+import os
 import subprocess
 import sys
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -28,10 +29,12 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import pandas as pd
 
+from scripts.strategy_l_eastmoney import EastmoneyLhbError, fetch_lhb
 from src.ace_m_replay import RawPrices, make_l_outcome
 from src.equity_curve_stop import allowed_flags
 from src.portfolio_ace_m import L_SELF_STOP_SCALE
-from src.rolling_signal_store import ERROR, NO_CANDIDATE, SIGNAL_READY, save_recent_signal, save_recent_signal_run
+from src.rolling_signal_store import (ERROR, NO_CANDIDATE, SIGNAL_READY, save_recent_signal, save_recent_signal_run,
+                                      signal_by_signal_date)
 from src.strategy_l import (
     A_SHARE_CODE,
     L_SHADOW_START,
@@ -46,6 +49,7 @@ from src.strategy_l import (
     l_shadow_nav,
     select_l_candidates,
 )
+from src.utils.time_utils import now_beijing
 
 RAW = PROJECT_ROOT / "data" / "raw"
 CALENDAR_PATH = RAW / "trade_calendar.csv"
@@ -141,6 +145,8 @@ def lhb_complete(top_list: pd.DataFrame, top_inst: pd.DataFrame) -> tuple[bool, 
 
     if top_list is None or top_list.empty:
         return False, "龙虎榜为空"
+    if not {"ts_code", "reason", "amount", "l_amount", "l_sell"}.issubset(top_list.columns):
+        return False, "龙虎榜缺少公告或成交额字段"
     board = canonical_board(top_list)
     if board.empty:
         return False, "龙虎榜没有可用的单日/三日公告"
@@ -173,33 +179,122 @@ def ensure_market_data(day: str) -> None:
         raise NotReady("T 日日线或每日指标还没有")
 
 
-def ensure_lhb(day: str, source) -> None:
-    tl_path, ti_path = TOP_LIST_DIR / ("%s.csv" % day), TOP_INST_DIR / ("%s.csv" % day)
-    if tl_path.exists() and ti_path.exists():
-        ok, _ = lhb_complete(read_csv(tl_path, dtype={"trade_date": str}), read_csv(ti_path, dtype={"trade_date": str, "side": str}))
-        if ok:
-            return
-    if source is None:
-        raise NotReady("本地没有完整的龙虎榜，且未允许联网采集")
+def _atomic_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(".%s.%d.tmp" % (path.name, os.getpid()))
+    try:
+        temp.write_text(content, encoding=encoding)
+        temp.replace(path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+
+
+def _save_json(path: Path, payload: dict) -> None:
+    _atomic_text(path, json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False))
+
+
+def _public_path(day: str) -> Path:
+    return RAW / "strategy_l_eastmoney" / ("%s.json" % day)
+
+
+def _public_snapshot(day: str) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    path = _public_path(day)
+    if not path.is_file():
+        return None
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("signal_date") != day:
+        raise ValueError("东方财富龙虎榜快照日期不一致")
+    return pd.DataFrame(payload["top_list"]), pd.DataFrame(payload["top_inst"])
+
+
+def _save_public_snapshot(day: str, pair: tuple[pd.DataFrame, pd.DataFrame]) -> None:
+    top_list, top_inst = pair
+    _save_json(_public_path(day), {"signal_date": day,
+                                  "top_list": json.loads(top_list.to_json(orient="records", double_precision=15)),
+                                  "top_inst": json.loads(top_inst.to_json(orient="records", double_precision=15))})
+
+
+def _lhb_paths(day: str) -> tuple[Path, Path]:
+    return TOP_LIST_DIR / ("%s.csv" % day), TOP_INST_DIR / ("%s.csv" % day)
+
+
+def _read_tushare(day: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    tl_path, ti_path = _lhb_paths(day)
+    return (read_csv(tl_path, dtype={"trade_date": str}),
+            read_csv(ti_path, dtype={"trade_date": str, "side": str}))
+
+
+def _matches_date(day: str, *tables: pd.DataFrame) -> bool:
+    return all("trade_date" in table and table["trade_date"].astype(str).eq(day).all() for table in tables)
+
+
+def _tushare_source():
+    from src.data_source import TushareDataSource
+
+    return TushareDataSource(PROJECT_ROOT / "config" / "config.json")
+
+
+def _tushare_lhb(day: str, source_factory) -> tuple[pd.DataFrame, pd.DataFrame]:
+    top_list, top_inst = _read_tushare(day)
+    ok, why = lhb_complete(top_list, top_inst)
+    if ok and _matches_date(day, top_list, top_inst):
+        return top_list, top_inst
+    if ok:
+        why = "公告或席位的交易日不符"
+    if source_factory is None:
+        raise NotReady("本地 Tushare 龙虎榜不完整：%s" % why)
+    source = source_factory()
     top_list = source.get_top_list(day)
     top_inst = source.get_top_inst(day)
     ok, why = lhb_complete(top_list, top_inst)
-    if not ok:
-        raise NotReady("龙虎榜还没出全：%s" % why)
-    TOP_LIST_DIR.mkdir(parents=True, exist_ok=True)
-    TOP_INST_DIR.mkdir(parents=True, exist_ok=True)
-    top_list.to_csv(tl_path, index=False, encoding="utf-8-sig")
-    top_inst.to_csv(ti_path, index=False, encoding="utf-8-sig")
+    if not ok or not _matches_date(day, top_list, top_inst):
+        raise NotReady("Tushare 龙虎榜还没出全：%s" % (why or "公告或席位的交易日不符"))
+    for path, table in zip(_lhb_paths(day), (top_list, top_inst)):
+        _atomic_text(path, table.to_csv(index=False), encoding="utf-8-sig")
+    return top_list, top_inst
 
 
-def refresh_namechange(source) -> None:
+def ensure_lhb(day: str, source_factory) -> tuple[str, tuple[pd.DataFrame, pd.DataFrame]]:
+    """选定同一数据源的一组完整（榜单、席位）；失败保留 Tushare 原入口。"""
+
+    # 本地已有正式源时直接用，包括对账后重新补算的情况。
+    existing = _read_tushare(day)
+    ok, _ = lhb_complete(*existing)
+    if ok and _matches_date(day, *existing):
+        return "tushare", existing
+    try:
+        public_pair = _public_snapshot(day)
+    except (OSError, ValueError, KeyError) as exc:
+        print("东方财富龙虎榜快照读不了，重新取数：%s" % exc)
+    else:
+        if public_pair is not None:
+            ok, why = lhb_complete(*public_pair)
+            if ok and _matches_date(day, *public_pair):
+                return "eastmoney", public_pair
+            print("东方财富龙虎榜快照未通过校验：%s" % (why or "公告或席位的交易日不符"))
+    if source_factory is not None:
+        try:
+            public_pair = fetch_lhb(day)
+        except EastmoneyLhbError as exc:
+            print("东方财富龙虎榜尚不可用，尝试 Tushare：%s" % exc)
+        else:
+            ok, why = lhb_complete(*public_pair)
+            if ok and _matches_date(day, *public_pair):
+                _save_public_snapshot(day, public_pair)
+                return "eastmoney", public_pair
+            print("东方财富龙虎榜不完整，尝试 Tushare：%s" % (why or "公告或席位的交易日不符"))
+    return "tushare", _tushare_lhb(day, source_factory)
+
+
+def refresh_namechange(source_factory) -> None:
     if NAMECHANGE_PATH.exists():
         age = datetime.now() - datetime.fromtimestamp(NAMECHANGE_PATH.stat().st_mtime)
-        if age < timedelta(hours=NAMECHANGE_MAX_AGE_HOURS) or source is None:
+        if age < timedelta(hours=NAMECHANGE_MAX_AGE_HOURS) or source_factory is None:
             return
-    if source is None:
+    if source_factory is None:
         raise RuntimeError("缺少名称变更记录 %s" % NAMECHANGE_PATH)
-    frame = source.get_namechange_all()
+    frame = source_factory().get_namechange_all()
     if frame is None or frame.empty or len(frame) < 1000:
         if NAMECHANGE_PATH.exists():
             return            # 取失败就沿用旧的（判断 ST 只依赖已生效的历史名称）
@@ -216,20 +311,31 @@ def load_names() -> tuple[NameHistory, dict[str, str]]:
     return load_name_history(STOCK_BASIC_PATH, NAMECHANGE_PATH)
 
 
+def _historical_lhb(day: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    official = _read_tushare(day)
+    if _public_path(day).is_file() and not (lhb_complete(*official)[0] and _matches_date(day, *official)):
+        public = _public_snapshot(day)
+        if public is not None:
+            return public
+    return official
+
+
 def board_history(days: list[str]) -> dict[str, set]:
     out = {}
     for d in days:
-        tl = read_csv(TOP_LIST_DIR / ("%s.csv" % d), dtype={"trade_date": str})
+        if _public_path(d).is_file():
+            tl, _ = _historical_lhb(d)
+        else:
+            tl = read_csv(_lhb_paths(d)[0], dtype={"trade_date": str})
         out[d] = set(canonical_board(tl)["ts_code"]) if not tl.empty else set()
     return out
 
 
 def candidates_for(day: str, days: list[str], cache: BarCache, names: NameHistory, list_dates: dict,
-                   hist: dict) -> tuple[pd.DataFrame, dict]:
+                   hist: dict, lhb: tuple[pd.DataFrame, pd.DataFrame] | None = None) -> tuple[pd.DataFrame, dict]:
     i = days.index(day)
     window = days[max(0, i - 60):i + 1]
-    tl = read_csv(TOP_LIST_DIR / ("%s.csv" % day), dtype={"trade_date": str})
-    ti = read_csv(TOP_INST_DIR / ("%s.csv" % day), dtype={"trade_date": str, "side": str})
+    tl, ti = lhb if lhb is not None else _historical_lhb(day)
     basic = read_csv(RAW / "daily_basic" / ("%s.csv" % day), dtype={"ts_code": str})
     total_share = {}
     if not basic.empty and "total_share" in basic.columns:
@@ -242,17 +348,14 @@ def candidates_for(day: str, days: list[str], cache: BarCache, names: NameHistor
     return select_l_candidates(inp)
 
 
-def update_picks_cache(days: list[str], signal_date: str, cache: BarCache, names: NameHistory, list_dates: dict) -> dict:
-    """历史首选缓存：{买入日: [按规则排好序的前3个代码]}；只补缺的日子（龙虎榜文件齐全的信号日）。"""
+def update_picks_cache(days: list[str], signal_date: str, cache: BarCache, names: NameHistory, list_dates: dict,
+                       *, current_picks: list[str]) -> dict:
+    """生成待公布的首选缓存，补齐有龙虎榜材料却没记过的历史日期。"""
 
-    picks = {}
-    if PICKS_CACHE_PATH.exists():
-        payload = json.loads(PICKS_CACHE_PATH.read_text(encoding="utf-8"))
-        if payload.get("l_version") == L_VERSION:
-            picks = dict(payload.get("picks", {}))
+    picks = _load_picks()
     start = max(L_SHADOW_START, days[0])
-    todo = [d for d in days if start <= d <= signal_date and days.index(d) >= 60
-            and (TOP_LIST_DIR / ("%s.csv" % d)).exists() and (TOP_INST_DIR / ("%s.csv" % d)).exists()]
+    todo = [d for d in days if start <= d < signal_date and days.index(d) >= 60
+            and (_public_path(d).is_file() or all(p.is_file() for p in _lhb_paths(d)))]
     hist = board_history([d for d in days if d <= signal_date and d >= days[max(0, days.index(todo[0]) - 60)]]) if todo else {}
     for d in todo:
         nxt = days[days.index(d) + 1] if days.index(d) + 1 < len(days) else ""
@@ -260,10 +363,20 @@ def update_picks_cache(days: list[str], signal_date: str, cache: BarCache, names
             continue
         out, _ = candidates_for(d, days, cache, names, list_dates, hist)
         picks[nxt] = list(out["ts_code"][:3]) if not out.empty else []
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    PICKS_CACHE_PATH.write_text(json.dumps({"l_version": L_VERSION, "picks": dict(sorted(picks.items()))},
-                                           ensure_ascii=False), encoding="utf-8")
+    picks[days[days.index(signal_date) + 1]] = current_picks
     return picks
+
+
+def _load_picks() -> dict:
+    if PICKS_CACHE_PATH.exists():
+        payload = json.loads(PICKS_CACHE_PATH.read_text(encoding="utf-8"))
+        if payload.get("l_version") == L_VERSION:
+            return dict(payload.get("picks", {}))
+    return {}
+
+
+def _save_picks(picks: dict) -> None:
+    _save_json(PICKS_CACHE_PATH, {"l_version": L_VERSION, "picks": dict(sorted(picks.items()))})
 
 
 def l_allowed_for(buy_date: str, days: list[str], picks: dict, names: NameHistory, list_dates: dict) -> tuple[bool | None, int]:
@@ -294,32 +407,106 @@ def write_registry(value: str) -> None:
         winreg.SetValueEx(key, REGISTRY_VALUE + "At", 0, winreg.REG_SZ, datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
+def _read_registry_plan() -> dict | None:
+    """恢复中断的更正时只读 LPlan；即使开盘截止已过也能核对之前是否写成功。"""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REGISTRY_KEY) as key:
+            value, _ = winreg.QueryValueEx(key, REGISTRY_VALUE)
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, str):
+        return None
+    parts = value.split("|", 3)
+    if len(parts) != 4:
+        return None
+    body, separator, _ = parts[-1].rpartition("|")
+    if not separator:
+        return None
+    try:
+        plan = json.loads(body)
+        return plan if isinstance(plan, dict) and registry_value(plan) == value else None
+    except (ValueError, KeyError):
+        return None  # 已有条目不能通过原校验，不作为已更正的证据。
+
+
+def _candidate_rows(candidates: pd.DataFrame) -> list[dict]:
+    keys = ("ts_code", "name", "branch", "rank", "amplitude", "limit_up_count_60", "board_count_60",
+            "turnover_multiple_20")
+    return [{k: (None if isinstance(v, float) and not math.isfinite(v) else v)
+             for k, v in row.items() if k in keys} for row in candidates.head(3).to_dict("records")]
+
+
+def _rank_day(day, days, cache, names, list_dates, lhb):
+    i = days.index(day)
+    hist = board_history(days[max(0, i - 60):i])
+    return candidates_for(day, days, cache, names, list_dates, hist, lhb)
+
+
+def _can_publish(day: str, buy_date: str) -> bool:
+    now = now_beijing()
+    return day <= now.strftime("%Y%m%d") and now.strftime("%Y%m%d%H%M") < buy_date + "0910"
+
+
+def _publish_plan(plan, candidates, diag, source, *, registry, initial_source=None, picks=None) -> bool:
+    signal = {**plan, "lhb_source": source, "candidates": candidates,
+              "diagnostics": {k: v for k, v in diag.items() if k != "signal_date"}}
+    if initial_source is not None:
+        signal["lhb_initial_source"] = initial_source
+    ROLLING_SIGNAL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    draft = ROLLING_SIGNAL_PATH.with_name(".%s.%d.tmp" % (ROLLING_SIGNAL_PATH.name, os.getpid()))
+    try:
+        if ROLLING_SIGNAL_PATH.exists():
+            draft.write_bytes(ROLLING_SIGNAL_PATH.read_bytes())
+        save_recent_signal(draft, signal, strategy_leg=STRATEGY_L_LEG)
+        if registry:
+            value = registry_value({**plan, "lhb_source": source})
+            if not _can_publish(plan["signal_date"], plan["planned_buy_date"]):
+                return False
+            write_registry(value)
+        if picks is not None:
+            _save_picks(picks)
+        draft.replace(ROLLING_SIGNAL_PATH)
+        return True
+    finally:
+        if draft.exists():
+            draft.unlink()
+
+
 def run(signal_date: str | None, *, fetch: bool = True, registry: bool = False) -> int:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     started = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     days = open_days()
     if signal_date is None:
-        from src.utils.time_utils import now_beijing
-
         signal_date = default_signal_date(days, now_beijing())
     if signal_date not in days or days.index(signal_date) + 1 >= len(days):
         print("L 信号：%s 不是交易日或日历不足" % signal_date)
         return EXIT_ERROR
     buy_date = days[days.index(signal_date) + 1]
-    try:
-        source = None
-        if fetch:
-            from src.data_source import TushareDataSource
+    if registry and not _can_publish(signal_date, buy_date):
+        print("L 信号 %s：当前不在允许写入该日计划的时间窗" % signal_date)
+        return EXIT_NOT_READY
+    source = None
 
-            source = TushareDataSource(PROJECT_ROOT / "config" / "config.json")
+    def get_tushare():
+        nonlocal source
+        if source is None:
+            source = _tushare_source()
+        return source
+
+    source_factory = get_tushare if fetch else None
+    try:
+        if fetch:
             ensure_market_data(signal_date)
-        ensure_lhb(signal_date, source)
-        refresh_namechange(source)
+        lhb_source, lhb = ensure_lhb(signal_date, source_factory)
+        refresh_namechange(source_factory)
         names, list_dates = load_names()
         cache = BarCache()
-        picks = update_picks_cache(days, signal_date, cache, names, list_dates)
-        hist = board_history(days[max(0, days.index(signal_date) - 60):days.index(signal_date)])
-        candidates, diag = candidates_for(signal_date, days, cache, names, list_dates, hist)
+        candidates, diag = _rank_day(signal_date, days, cache, names, list_dates, lhb)
+        picks = update_picks_cache(days, signal_date, cache, names, list_dates, current_picks=list(candidates.get("ts_code", [])[:3]))
         allowed, shadow_days = l_allowed_for(buy_date, days, picks, names, list_dates)
         if allowed is None:
             raise RuntimeError("L 影子净值只有 %d 个交易日，不足 %d 个，无法给出停手判定" % (shadow_days, MIN_SHADOW_DAYS))
@@ -331,28 +518,164 @@ def run(signal_date: str | None, *, fetch: bool = True, registry: bool = False) 
                                                  "l_version": L_VERSION, "started_at": started}, strategy_leg=STRATEGY_L_LEG)
         print("L 信号生成失败（L 次日不开仓）：%s" % exc)
         return EXIT_ERROR
-    rows = []
-    for rec in candidates.head(3).to_dict("records"):
-        rows.append({k: (None if isinstance(v, float) and not math.isfinite(v) else v) for k, v in rec.items()
-                     if k in ("ts_code", "name", "branch", "rank", "amplitude", "limit_up_count_60", "board_count_60",
-                              "turnover_multiple_20")})
+    rows = _candidate_rows(candidates)
     status = SIGNAL_READY if rows else NO_CANDIDATE
     plan = {"signal_date": signal_date, "planned_buy_date": buy_date, "strategy_leg": STRATEGY_L_LEG, "l_version": L_VERSION,
             "status": status, "ts_code": rows[0]["ts_code"] if rows else "", "name": rows[0]["name"] if rows else "",
             "branch": diag.get("branch"), "l_allowed": bool(allowed), "l_scale": 1.0 if allowed else L_SELF_STOP_SCALE,
             "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
-    signal = {**plan, "candidates": rows, "diagnostics": {k: v for k, v in diag.items() if k != "signal_date"}}
-    save_recent_signal(ROLLING_SIGNAL_PATH, signal, strategy_leg=STRATEGY_L_LEG)
+    if not _publish_plan(plan, rows, diag, lhb_source, registry=registry, picks=picks):
+        print("L 信号 %s：已过 %s 09:10，未发布开仓计划" % (signal_date, buy_date))
+        return EXIT_NOT_READY
     save_recent_signal_run(RUN_STATUS_PATH, {"signal_date": signal_date, "status": status, "candidates": len(rows),
                                              "l_version": L_VERSION, "started_at": started, "branch": diag.get("branch"),
-                                             "l_allowed": bool(allowed)}, strategy_leg=STRATEGY_L_LEG)
-    if registry:
-        write_registry(registry_value(plan))
-    print("L 信号 %s（%s 买入）：分支%s，%s；L%s" % (
-        signal_date, buy_date, diag.get("branch"),
+                                             "l_allowed": bool(allowed), "lhb_source": lhb_source}, strategy_leg=STRATEGY_L_LEG)
+    print("L 信号 %s（%s 买入，%s）：分支%s，%s；L%s" % (
+        signal_date, buy_date, "东方财富" if lhb_source == "eastmoney" else "Tushare", diag.get("branch"),
         ("首选 %s(%s)" % (plan["name"], plan["ts_code"])) if rows else "无合格股票",
         "正常仓位" if allowed else "自身停手（仓位×20/82.5）"))
     return EXIT_DONE
+
+
+def _number_key(value):
+    """两源的龙虎榜成交金额统一比较到分，空值单独保留。"""
+    if value is None or pd.isna(value):
+        return None
+    return round(float(value), 2)
+
+
+def _board_signatures(board):
+    amounts = ("amount", "l_amount", "l_buy", "l_sell", "net_amount")
+    keys = {}
+    for row in canonical_board(board).itertuples(index=False):
+        keys[row.ts_code] = (row.reason, int(row.period), *(_number_key(getattr(row, col, None)) for col in amounts))
+    return keys
+
+
+def _seat_signatures(seats, boards):
+    selected = {(code, attrs[0]) for code, attrs in boards.items()}
+    signatures = {}
+    for row in seats.itertuples(index=False):
+        if (row.ts_code, row.reason) not in selected:
+            continue
+        key = (row.reason, str(row.side), str(row.exalter).strip(), _number_key(row.buy), _number_key(row.sell))
+        signatures.setdefault(row.ts_code, Counter())[key] += 1
+    return signatures
+
+
+def _different_codes(left, right) -> list[str]:
+    return sorted(code for code in left.keys() | right.keys() if left.get(code) != right.get(code))
+
+
+def _audit_path(day: str) -> Path:
+    return OUTPUT_DIR / "l_reconciliation" / ("%s.json" % day)
+
+
+def _log_tushare_candidates(day: str, rows: list[dict], replaced: bool) -> None:
+    label = "计划已更新" if replaced else "已过计划更新时限，仅记录复核"
+    candidates = "、".join("%s(%s)" % (row["name"], row["ts_code"]) for row in rows) or "无候选"
+    print("L 龙虎榜 %s：以 Tushare 为准，%s；%s" % (day, candidates, label))
+
+
+def _matching_replacement(audit) -> dict | None:
+    plan = _read_registry_plan()
+    if (plan and plan.get("lhb_source") == "tushare" and plan.get("l_version") == L_VERSION
+            and plan.get("signal_date") == audit["signal_date"]
+            and plan.get("planned_buy_date") == audit["planned_buy_date"]
+            and plan.get("ts_code") == audit["tushare_first"]):
+        return plan
+    return None
+
+
+def _apply_tushare_plan(signal, rows, diag, *, registry, recovered=None) -> bool:
+    buy_date = signal["planned_buy_date"]
+    picks = _load_picks()
+    picks[buy_date] = [row["ts_code"] for row in rows]
+    # 该买入日的停手由六个交易日前决定，更正当日首选不会改变当日停手状态。
+    if not isinstance(signal.get("l_allowed"), bool):
+        raise ValueError("更正前缺少有效的 L 自身停手判定")
+    status = SIGNAL_READY if rows else NO_CANDIDATE
+    plan_keys = ("signal_date", "planned_buy_date", "strategy_leg", "l_version", "l_allowed", "l_scale")
+    plan = {key: signal[key] for key in plan_keys}
+    plan.update(status=status, ts_code=rows[0]["ts_code"] if rows else "", name=rows[0]["name"] if rows else "",
+                branch=diag.get("branch"), generated_at=now_beijing().strftime("%Y-%m-%d %H:%M:%S"))
+    if not recovered and (not registry or not _can_publish(signal["signal_date"], buy_date)):
+        return False
+    if recovered:
+        plan["generated_at"] = recovered["generated_at"]
+    if not _publish_plan(plan, rows, diag, "tushare", registry=not recovered, initial_source="eastmoney", picks=picks):
+        return False
+    save_recent_signal_run(RUN_STATUS_PATH, {"signal_date": signal["signal_date"], "status": status, "candidates": len(rows),
+                                             "l_version": L_VERSION, "branch": diag.get("branch"),
+                                             "l_allowed": plan["l_allowed"], "lhb_source": "tushare"},
+                           strategy_leg=STRATEGY_L_LEG)
+    return True
+
+
+def reconcile(day: str, *, fetch: bool = True, registry: bool = False) -> int:
+    """Tushare 后补对账。开盘更新时限前候选不同时，覆盖原计划；超时只保存差异。"""
+    days = open_days()
+    if day not in days or days.index(day) + 1 >= len(days):
+        print("L 对账日期不在交易日历或没有下个交易日：%s" % day)
+        return EXIT_ERROR
+    path = _audit_path(day)
+    previous = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if previous.get("status") in {"MATCHED", "MISMATCH"}:
+        return EXIT_DONE
+    signal = signal_by_signal_date(ROLLING_SIGNAL_PATH, day)
+    if (not signal or signal.get("planned_buy_date") != days[days.index(day) + 1]
+            or signal.get("l_version") != L_VERSION
+            or (signal.get("lhb_initial_source") or signal.get("lhb_source")) != "eastmoney"):
+        print("L 对账 %s：未找到已生成的东方财富计划" % day)
+        return EXIT_ERROR
+    try:
+        public = _public_snapshot(day)
+        if public is None or not lhb_complete(*public)[0] or not _matches_date(day, *public):
+            raise ValueError("原东方财富计划的龙虎榜快照不完整")
+        official = _tushare_lhb(day, _tushare_source if fetch else None)
+        names, list_dates = load_names()
+        cache = BarCache()
+        pc, _ = _rank_day(day, days, cache, names, list_dates, public)
+        tc, td = _rank_day(day, days, cache, names, list_dates, official)
+        public_codes, official_codes = list(pc.get("ts_code", [])), list(tc.get("ts_code", []))
+        original_rows = previous.get("public_candidates", [row["ts_code"] for row in signal.get("candidates", [])])
+        old_first = original_rows[0] if original_rows else ""
+        changed = public_codes != official_codes or original_rows != official_codes[:3]
+        public_boards, official_boards = _board_signatures(public[0]), _board_signatures(official[0])
+        board_diff = _different_codes(public_boards, official_boards)
+        seat_diff = _different_codes(_seat_signatures(public[1], public_boards), _seat_signatures(official[1], official_boards))
+        audit = {"signal_date": day, "planned_buy_date": signal["planned_buy_date"], "status": "APPLYING",
+                 "changed_candidates": changed, "public_first": old_first, "public_candidates": original_rows,
+                 "tushare_first": official_codes[0] if official_codes else "", "tushare_candidates": _candidate_rows(tc),
+                 "tushare_count": len(official_codes),
+                 "board_differences": board_diff, "seat_differences": seat_diff, "plan_replaced": False}
+        # 审计先记准备状态。进程在改过计划后中断，下一轮还能找回原候选并正常推更正。
+        if changed:
+            _save_json(path, audit)
+            if signal.get("lhb_source") == "tushare":
+                # 更正已发布，之前中断在审计/通知之前，不再写第二次。
+                audit["plan_replaced"] = True
+            else:
+                recovered = _matching_replacement(audit) if previous.get("status") == "APPLYING" else None
+                audit["plan_replaced"] = _apply_tushare_plan(signal, audit["tushare_candidates"], td,
+                                                            registry=registry, recovered=recovered)
+                if not audit["plan_replaced"] and _can_publish(day, signal["planned_buy_date"]):
+                    print("L 对账 %s：候选不同，仍在可更新窗口，等待转发程序写入更正计划" % day)
+                    return EXIT_NOT_READY
+        audit["status"] = "MISMATCH" if changed or board_diff or seat_diff else "MATCHED"
+        audit["reconciled_at"] = now_beijing().isoformat(timespec="seconds")
+        _save_json(path, audit)
+        if changed:
+            _log_tushare_candidates(day, audit["tushare_candidates"], audit["plan_replaced"])
+        else:
+            print("L 龙虎榜 %s：Tushare 对账完成，候选和排序一致" % day)
+        return EXIT_DONE
+    except NotReady as exc:
+        print("L 对账 %s：%s" % (day, exc))
+        return EXIT_NOT_READY
+    except Exception as exc:
+        print("L 对账 %s 失败：%s" % (day, exc))
+        return EXIT_ERROR
 
 
 def main() -> int:
@@ -360,7 +683,12 @@ def main() -> int:
     parser.add_argument("--signal-date", default=None, help="信号日 YYYYMMDD；缺省按当前北京时间推算")
     parser.add_argument("--no-fetch", action="store_true", help="不联网，只用本地已有数据")
     parser.add_argument("--write-registry", action="store_true", help="把计划写进注册表（只在虚拟机上用）")
+    parser.add_argument("--reconcile-only", action="store_true", help="对已发布的东方财富计划补做 Tushare 对账")
     args = parser.parse_args()
+    if args.reconcile_only:
+        if args.signal_date is None:
+            parser.error("--reconcile-only 需要 --signal-date")
+        return reconcile(args.signal_date, fetch=not args.no_fetch, registry=args.write_registry)
     return run(args.signal_date, fetch=not args.no_fetch, registry=args.write_registry)
 
 

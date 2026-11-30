@@ -28,6 +28,7 @@ scripts.score_limit_up_fill_probability
 scripts.send_notify
 scripts.show_trading_status
 scripts.strategy_health_monitor
+scripts.strategy_l_eastmoney
 scripts.trading_daemon
 scripts.update_equity_curve_stop
 scripts.update_execution_completion
