@@ -61,6 +61,29 @@ def _pair(code, *, amount=100.0):
     return top_list, top_inst
 
 
+def test_tushare_needs_full_seats_and_totals_allowing_cross_side_overlap():
+    board, seats = _pair("300001.SZ")
+    extra = seats.iloc[:1].assign(exalter="另一营业部", buy=3.0, sell=5.0)
+    full = pd.concat([seats, extra, extra.assign(side="1")], ignore_index=True)
+    board[["l_buy", "l_sell"]] = [9.0, 9.0]
+
+    assert S.tushare_lhb_complete(board, full) == (True, "")
+    assert S.lhb_complete(board, seats) == (True, "")
+    assert S.tushare_lhb_complete(board, seats)[0] is False
+    assert S.tushare_lhb_complete(board, full.iloc[:-1])[0] is False
+    assert S.tushare_lhb_complete(board, pd.concat([full, extra]))[0] is False
+
+
+def test_tushare_allows_shanghai_seats_to_omit_opposite_amount():
+    board, seats = _pair("603398.SH")
+    buys = pd.concat([seats.iloc[:1].assign(exalter=f"买榜席位{i}", buy=float(i), sell=float("nan")) for i in (1, 2, 3)])
+    sells = seats.iloc[1:].assign(exalter="卖榜席位", buy=float("nan"))
+    complete = pd.concat([buys, sells], ignore_index=True)
+    assert S.tushare_lhb_complete(board, complete) == (True, "")
+    complete.loc[0, "buy"] = None
+    assert S.tushare_lhb_complete(board, complete)[0] is False
+
+
 def _paths(monkeypatch, tmp_path):
     monkeypatch.setattr(S, "RAW", tmp_path / "raw")
     monkeypatch.setattr(S, "OUTPUT_DIR", tmp_path / "report")
@@ -144,6 +167,16 @@ def _reconciliation_fixture(monkeypatch, tmp_path, official):
     monkeypatch.setattr(S, "write_registry", registry.append)
     monkeypatch.setattr(S, "now_beijing", lambda: datetime(2026, 11, 26, 19))
     return day, buy_day, public_code, registry
+
+
+def test_partial_tushare_does_not_publish_or_finish_reconciliation(monkeypatch, tmp_path):
+    board, seats = _pair("300002.SZ")
+    board["l_buy"] = 9.0
+    day, _, public, registry = _reconciliation_fixture(monkeypatch, tmp_path, (board, seats))
+    assert S.reconcile(day, registry=True) == S.EXIT_NOT_READY
+    assert registry == []
+    assert S.signal_by_signal_date(S.ROLLING_SIGNAL_PATH, day)["ts_code"] == public
+    assert not S._audit_path(day).exists()
 
 
 def test_reconciliation_match_is_read_only_for_plan(monkeypatch, tmp_path):

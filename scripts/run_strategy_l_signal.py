@@ -166,6 +166,48 @@ def lhb_complete(top_list: pd.DataFrame, top_inst: pd.DataFrame) -> tuple[bool, 
     return True, ""
 
 
+def tushare_lhb_complete(top_list: pd.DataFrame, top_inst: pd.DataFrame) -> tuple[bool, str]:
+    """正式源的入选公告逐条对账。两侧有交集，同一席位的同笔金额只累计一次。"""
+    ok, reason = lhb_complete(top_list, top_inst)
+    if not ok:
+        return ok, reason
+    if "l_buy" not in top_list.columns or "exalter" not in top_inst.columns:
+        return False, "Tushare 缺少龙虎榜买入合计或营业部字段"
+    identities = ["ts_code", "reason"]
+    board = canonical_board(top_list)
+    totals = board.set_index(identities)[["l_buy", "l_sell"]]
+    seats = top_inst.merge(board[identities], on=identities)
+    seats["exalter"] = seats["exalter"].fillna("").astype(str).str.strip()
+    seats["side"] = seats["side"].astype(str)
+    shanghai = seats["ts_code"].astype(str).str.endswith(".SH")
+    for side, field in (("0", "buy"), ("1", "sell")):
+        raw = seats[field]
+        # 沪市只披露席位在该方向的金额，另一方向留空。该方向的金额缺失仍必须拒绝。
+        blank = raw.isna() | raw.astype(str).str.strip().eq("")
+        seats[field] = pd.to_numeric(raw, errors="coerce").mask(shanghai & seats["side"].ne(side) & blank, 0.0)
+    for key, group in seats.groupby(identities, sort=False):
+        code, _ = key
+        if (group["exalter"].eq("").any() or not group["side"].isin(("0", "1")).all()
+                or not group[["buy", "sell"]].ge(0).all().all()
+                or not group[["buy", "sell"]].lt(math.inf).all().all()
+                or group.duplicated(["side", "exalter", "buy", "sell"]).any()):
+            return False, "%s 的 Tushare 席位含无效或重复记录" % code
+        unique_seats = group.drop_duplicates(["exalter", "buy", "sell"])
+        for side, field in (("0", "buy"), ("1", "sell")):
+            try:
+                expected = float(totals.at[key, "l_" + field])
+            except (TypeError, ValueError):
+                return False, "%s 的 Tushare 公告买卖合计无效" % code
+            observed = math.fsum(unique_seats[field])
+            side_count = int(group["side"].eq(side).sum())
+            disclosed_count = int(unique_seats[field].gt(0).sum())
+            if (not math.isfinite(expected) or expected < 0
+                    or not math.isclose(observed, expected, rel_tol=1e-12, abs_tol=0.05)
+                    or not min(5, disclosed_count) <= side_count <= 5):
+                return False, "%s 的 Tushare %s席位与公告合计尚未对齐" % (code, "买榜" if side == "0" else "卖榜")
+    return True, ""
+
+
 def ensure_market_data(day: str) -> None:
     """T 日日线与每日指标不全就调生产第①步采集脚本补；仍不全则 NotReady。"""
 
@@ -237,7 +279,7 @@ def _tushare_source():
 
 def _tushare_lhb(day: str, source_factory) -> tuple[pd.DataFrame, pd.DataFrame]:
     top_list, top_inst = _read_tushare(day)
-    ok, why = lhb_complete(top_list, top_inst)
+    ok, why = tushare_lhb_complete(top_list, top_inst)
     if ok and _matches_date(day, top_list, top_inst):
         return top_list, top_inst
     if ok:
@@ -247,7 +289,7 @@ def _tushare_lhb(day: str, source_factory) -> tuple[pd.DataFrame, pd.DataFrame]:
     source = source_factory()
     top_list = source.get_top_list(day)
     top_inst = source.get_top_inst(day)
-    ok, why = lhb_complete(top_list, top_inst)
+    ok, why = tushare_lhb_complete(top_list, top_inst)
     if not ok or not _matches_date(day, top_list, top_inst):
         raise NotReady("Tushare 龙虎榜还没出全：%s" % (why or "公告或席位的交易日不符"))
     for path, table in zip(_lhb_paths(day), (top_list, top_inst)):
@@ -260,7 +302,7 @@ def ensure_lhb(day: str, source_factory) -> tuple[str, tuple[pd.DataFrame, pd.Da
 
     # 本地已有正式源时直接用，包括对账后重新补算的情况。
     existing = _read_tushare(day)
-    ok, _ = lhb_complete(*existing)
+    ok, _ = tushare_lhb_complete(*existing)
     if ok and _matches_date(day, *existing):
         return "tushare", existing
     try:
@@ -313,7 +355,7 @@ def load_names() -> tuple[NameHistory, dict[str, str]]:
 
 def _historical_lhb(day: str) -> tuple[pd.DataFrame, pd.DataFrame]:
     official = _read_tushare(day)
-    if _public_path(day).is_file() and not (lhb_complete(*official)[0] and _matches_date(day, *official)):
+    if _public_path(day).is_file() and not (tushare_lhb_complete(*official)[0] and _matches_date(day, *official)):
         public = _public_snapshot(day)
         if public is not None:
             return public
