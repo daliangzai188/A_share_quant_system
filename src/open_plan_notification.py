@@ -1,4 +1,4 @@
-"""开仓计划通知的只读展示：合并ACE/M（ACE+M+L新框架再加L）标题，并用既有账户快照预估M预算。"""
+"""候选统计和开仓计划通知的只读展示，包含组合标题和基于已有账户快照的预算预估。"""
 from __future__ import annotations
 
 import math
@@ -16,9 +16,19 @@ from src.portfolio_ace_m import (
     l_target_pct,
     m_budget,
     m_position_pct,
+    portfolio_framework,
     position_in_family,
 )
 from src.strategy_m import m_sort_for_config, m_version_for
+
+
+def m_close_execution_note(config: dict[str, Any] | None) -> str:
+    """收盘候选统计中的M开仓规则，按当前组合配置展示。"""
+    if not isinstance(config, dict):
+        return "M开仓规则暂无法核对，以次日正式开仓计划为准。"
+    if portfolio_framework(config) == FRAMEWORK_ACE_M_L:
+        return "M独立选股。若次日ACE有正式开仓计划或仍有持仓，M不开新仓。"
+    return "M可与ACE并行。ACE有开仓计划或持仓时，M只使用闲置资金。"
 
 
 def ace_notice_has_plan(plan: dict[str, Any], gate_mode: str) -> bool:

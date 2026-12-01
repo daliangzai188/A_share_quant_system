@@ -86,7 +86,7 @@ from src.daemon.buy import (
 from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import l_blocks_d_reason, l_plan_line
 from src.daemon.strategy_d import _strategy_d_monitor_running
-from src.open_plan_notification import ace_notice_has_plan, combined_plan_title, m_plan_notice
+from src.open_plan_notification import ace_notice_has_plan, combined_plan_title, m_close_execution_note, m_plan_notice
 
 
 # 普通开盘计划只允许在09:20竞价预挂、09:30确认以及09:30~09:35恢复宽限内
@@ -711,7 +711,7 @@ def _d_no_signal_context(signal_date: str) -> str:
 
 
 def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
-    """汇总ACDE已有产物；本函数严格只读，不改变任何策略执行结果。"""
+    """汇总已有候选产物和组合口径，只用于终端和推送展示。"""
 
     try:
         summaries = {
@@ -749,13 +749,19 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
                 if item["detail"]:
                     content += f"｜{item['detail']}"
             lines.append(f"┃ {labels[leg]}：{content}")
-        lines.append(f"┃ ⑤ M 20cm强势接力（与ACE资金分开）：{_m_close_summary(signal_date)}")
+        lines.append(f"┃ ⑤ M 20cm强势接力：{_m_close_summary(signal_date)}")
+        try:
+            config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+        except (OSError, ValueError) as exc:
+            logger().warning("收盘候选统计无法读取组合配置：%s", exc)
+            config = None
+        lines.append(f"┃ {m_close_execution_note(config)}")
         lines.append("┃━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
         logger().info("\n".join(lines))
         _push_close_candidate_summary_once(
             signal_date,
             "\n".join(line[2:] for line in lines[3:-1])
-            + "\n只读统计，不参与下单；ACE按A>C>E>D互斥，M与ACE并行（资金分开）。",
+            + "\n只读统计，不参与下单。ACE按A>C>E>D互斥。",
         )
     except Exception as exc:
         logger().warning("收盘流水线候选产物统计失败（不影响信号和下单）：%s", exc)

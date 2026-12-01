@@ -224,6 +224,26 @@ def test_original_nonholding_block_reason_is_not_lost(notices, failure, expected
     notices.sizing.assert_not_called()
 
 
+@pytest.mark.parametrize(("config", "expected"), [
+    ({"portfolio_framework": "ace_m_l"}, "M独立选股。若次日ACE有正式开仓计划或仍有持仓，M不开新仓。"),
+    ({"portfolio_framework": "ace_m"}, "M可与ACE并行。ACE有开仓计划或持仓时，M只使用闲置资金。"),
+    (None, "M开仓规则暂无法核对，以次日正式开仓计划为准。"),
+])
+def test_close_candidate_m_writing_matches_current_framework(notices, monkeypatch, config, expected):
+    config_loader = Mock(return_value=config) if config is not None else Mock(side_effect=FileNotFoundError)
+    monkeypatch.setattr(reports, "load_json_config", config_loader)
+    monkeypatch.setattr(reports, "_m_close_summary", lambda _day: "已计算｜候选1只｜第一名 神宇股份(300563.SZ)")
+    notices.d_decision(SIGNAL_DAY, "方案甲停手期，D本日不启动。")
+    body = notices.close_summary()
+    logged = reports.logger().info.call_args.args[0]
+    for text in (body, logged):
+        assert "⑤ M 20cm强势接力：已计算｜候选1只｜第一名 神宇股份(300563.SZ)" in text
+        assert expected in text
+        assert "与ACE资金分开" not in text
+        if config != {"portfolio_framework": "ace_m"}:
+            assert "M可与ACE并行" not in text
+
+
 @pytest.mark.parametrize("reason", [
     "方案甲停手期，D本日不启动。",
     "已有ACE持仓，D本日不启动。",
