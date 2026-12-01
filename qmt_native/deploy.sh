@@ -117,7 +117,9 @@ if [ -f "$VMDIR/A_SYSTEM_QMT_NATIVE_live.py" ]; then
   echo "回滚文件：qmt_native_phase0/rollback/A_SYSTEM_QMT_NATIVE_live_$OLD.py"
 fi
 cp inqmt/A_SYSTEM_QMT_NATIVE_live.py "$VMDIR/A_SYSTEM_QMT_NATIVE_live.py"
-rm -f inqmt/A_SYSTEM_QMT_NATIVE_shadow.py
+cmp -s inqmt/A_SYSTEM_QMT_NATIVE_live.py "$VMDIR/A_SYSTEM_QMT_NATIVE_live.py" || { echo "放进虚拟机目录的实盘文件和刚生成的不一致"; exit 1; }
+# 实盘文件含资金账号：放进虚拟机目录、核对一致后不在本仓库留副本（2026-11-27 用户同意）
+rm -f inqmt/A_SYSTEM_QMT_NATIVE_live.py inqmt/A_SYSTEM_QMT_NATIVE_shadow.py
 
 echo "== 5. 核心包提交到本仓库，发布到主仓库"
 if [ -n "$(git status --porcelain inqmt/qn_core_full.py)" ]; then
