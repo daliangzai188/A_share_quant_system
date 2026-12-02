@@ -16,7 +16,7 @@ if [ -n "$EQ_S" ] || [ -n "$EQ_L" ]; then
   echo "== eq_ace_m_l_seed $EQ_S"
 fi
 export QN_OLD_SQLITE=1
-echo "== restart";        $PY inqmt/test_restart.py qn_core_full.py 90 > "$O/restart.txt" 2>&1; grep -E "identity equal|rebuilt|persistent files" "$O/restart.txt"
+echo "== restart";        $PY inqmt/test_restart.py qn_core_full.py 90 > "$O/restart.txt" 2>&1; grep -E "identity equal|rebuilt|persistent files|^RESULT" "$O/restart.txt"
 echo "== stop threads";   $PY inqmt/test_stop_threads.py "$S" "$S" 40 45 > "$O/stop.txt" 2>&1; grep RESULT "$O/stop.txt"
 echo "== takeover";       $PY inqmt/test_takeover.py "$S" "$L" > "$O/takeover.txt" 2>&1; grep RESULT "$O/takeover.txt"
 echo "== night store";    $PY inqmt/test_night_store.py "$S" > "$O/night.txt" 2>&1; grep RESULT "$O/night.txt"

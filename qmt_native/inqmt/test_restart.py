@@ -68,6 +68,11 @@ def main():
     sizes = sorted(len(v) for v in kv.values())
     print('kv keys', len(kv), 'total chars', sum(sizes), 'largest', sizes[-3:])
     host2.stop()
+    # 2026-12-02：打出 RESULT，deploy.sh 要求回归每一节都 RESULT PASS（原来这节只打印、没人判）。
+    # 券商健康文件和委托日志是重启后照常改写的运行文件，历次回归都是这两个不同；其余持久文件必须相同。
+    runtime = set(['logs/broker_health.json', 'runtime/qmt_inner/spool/journal.sqlite3'])
+    ok = not missing and before == after and set(diff) <= runtime and len(files_before) == len(files_after)
+    print('RESULT', 'PASS' if ok else 'FAIL')
 
 if __name__ == '__main__':
     main()
