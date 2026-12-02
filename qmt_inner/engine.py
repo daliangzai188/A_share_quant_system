@@ -28,6 +28,15 @@ class PendingSubmission(Exception):
 
 ENGINE_REVISION = '20260917-order-tag-limits-v3'
 
+# 2026-12-02 (user approved): L/M buy the auction shortfall at the open price. Exchanges accept
+# orders 09:25-09:30 and match them at 09:30, so only these BUY orders may be submitted then.
+# Cancels and every other order keep the original sessions.
+PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
+
+
+def preopen_gap_fill(p):
+    return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
+
 
 def plain(value):
     if isinstance(value, dict):
@@ -413,7 +422,7 @@ class Engine:
                                 rows=[[cell(x) for x in row.tolist()] for _, row in frame.iterrows()])
         return result
 
-    def trading_time(self, cancel=False):
+    def trading_time(self, cancel=False, preopen_buy=False):
         now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
         day = now.strftime('%Y%m%d')
         # Actual exchange calendar, not a weekday approximation.
@@ -424,6 +433,8 @@ class Engine:
             raise RuntimeError('Not a verified trading day')
         t = now.strftime('%H%M%S')
         valid = ('091500' <= t < '092500' or '093000' <= t < '113000' or '130000' <= t < '150000')
+        if preopen_buy and not cancel and '092500' <= t < '093000':
+            valid = True
         if cancel and ('092000' <= t < '092500' or '145700' <= t < '150000'):
             valid = False
         if not valid:
@@ -478,7 +489,7 @@ class Engine:
                 raise RuntimeError('Idempotency conflict')
             return self.confirm_submission(tag, p)
         self.runtime_gate(p['side'])
-        day = self.trading_time()
+        day = self.trading_time(preopen_buy=preopen_gap_fill(p))
         self.verify_intent(p, day)
         price_types = {'FIXED_PRICE': 11, 'FIX_PRICE': 11, 'LATEST_PRICE': 5}
         if p['side'] not in ('BUY', 'SELL') or p['price_type'] not in price_types:
