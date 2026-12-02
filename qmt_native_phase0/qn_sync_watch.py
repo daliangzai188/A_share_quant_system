@@ -15,6 +15,10 @@ Syncthing 在 05:37 超时断开后再也没有去连 Mac（Mac 那边一次连�
 - 处理过之后连回来：推一次“同步已自动恢复”（不响铃）；没处理就自己连回来的短暂断开不推送。
 只碰同步程序：不碰 QMT、不碰交易、不改 Syncthing 的设置和设备身份。
 """
+# 2026-12-02：和同目录其它脚本一样推迟类型注解求值。虚拟机是 Python 3.11 不受影响；回归在 Mac 上用系统自带的
+# Python 3.9 跑转发程序（inqmt/test_export.py），`Path | None` 在 3.9 导入时就报错，导出测试从 11-30 起一直没跑成。
+from __future__ import annotations
+
 import json
 import os
 import subprocess
