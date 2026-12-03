@@ -97,5 +97,47 @@ class HistoryCoverageNotificationTests(unittest.TestCase):
                                 for call in get_logger.return_value.warning.call_args_list))
 
 
+class SnapshotWithOpenPositionsTests(unittest.TestCase):
+    """2026-12-03：有持仓时也更新账本、检查回撤报警；只有建基线时要求空仓。"""
+
+    POSITION = {'status': 'open', 'buy_date': '20261202', 'ts_code': '605178.SH',
+                'strategy_leg': 'C', 'signal_date': '20261201'}
+
+    def setUp(self):
+        self.cfg = {'drawdown_alert': {'enabled': True, 'threshold': -.30}}
+        self.snapshot = SimpleNamespace(
+            equity=83825.0, peak_equity=83825.0, realized_pnl=14917.0, new_trade_count=3,
+            pending_incomplete_trade_count=0, open_trade_count=1, initialized_now=False,
+            ledger_ready=True, historical_coverage_ready=True, historical_coverage_reasons=(),
+            pending_trade_keys=(), source='test',
+        )
+
+    def test_open_positions_no_longer_skip_the_ledger_and_drawdown_check(self):
+        closed = dict(self.POSITION, status='closed', ts_code='301313.SZ')
+        with patch_daemon('load_json_config', return_value=self.cfg), \
+             patch_daemon('load_positions', return_value=[self.POSITION, closed]), \
+             patch_daemon('equity_ledger_requires_bootstrap', return_value=False), \
+             patch_daemon('update_strategy_equity_ledger', return_value=self.snapshot) as update, \
+             patch_daemon('_maybe_alert_ledger_incomplete'), \
+             patch_daemon('_maybe_alert_strategy_drawdown') as drawdown, \
+             patch_daemon('logger') as get_logger:
+            daemon.snapshot_realized_strategy_equity('20261203')
+        update.assert_called_once()
+        self.assertEqual(update.call_args.kwargs['open_trade_keys'], {'20261202|605178.SH|C|20261201'})
+        drawdown.assert_called_once()
+        self.assertTrue(any('持仓中%d笔' in str(call.args[0])
+                            for call in get_logger.return_value.info.call_args_list))
+
+    def test_bootstrap_still_waits_for_a_flat_account(self):
+        with patch_daemon('load_json_config', return_value={'broker_adapter_enabled': True, 'qmt_enabled': True}), \
+             patch_daemon('load_positions', return_value=[self.POSITION]), \
+             patch_daemon('equity_ledger_requires_bootstrap', return_value=True), \
+             patch_daemon('_qmt_get') as qmt_get, \
+             patch_daemon('update_strategy_equity_ledger') as update, \
+             patch_daemon('logger'):
+            daemon.snapshot_realized_strategy_equity('20261203')
+        update.assert_not_called()
+        qmt_get.assert_not_called()
+
 if __name__ == '__main__':
     unittest.main()

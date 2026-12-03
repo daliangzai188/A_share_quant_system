@@ -14,6 +14,7 @@ from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
+from src.execution_completion_tracker import make_trade_key
 from src.strategy_equity_ledger import equity_ledger_requires_bootstrap, update_strategy_equity_ledger
 from src.daemon.common import (
     PROJECT_ROOT,
@@ -127,23 +128,28 @@ def _log_post_market_step_brief(script: str, signal_date: str) -> None:
 
 
 def snapshot_realized_strategy_equity(signal_date: str, *, allow_broker_bootstrap: bool = True) -> None:
-    """空仓时更新全策略已实现净值；详细账务逻辑位于独立模块。"""
+    """更新全策略已实现净值（只算已平仓交易），并检查回撤报警；详细账务逻辑位于独立模块。
+
+    2026-12-03起有持仓时也更新：账本只累计已平仓交易，持仓中的交易不计入，所以和空仓时口径相同。
+    以前有持仓就整天跳过，ACE、L经常连着持仓，账本和-30%回撤报警11-30到12-03一直没更新。
+    只有第一次用券商总资产建基线时必须空仓（总资产含浮动盈亏）。
+    """
     try:
         cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
         open_positions = [
             p for p in load_positions()
             if str(p.get("status", "")).lower() in {"open", "sell_pending"}
         ]
-        if open_positions:
-            logger().info(
-                "全策略净值快照：账户有 %d 个未平仓头寸，跳过（有持仓时总资产含浮动盈亏，"
-                "不符合已实现净值口径）。", len(open_positions)
-            )
-            return
 
         path = PROJECT_ROOT / "reports" / "account_risk_shadow" / "equity_ledger.json"
         bootstrap_equity: float | None = None
         if equity_ledger_requires_bootstrap(path):
+            if open_positions:
+                logger().info(
+                    "全策略净值账本尚未建立：账户有 %d 个未平仓头寸，等空仓时再用券商总资产建基线"
+                    "（有持仓时总资产含浮动盈亏）。", len(open_positions)
+                )
+                return
             if not allow_broker_bootstrap:
                 logger().warning("离线净值检查：原账本未初始化，保持未就绪；不查询券商、不新建资金基线。")
                 return
@@ -166,6 +172,10 @@ def snapshot_realized_strategy_equity(signal_date: str, *, allow_broker_bootstra
             signal_date=signal_date,
             config=cfg,
             bootstrap_equity=bootstrap_equity,
+            open_trade_keys={
+                make_trade_key(p.get("buy_date"), p.get("ts_code"), p.get("strategy_leg"), p.get("signal_date"))
+                for p in open_positions
+            },
         )
         drawdown = (
             snapshot.equity / snapshot.peak_equity - 1.0
@@ -177,12 +187,13 @@ def snapshot_realized_strategy_equity(signal_date: str, *, allow_broker_bootstra
         else:
             logger().info(
                 "全策略净值账本：净值%.2f元，峰值%.2f元，已实现盈亏%.2f元，"
-                "新增完整交易%d笔，待补全%d笔，回撤%.2f%%。",
+                "新增完整交易%d笔，待补全%d笔，持仓中%d笔（平仓后计入），回撤%.2f%%。",
                 snapshot.equity,
                 snapshot.peak_equity,
                 snapshot.realized_pnl,
                 snapshot.new_trade_count,
                 snapshot.pending_incomplete_trade_count,
+                int(getattr(snapshot, "open_trade_count", 0) or 0),
                 drawdown * 100,
             )
         if snapshot.initialized_now:

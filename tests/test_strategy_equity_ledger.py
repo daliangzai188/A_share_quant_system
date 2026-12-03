@@ -374,5 +374,75 @@ class RecomputedLedgerTests(unittest.TestCase):
         self.assertEqual(self.state.read_bytes(), original)
 
 
+class OpenPositionLedgerTests(unittest.TestCase):
+    """2026-12-03：有持仓时账本也要更新；持仓中的交易不算缺成交，过了卖出日还缺才算。"""
+
+    CONFIG = RecomputedLedgerTests.CONFIG
+    HELD = "20261202|605178.SH|C|20261201"
+    DONE = "20261201|301313.SZ|L|20261130"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.state = root / "ledger.json"
+        self.summary = root / "summary.csv"
+        self.state.write_text(json.dumps({
+            "schema_version": 2, "baseline_equity": 270_000.0, "last_equity": 270_000.0,
+            "peak_equity": 270_000.0, "realized_pnl": 0.0, "processed_trade_keys": [],
+        }), encoding="utf-8")
+
+    def _rows(self, *, held_planned_exit: str = "20261204") -> list[dict]:
+        done = _row(self.DONE, "L", "20261201", "20261202", 88.86, 95.27, 1200)
+        held = _row(self.HELD, "C", "20261202", "", 59.17, 0.0, 600)
+        held.update(exit_filled_qty=0, exit_fill_amount=0.0)
+        done["planned_exit_date"], held["planned_exit_date"] = "20261202", held_planned_exit
+        return [done, held]
+
+    def _update(self, signal_date: str, open_keys=()):
+        return update_strategy_equity_ledger(
+            state_path=self.state, completion_summary_path=self.summary,
+            signal_date=signal_date, config=self.CONFIG, open_trade_keys=open_keys,
+        )
+
+    def test_held_trade_is_not_pending_and_closed_trades_still_count(self) -> None:
+        pd.DataFrame(self._rows(held_planned_exit="20261201")).to_csv(self.summary, index=False)
+        result = self._update("20261203", open_keys={self.HELD})
+        self.assertTrue(result.ledger_ready)
+        self.assertEqual(result.pending_incomplete_trade_count, 0)
+        self.assertEqual(result.open_trade_keys, (self.HELD,))
+        self.assertEqual(result.open_trade_count, 1)
+        self.assertAlmostEqual(result.equity, 270_000.0 + _net(88.86, 95.27, 1200), places=2)
+        payload = json.loads(self.state.read_text(encoding="utf-8"))
+        self.assertEqual(payload["open_trade_keys"], [self.HELD])
+
+    def test_not_yet_due_trade_is_held_then_pending_after_planned_exit(self) -> None:
+        # 卖出当天成交汇总可能晚一点才补全：系统持仓已关、计划卖出日是今天，不算缺成交。
+        pd.DataFrame(self._rows()).to_csv(self.summary, index=False)
+        on_exit_day = self._update("20261204")
+        self.assertTrue(on_exit_day.ledger_ready)
+        self.assertEqual(on_exit_day.open_trade_keys, (self.HELD,))
+        after = self._update("20261207")
+        self.assertFalse(after.ledger_ready)
+        self.assertEqual(after.pending_trade_keys, (self.HELD,))
+        self.assertEqual(after.open_trade_keys, ())
+
+    def test_missing_planned_exit_date_is_pending_not_held(self) -> None:
+        rows = self._rows()
+        rows[1]["planned_exit_date"] = ""
+        pd.DataFrame(rows).to_csv(self.summary, index=False)
+        result = self._update("20261203")
+        self.assertFalse(result.ledger_ready)
+        self.assertEqual(result.pending_trade_keys, (self.HELD,))
+
+    def test_held_trade_row_that_disappears_blocks_the_ledger(self) -> None:
+        pd.DataFrame(self._rows()).to_csv(self.summary, index=False)
+        self._update("20261203", open_keys={self.HELD})
+        pd.DataFrame(self._rows()[:1]).to_csv(self.summary, index=False)
+        lost = self._update("20261204")
+        self.assertFalse(lost.ledger_ready)
+        self.assertFalse(lost.historical_coverage_ready)
+        self.assertEqual(lost.missing_previously_observed_trade_keys, (self.HELD,))
+
 if __name__ == "__main__":
     unittest.main()

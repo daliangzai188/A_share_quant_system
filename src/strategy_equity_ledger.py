@@ -10,6 +10,11 @@
 - 已入账交易的卖出价事后更正（人工核验券商成交）永远进不了账本。
 整体重算让交易编号、腿名和更正都不再影响结果；基线日之后任何一笔交易缺成交，
 账本即为未就绪（fail-closed），并列出缺哪几笔。
+
+持仓中的交易（2026-12-03起）：账户有持仓时照常按已平仓交易重算，不再整天跳过——ACE、L经常连着
+持仓，以前账本和回撤报警只在空仓日更新，11-30到12-03一直没更新。系统持仓里还拿着的交易，以及
+还没过计划卖出日的交易（卖出当天成交汇总可能晚一点才补全）记为“持仓中”：不计入净值、不算缺成交，
+平仓后整体重算时自然计入；过了计划卖出日、系统也不再持有却还缺成交的，照旧算待补全、账本未就绪。
 """
 from __future__ import annotations
 
@@ -18,7 +23,7 @@ import json
 from pathlib import Path
 import re
 import threading
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 import pandas as pd
 
@@ -48,6 +53,11 @@ class StrategyEquitySnapshot:
     historical_coverage_reasons: tuple[str, ...] = field(default_factory=tuple)
     missing_previously_included_trade_keys: tuple[str, ...] = field(default_factory=tuple)
     missing_previously_observed_trade_keys: tuple[str, ...] = field(default_factory=tuple)
+    open_trade_keys: tuple[str, ...] = field(default_factory=tuple)
+
+    @property
+    def open_trade_count(self) -> int:
+        return len(self.open_trade_keys)
 
 
 def load_equity_ledger(path: Path) -> dict[str, Any]:
@@ -175,6 +185,28 @@ def _trade_identity(key: str) -> str:
     return "|".join(parts)
 
 
+def _open_trade_keys(
+    scoped: pd.DataFrame,
+    incomplete_keys: set[str],
+    open_trade_keys: Iterable[str],
+    signal_date: str,
+) -> list[str]:
+    """没平完的交易里哪些仍在持仓：系统持仓里还拿着，或还没过计划卖出日。
+
+    计划卖出日缺失或格式不对的不算（宁可报待补全，也不把缺成交当成持仓）。
+    """
+
+    held = {_trade_identity(str(key)) for key in open_trade_keys or ()}
+    today = _date8(signal_date)
+    not_due: set[str] = set()
+    if today and not scoped.empty and "planned_exit_date" in scoped.columns:
+        for key, planned in zip(scoped["trade_key"].astype(str), scoped["planned_exit_date"]):
+            planned_date = _date8(planned)
+            if planned_date and planned_date >= today:
+                not_due.add(key)
+    return sorted(key for key in incomplete_keys if _trade_identity(key) in held or key in not_due)
+
+
 def update_strategy_equity_ledger(
     *,
     state_path: Path,
@@ -182,8 +214,13 @@ def update_strategy_equity_ledger(
     signal_date: str,
     config: Mapping[str, Any],
     bootstrap_equity: float | None = None,
+    open_trade_keys: Iterable[str] = (),
 ) -> StrategyEquitySnapshot:
-    """建立、迁移或整体重算策略净值；基线日后任何交易缺成交都使账本fail-closed。"""
+    """建立、迁移或整体重算策略净值；基线日后任何交易缺成交都使账本fail-closed。
+
+    open_trade_keys：系统持仓里还拿着的交易编号（同成交汇总的trade_key）；这些交易和还没过计划卖出日的
+    交易记为持仓中，不计入净值、不算待补全。
+    """
 
     filled = _load_filled_trades(completion_summary_path)
     report_config = _report_config(config)
@@ -194,6 +231,7 @@ def update_strategy_equity_ledger(
             str(key) for key in (
                 list(state.get("pending_incomplete_trade_keys", []) or [])
                 + list(state.get("missing_previously_observed_trade_keys", []) or [])
+                + list(state.get("open_trade_keys", []) or [])
             )
         }
         version = int(state.get("schema_version", 0) or 0)
@@ -237,7 +275,9 @@ def update_strategy_equity_ledger(
             complete, _quality = completed_live_trades(scoped, all_legs_config)
         scoped_keys = set(scoped.get("trade_key", pd.Series(dtype=str)).astype(str))
         complete_keys = set(complete.get("trade_key", pd.Series(dtype=str)).astype(str))
-        pending_keys = sorted(scoped_keys - complete_keys)
+        incomplete_keys = scoped_keys - complete_keys
+        holding_keys = _open_trade_keys(scoped, incomplete_keys, open_trade_keys, signal_date)
+        pending_keys = sorted(incomplete_keys - set(holding_keys))
         completed_identities = {_trade_identity(key) for key in complete_keys}
         if version in LEGACY_SCHEMA_VERSIONS:
             # v2的基线前交易已含在基线中；只核查其基线后已入账成交。
@@ -276,6 +316,7 @@ def update_strategy_equity_ledger(
                 missing_previously_observed_trade_keys=missing_observed,
                 pending_incomplete_trade_keys=pending_keys,
                 pending_incomplete_trade_count=len(pending_keys),
+                open_trade_keys=holding_keys, open_trade_count=len(holding_keys),
                 last_new_trade_count=0, updated_signal_date=str(signal_date),
             )
             _atomic_write(state_path, state)
@@ -290,6 +331,7 @@ def update_strategy_equity_ledger(
                 historical_coverage_ready=False, historical_coverage_reasons=tuple(history_reasons),
                 missing_previously_included_trade_keys=tuple(missing_previous),
                 missing_previously_observed_trade_keys=tuple(missing_observed),
+                open_trade_keys=tuple(holding_keys),
             )
         equity, peak, peak_date = _equity_path(baseline, complete)
         realized = equity - baseline
@@ -306,6 +348,8 @@ def update_strategy_equity_ledger(
                 "included_trade_count": len(complete_keys),
                 "pending_incomplete_trade_keys": pending_keys,
                 "pending_incomplete_trade_count": len(pending_keys),
+                "open_trade_keys": holding_keys,
+                "open_trade_count": len(holding_keys),
                 "last_new_trade_count": len(new_keys),
                 "updated_signal_date": str(signal_date),
                 "ledger_ready": ledger_ready,
@@ -338,4 +382,5 @@ def update_strategy_equity_ledger(
             tuple(history_reasons),
             tuple(missing_previous),
             tuple(missing_observed),
+            tuple(holding_keys),
         )
