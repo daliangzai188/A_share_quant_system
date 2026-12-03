@@ -1111,9 +1111,9 @@ class QnHost(object):
         QN_NATIVE_SERVICE.bind(self.C, self.g)
         QN_SQLITE_SKIP_TABLES.update(QN_PERSIST_SKIP_TABLES)
         engine_loader = QnLoader(self.codebase)
-        Engine = engine_loader.load('qmt_inner.engine').Engine
-        api = self._trading_api()
-        self.engine = Engine(self.C, api, settings)
+        engine_module = engine_loader.load('qmt_inner.engine')
+        api = self._trading_api(submit_clock=engine_module.time.time)
+        self.engine = engine_module.Engine(self.C, api, settings)
         self.log('engine started; mode=%s release=%s' % (settings['mode'], self.deploy.get('release')))
         QN_PROCESS_EXIT[0] = self._daemon_process_exit
         self._poll_switch(force=True)
@@ -1533,7 +1533,7 @@ class QnHost(object):
         QN_VFS.put_text('.env', '\n'.join(env_lines) + '\n')
         return settings
 
-    def _trading_api(self):
+    def _trading_api(self, submit_clock=_htime.time):
         if self.deploy.get('mode') == 'live':
             api = dict((name, self.g[name]) for name in ('get_trade_detail_data', 'passorder', 'cancel',
                                                         'download_history_data'))
@@ -1552,14 +1552,18 @@ class QnHost(object):
         api['get_trade_detail_data'] = get_trade_detail_data
 
         def passorder(*args, **kwargs):
+            submit_until = kwargs.pop('submit_until', None)
             if host.stopped or QN_SHUTDOWN[0]:
                 raise RuntimeError('A_System copy stopped or taken over; order refused')
             # The engine's submission journal is committed just before this call. Make it durable
             # in QMT's key-value store before the order can exist at the broker, unless the trade
             # server is slow (persist_before_order).
             host.persist_before_order()
-            return real_passorder(*args, **kwargs)
-        api['passorder'] = passorder
+            if submit_until is not None and submit_clock() >= submit_until:
+                return False
+            result = real_passorder(*args, **kwargs)
+            return result if submit_until is None else True
+        api['passorder'] = api['passorder_with_deadline'] = passorder
         return api
 
     def _note_account_status(self, rows):

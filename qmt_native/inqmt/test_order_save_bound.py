@@ -119,6 +119,23 @@ def main():
     host.TRADING_SESSION = session
     print('5. outside the session: health file only -> %d key-value calls' % off_calls)
     ok &= off_calls > 0
+
+    # A historical replay uses the engine's clock, including during the durable save.
+    clock = [100.0]
+    native = host._trading_api(submit_clock=lambda: clock[0])['passorder_with_deadline']
+    args = (23, 1101, 'acct', '600003.SH', 11, 10.0, 100, 'A_SYSTEM', 2, 'AS' + 'd' * 28, C)
+    allowed = native(*args, submit_until=101.0)
+    save_before_order = host.persist_before_order
+    try:
+        def finish_late():
+            clock[0] = 102.0
+        host.persist_before_order = finish_late
+        expired = native(*args, submit_until=101.0)
+    finally:
+        host.persist_before_order = save_before_order
+    print('6. deadline: same simulated clock allows first order %s and rejects after slow save %s' %
+          (allowed is True, expired is False))
+    ok &= allowed is True and expired is False and len(orders) == 4
     ns['stop'](C)
     print('RESULT', 'PASS' if ok else 'FAIL')
 
