@@ -775,6 +775,56 @@ def _order_commitment(data: dict[str, Any], fallback_qty: int = 0) -> tuple[int,
     return traded, 0, max(ordered - traded, 0)
 
 
+_ORPHAN_EXIT_INTENT_AGE_SEC = 360  # 统一执行通道单笔最多占用约5分钟，再留1分钟余量
+
+
+def _orphan_prepared_exit_intent(
+    intent: dict[str, Any], short: str, date_key: str, cache: dict[str, bool]
+) -> bool:
+    """这条没有单号的PREPARED退出意图是不是没发出去的残留（进程在下单中途重启留下的）。
+
+    条件：写下超过_ORPHAN_EXIT_INTENT_AGE_SEC秒；统一执行通道里这只股票当天没有待核实的卖出意图
+    （PREPARED/SUBMITTING/RECOVERY_REQUIRED，或受理了却没单号）。所有卖单都经统一执行通道，通道里
+    没有待核实的，券商就不会再冒出这笔；已经在券商的委托按备注计入，不会重复卖。读不了一律按“不是”。
+    """
+    if str(intent.get("status", "")).upper() != "PREPARED":
+        return False
+    try:
+        created = datetime.datetime.fromisoformat(str(intent.get("created_at", "")))
+    except ValueError:
+        return False
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=BEIJING_TZ)
+    if (now_beijing() - created).total_seconds() < _ORPHAN_EXIT_INTENT_AGE_SEC:
+        return False
+    if "value" not in cache:
+        cache["value"] = _unified_sell_unresolved(short, date_key)
+    return not cache["value"]
+
+
+def _unified_sell_unresolved(short: str, date_key: str) -> bool:
+    """统一执行通道里这只股票当天有没有还没核实清楚的卖出意图；读不了按“有”。"""
+    try:
+        from src.daemon.state import _trade_intent_store
+        from src.trade_intent_store import STATUS_CANCEL_REQUESTED, STATUS_PARTIALLY_FILLED, STATUS_SUBMITTED
+
+        rows = _trade_intent_store().list_active_intents(
+            account_fingerprint=_exit_account_fingerprint(), side="SELL")
+    except Exception as exc:
+        logger().warning("[平仓核算] 读统一执行通道的卖出意图失败，按有待核实处理：%s", exc)
+        return True
+    for row in rows:
+        if str(row.get("business_date", "")) != date_key:
+            continue
+        if str(row.get("ts_code", "")).upper().split(".")[0] != short:
+            continue
+        known = str(row.get("status", "")) in {STATUS_SUBMITTED, STATUS_PARTIALLY_FILLED, STATUS_CANCEL_REQUESTED}
+        if known and str(row.get("broker_order_id", "") or "").strip():
+            continue  # 券商给了单号，委托列表查得到，按委托本身计入
+        return True
+    return False
+
+
 def _exit_commitments_by_code(
     ts_code: str,
     *,
@@ -811,6 +861,7 @@ def _exit_commitments_by_code(
 
     filled = active = unknown = 0
     matched_object_ids: set[int] = set()
+    unified_unresolved: dict[str, bool] = {}  # 统一执行通道查询结果，一次核算只查一次
     for intent in state.get("intents", []):
         if not isinstance(intent, dict):
             continue
@@ -916,6 +967,13 @@ def _exit_commitments_by_code(
         elif data is not None:
             f, a, u = _order_commitment(data, qty)
             matched_object_ids.add(id(data))
+        elif not oid and _orphan_prepared_exit_intent(intent, short, date_key, unified_unresolved):
+            # 重启留下的PREPARED：超过统一执行通道单笔最长占用，通道里这只股票当天也没有待核实的卖出，
+            # 说明它没发出去；改成被拒、不再占用，看门狗按真实余量补挂（2026-12-03）。
+            _update_exit_order_intent(str(intent.get("token", "")), status="REJECTED", terminal_known=True)
+            logger().warning("[平仓核算] %s 退出意图%s停在PREPARED已超%d秒、统一执行通道无待核实卖单，按没发出释放占用",
+                             ts_code, intent.get("token", ""), _ORPHAN_EXIT_INTENT_AGE_SEC)
+            continue
         else:
             # PREPARED/SUBMITTED但QMT暂时查不到：可能已受理，必须全量占用。
             f = a = 0
@@ -1346,6 +1404,24 @@ def _exit_order_submission_block_reason(
     return ""
 
 
+def _clock_before(boundary: datetime.time, seconds: int) -> str:
+    """boundary往前seconds秒，写成HH:MM:SS（委托的最晚提交时间用）。"""
+    moment = datetime.datetime.combine(datetime.date(2000, 1, 3), boundary) - datetime.timedelta(seconds=seconds)
+    return moment.strftime("%H:%M:%S")
+
+
+def _exit_submit_deadline(current: datetime.time | None = None) -> str:
+    """午后连续竞价发的平仓单：掉线等待、核实重发都不越过14:56:20收盘交接（2026-12-03）。
+
+    交接时系统撤掉连续竞价的平仓余单、14:57按集合竞价重报；重试单若跨进交接静默窗，
+    会落在撤单之后成为没人管的旧价单。其余时段只按交易时段截止。
+    """
+    current = current or now_beijing().time()
+    if datetime.time(13, 0) <= current < SCHED_CLOSE_AUCTION_HANDOFF:
+        return _clock_before(SCHED_CLOSE_AUCTION_HANDOFF, 10)
+    return ""
+
+
 def _place_exit_order_with_intent(
     adapter: Any,
     request: Any,
@@ -1368,6 +1444,7 @@ def _place_exit_order_with_intent(
         request,
         purpose=str(getattr(request, "purpose", "") or "CLOSE"),
         source_key=str(getattr(request, "source_key", "") or token),
+        submit_deadline=str(getattr(request, "submit_deadline", "") or _exit_submit_deadline()),
     )
     # 持久化PREPARED可能恰好跨过14:56:20或15:00。在紧邻券商
     # place_order前再取一次时钟；未发送的PREPARED明确收敛为REJECTED。

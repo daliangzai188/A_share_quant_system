@@ -9,9 +9,13 @@ import itertools
 import queue
 import threading
 import time
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError, wait as futures_wait
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
+
+from qmt_inner.protocol import link_down_status, preopen_gap_fill
+from src.market_rules import order_submit_deadline
 
 from src.config_check import new_entry_block_reason
 from src.portfolio_ace_m import REMARK_LEG_MATCH_ORDER, fund_family
@@ -195,8 +199,13 @@ class BrokerExecutionService:
                 self._submitted += 1
 
         wait_timeout = self.default_timeout if timeout is None else max(float(timeout), 0.01)
+        # 先等命令做完，再取结果：命令自己抛的 TimeoutError（如QMT桥没回应）原样交给调用方，
+        # 不能当成“工作线程卡住”去封锁通道（Python 3.11 起 concurrent.futures.TimeoutError
+        # 就是内置 TimeoutError，直接 result(timeout) 会把两者混为一谈；QMT 里的 3.6 不混）。
+        futures_wait([command.future], timeout=wait_timeout)
         try:
-            return command.future.result(timeout=wait_timeout)
+            if not command.future.done():
+                raise FutureTimeoutError()
         except FutureTimeoutError as exc:
             # 命令可能已经在QMT内部执行，绝不能把超时解释为“肯定未提交”。调用方必须
             # 让对应交易意图进入RECOVERY_REQUIRED，再查券商真实委托。
@@ -222,6 +231,7 @@ class BrokerExecutionService:
                 f"券商执行命令超时:{reason};"
                 "结果未知，执行通道已封锁，禁止盲目重发"
             ) from exc
+        return command.future.result()
 
     def call(
         self,
@@ -368,6 +378,65 @@ def _infer_strategy_leg(request: OrderRequest) -> str:
     return ""
 
 
+class SubmitResultUnknown(RuntimeError):
+    """一笔委托发出后没拿到明确结果（超时、没回应、桥报错）：意图已记为 RECOVERY_REQUIRED，
+    由下单入口先到券商当日委托里核实，再决定重试还是放弃（2026-12-03 起不再封锁通道、不重启）。"""
+
+    def __init__(self, intent_id: str, cause: BaseException):
+        super().__init__(f"券商提交结果未知:intent={intent_id} {type(cause).__name__}:{cause}")
+        self.intent_id = intent_id
+        self.cause = cause
+
+
+# 下单失败重试规则（2026-12-03，用户定的）：
+# 1. 只有券商交易服务器在线才发单（QMT 里的引擎发单前看账户状态，掉线就退回“没发出去”）；
+#    掉线或请求没发出去时，在有效时间内等恢复再发，这种退回不算尝试次数。
+# 2. 发出去没回应（约8~10秒）：先到券商当日委托里核实。查到就按真实委托记账；券商在线、连续两次
+#    都查不到，就认定没送达、这一笔取消，换一笔新的再发；同一笔委托最多真正发出3次。
+# 3. 每次重发前看有效时间（src/market_rules.order_submit_deadline：09:20竞价预挂到09:24:50，
+#    09:26开盘前预挂到09:29:50……），过了就算还有次数也取消；3次都不行或过了时间，这笔今天取消并推送。
+# 4. 发单失败不再封锁执行通道、不再重启程序；核实不了的（一直掉线）留给后台每30秒继续核实。
+SUBMIT_MAX_SENDS = 3
+SUBMIT_MAX_LINK_RETRIES = 20          # 掉线退回不算次数，防止反复掉线时无限循环
+SUBMIT_MAX_HOLD_SECONDS = 300.0       # 一笔委托连等待带核实最多占用调用方5分钟
+SUBMIT_LINK_POLL_SECONDS = 2.0
+RESOLVE_FIRST_WAIT_SECONDS = 1.0      # 让已过期的请求先在引擎里作废，再查委托
+RESOLVE_POLL_SECONDS = 1.5
+RESOLVE_ONLINE_CONFIRMATIONS = 2      # 连续两次查到券商在线、当日委托里没有这笔，才认定没送达
+RESOLVE_MIN_SECONDS = 15.0
+RETRY_SOURCE_SUFFIX = "#R"
+ERROR_NOT_DELIVERED = "SUBMIT_NOT_DELIVERED"
+ERROR_LINK_DOWN = "BROKER_LINK_DOWN"
+ERROR_REQUEST_NOT_SENT = "REQUEST_NOT_SENT"
+ERROR_LATE_FILL_EXISTS = "LATE_FILL_EXISTS"
+LINK_RETRY_ERROR_CODES = frozenset({ERROR_LINK_DOWN, ERROR_REQUEST_NOT_SENT})
+RETRYABLE_ERROR_CODES = LINK_RETRY_ERROR_CODES | {ERROR_NOT_DELIVERED}
+LINK_DOWN_MESSAGE_MARK = "券商交易服务器掉线"
+_BEIJING = timezone(timedelta(hours=8))
+
+
+def _beijing_now() -> datetime:
+    return datetime.now(_BEIJING)
+
+
+def account_link_online(account: Any) -> bool:
+    """下单前后判断券商交易服务器在线：账户原始行里没有“登录失败、初始化、断开、未连接、未登录”。
+    没有原始行（模拟券商、测试替身）时按在线，QMT 里的引擎发单前还会再看一次。"""
+
+    raw = getattr(account, "raw", None)
+    if not isinstance(raw, dict) or not raw:
+        return True
+    return not link_down_status(raw)
+
+
+def order_belongs_to_intent(order: Mapping[str, Any], intent_id: str, tag: str) -> bool:
+    """券商当日委托是不是这笔意图下的：QMT 引擎按提交记录回填的意图号，或委托备注里的提交标记。"""
+
+    if str(order.get("execution_intent_id", "") or "") == str(intent_id):
+        return True
+    return bool(tag) and str(order.get("m_strRemark", "") or "") == tag
+
+
 class IntentBrokerExecutionService(BrokerExecutionService):
     """在唯一串行通道内原子推进交易意图和真实QMT动作。"""
 
@@ -381,6 +450,9 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         default_timeout: float = 120.0,
         timeout_callback: Callable[[str, int], None] | None = None,
         recovery_required_callback: Callable[[str, int], None] | None = None,
+        submit_event_callback: Callable[[str, dict[str, Any]], None] | None = None,
+        now_provider: Callable[[], datetime] | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         super().__init__(
             name=name,
@@ -388,6 +460,12 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             timeout_callback=timeout_callback,
         )
         self._recovery_required_callback = recovery_required_callback
+        self._submit_event_callback = submit_event_callback
+        self._now = now_provider or _beijing_now
+        self._sleep = sleep or time.sleep
+        self._resolving: set[str] = set()
+        self._resolving_lock = threading.Lock()
+        self._background_confirmations: dict[str, int] = {}
         self.intent_store = intent_store
         self.account_fingerprint_provider = account_fingerprint_provider
         self.business_date_provider = business_date_provider
@@ -396,9 +474,9 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         return IntentSerializedBrokerProxy(self, adapter_provider)
 
     def _notify_recovery_required(self, reason: str) -> None:
-        # 下单/撤单抛异常时，券商侧可能已经受理。此时和超时完全一样，当前
-        # QMT会话的后续结果都不再可信：先毒化唯一执行通道，阻止进程退出前
-        # 队列中的下一笔命令继续执行，再通知宿主做进程级事实恢复。
+        # 只剩本地账本写不进去（券商已受理、事务绑定失败）和线程被强行中止这类情形走这里：
+        # 本地状态已不可信，先毒化唯一执行通道，阻止进程退出前队列中的下一笔命令继续执行，
+        # 再通知宿主做进程级事实恢复。下单超时、没回应不再走这里（2026-12-03，见 submit_order）。
         with self._lifecycle_lock:
             if not self._poisoned:
                 self._poisoned = True
@@ -413,6 +491,15 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             # 权威意图已经标成RECOVERY_REQUIRED；回调只负责让宿主进程
             # 立即重启恢复，回调失败不能掩盖原始券商未知结果异常。
             pass
+
+    def _emit(self, event: str, info: dict[str, Any]) -> None:
+        callback = self._submit_event_callback
+        if callback is None:
+            return
+        try:
+            callback(event, dict(info))
+        except Exception:
+            pass  # 可以忽略：通知失败不改变下单结果；结果和原因已写进交易意图账本
 
     def _intent_spec(self, request: OrderRequest) -> TradeIntentSpec:
         account_fingerprint = str(self.account_fingerprint_provider() or "").strip()
@@ -460,7 +547,275 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             },
         )
 
+    # ------------------------------------------------------------------
+    # 下单入口：发单、核实、重试、放弃（2026-12-03）
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _attempt_request(request: OrderRequest, attempt_no: int) -> OrderRequest:
+        """第n笔（n≥2）换一个来源键，新建一笔交易意图；QMT 里的提交标记随意图号变，不会被当成同一笔。"""
+
+        if attempt_no <= 1:
+            return request
+        return replace(request, source_key=f"{request.source_key}{RETRY_SOURCE_SUFFIX}{attempt_no}")
+
+    def _attempt_chain(self, request: OrderRequest) -> list[tuple[OrderRequest, dict[str, Any]]]:
+        """同一笔委托已经建过的意图（第1笔、#R2、#R3…），按先后。"""
+
+        chain: list[tuple[OrderRequest, dict[str, Any]]] = []
+        attempt_no = 1
+        while attempt_no <= SUBMIT_MAX_SENDS + SUBMIT_MAX_LINK_RETRIES + 1:
+            attempt = self._attempt_request(request, attempt_no)
+            row = self.intent_store.get_by_idempotency_key(self._intent_spec(attempt).idempotency_key)
+            if row is None:
+                break
+            chain.append((attempt, row))
+            attempt_no += 1
+        return chain
+
+    def _caller_deadline(self, request: OrderRequest, now: datetime) -> datetime | None:
+        """调用方给的最晚提交时间（HH:MM:SS，北京时间当天）；没给返回 None。"""
+        caller = str(getattr(request, "submit_deadline", "") or "").strip()
+        if not caller:
+            return None
+        try:
+            cap = datetime.strptime(caller, "%H:%M:%S").time()
+        except ValueError:
+            raise ValueError(f"submit_deadline格式应为HH:MM:SS：{caller!r}") from None
+        return now.replace(hour=cap.hour, minute=cap.minute, second=cap.second, microsecond=0)
+
+    def _submit_deadline(self, request: OrderRequest) -> datetime | None:
+        now = self._now()
+        params = {"side": str(request.side).upper(), "source_key": str(request.source_key or "")}
+        deadline = order_submit_deadline(now, preopen_buy=preopen_gap_fill(params))
+        cap = self._caller_deadline(request, now)
+        if deadline is None or cap is None:
+            return deadline
+        return min(deadline, cap)
+
     def submit_order(
+        self,
+        adapter_provider: AdapterProvider,
+        request: OrderRequest,
+        *,
+        timeout: float | None = None,
+    ) -> OrderResult:
+        cap = self._caller_deadline(request, self._now())
+        if cap is not None and self._now() >= cap:
+            # 调用方给的最晚提交时间已过（例如平仓单碰上收盘交接）：不发，由调用方按自己的规则后面再挂。
+            return OrderResult(
+                ts_code=request.ts_code, broker_code=request.broker_code, side=request.side,
+                quantity=request.quantity, accepted=False, order_id="",
+                message=f"NOT_SUBMITTED: 已过最晚提交时间{request.submit_deadline}，本单未发出",
+            )
+        deadline = self._submit_deadline(request)  # 这笔委托的有效截止时间，开始时定下，整个重试过程不变
+        chain = self._attempt_chain(request)
+        sends = sum(1 for _, row in chain if str(row.get("error_code", "")) == ERROR_NOT_DELIVERED)
+        link_retries = sum(1 for _, row in chain if str(row.get("error_code", "")) in LINK_RETRY_ERROR_CODES)
+        if chain:
+            last_request, last_row = chain[-1]
+            retryable = (
+                str(last_row.get("status", "")) in {STATUS_REJECTED, STATUS_CANCELLED}
+                and str(last_row.get("error_code", "")) in RETRYABLE_ERROR_CODES
+                and not dict(last_row.get("metadata") or {}).get("submit_gave_up")
+            )
+            if not retryable:
+                # 已受理、已成、结果未知、业务拒单、今天已放弃：按原来的幂等规则返回，不再发
+                return self._submit_one(adapter_provider, last_request, timeout=timeout)
+            if deadline is None:
+                return self._give_up(request, last_row, sends, "已过这笔委托的有效时间", deadline=deadline)
+        attempt_no = len(chain) + 1
+        hold_until = self._now() + timedelta(seconds=SUBMIT_MAX_HOLD_SECONDS)
+        while True:
+            attempt = self._attempt_request(request, attempt_no)
+            attempt_no += 1
+            try:
+                result = self._submit_one(adapter_provider, attempt, timeout=timeout)
+            except SubmitResultUnknown as unknown:
+                # 核实到这笔委托的有效截止时间（至少15秒、最多占用调用方5分钟）：截止前券商恢复在线、
+                # 确认没送达，还来得及重发；过了截止时间仍核实不了，交给后台
+                now = self._now()
+                limit = min(hold_until, max(deadline or now, now + timedelta(seconds=RESOLVE_MIN_SECONDS)))
+                state, found = self._resolve_unknown(adapter_provider, attempt, unknown.intent_id, until=limit)
+                if found is not None:
+                    if found.accepted and attempt_no > 2:
+                        self._emit("sent_after_retry", self._event_info(request, found.intent_id, sends + 1, "", deadline))
+                    return found
+                row = self.intent_store.get_intent(unknown.intent_id) or {}
+                if state != ERROR_NOT_DELIVERED:
+                    return self._give_up(request, row, sends + 1, "发出后没有回应，券商一直核实不了（多半掉线），"
+                                         "后台每30秒继续核实；核实前同策略不再买入", unknown=True, deadline=deadline)
+                sends += 1
+                why = "发出后没有回应，核实券商没收到"
+            else:
+                if result.accepted:
+                    if attempt_no > 2:
+                        self._emit("sent_after_retry", self._event_info(request, result.intent_id, sends + 1, "", deadline))
+                    return result
+                row = self.intent_store.get_intent(result.intent_id) if result.intent_id else None
+                if row is None or str(row.get("error_code", "")) not in LINK_RETRY_ERROR_CODES:
+                    return result  # 业务拒单（资金、T+1、时段、废单、同策略已有买单）：不重试，和原来一样
+                link_retries += 1
+                why = str(result.message or "券商交易服务器掉线，本单未发出")
+            if sends >= SUBMIT_MAX_SENDS:
+                return self._give_up(request, row, sends, f"尝试{sends}次未成功（{why}）", deadline=deadline)
+            if deadline is None or self._now() >= min(deadline, hold_until):
+                return self._give_up(request, row, sends, f"已过这笔委托的有效时间（{why}）", deadline=deadline)
+            if link_retries > SUBMIT_MAX_LINK_RETRIES:
+                return self._give_up(request, row, sends, f"券商连接反复中断（{why}）", deadline=deadline)
+            if not self._wait_until_online(adapter_provider, until=min(deadline, hold_until)):
+                return self._give_up(request, row, sends, f"券商交易服务器到有效时间截止仍未恢复（{why}）", deadline=deadline)
+
+    @staticmethod
+    def _event_info(request: OrderRequest, intent_id: str, sends: int, reason: str,
+                    deadline: datetime | None) -> dict[str, Any]:
+        return {
+            "intent_id": str(intent_id or ""),
+            "strategy_leg": _infer_strategy_leg(request),
+            "ts_code": request.ts_code,
+            "name": str(dict(request.metadata or {}).get("name", "") or ""),
+            "side": str(request.side).upper(),
+            "purpose": str(request.purpose or ""),
+            "channel": str(dict(request.metadata or {}).get("execution_channel", "") or request.remark or ""),
+            "quantity": int(request.quantity or 0),
+            "price": float(request.price or 0.0),
+            "sends": int(sends),
+            "reason": reason,
+            "deadline": deadline.strftime("%H:%M:%S") if deadline is not None else "",
+            "source_key": str(request.source_key or ""),
+        }
+
+    def _give_up(self, request: OrderRequest, row: Mapping[str, Any] | None, sends: int, reason: str,
+                 *, deadline: datetime | None, unknown: bool = False) -> OrderResult:
+        """这笔委托今天取消：在最后一笔意图上记下原因（以后同一来源键再调用也不会再发），推送通知。"""
+
+        intent_id = str((row or {}).get("intent_id", "") or "")
+        if intent_id:
+            current = self.intent_store.get_intent(intent_id) or {}
+            status = str(current.get("status", ""))
+            try:
+                self.intent_store.transition_intent(
+                    intent_id, status, expected_statuses={status},
+                    reason="下单入口今日放弃这笔委托：" + reason,
+                    metadata_patch={"submit_gave_up": reason, "caller_gave_up": True},
+                )
+            except Exception:
+                pass  # 可以忽略：只是补记放弃原因；状态未变，同一来源键再调用按状态处理，不会重复下单
+        self._emit("unknown" if unknown else "gave_up", self._event_info(request, intent_id, sends, reason, deadline))
+        return OrderResult(
+            ts_code=request.ts_code,
+            broker_code=request.broker_code,
+            side=request.side,
+            quantity=request.quantity,
+            accepted=False,
+            message=("SUBMIT_RESULT_UNKNOWN: " if unknown else "SUBMIT_GAVE_UP: ") + reason,
+            intent_id=intent_id,
+        )
+
+    def _probe(self, adapter_provider: AdapterProvider) -> tuple[bool, list[dict[str, Any]] | None]:
+        """查一次账户状态和当日委托；任何一项查不到都按“不在线、委托未知”。"""
+
+        try:
+            account = self.call(adapter_provider, "query_account")
+        except Exception:
+            return False, None
+        online = account_link_online(account)
+        try:
+            orders = self.call(adapter_provider, "query_orders")
+        except Exception:
+            return False, None
+        return online, [dict(item) for item in (orders or []) if isinstance(item, Mapping)]
+
+    def _wait_until_online(self, adapter_provider: AdapterProvider, *, until: datetime) -> bool:
+        while True:
+            try:
+                if account_link_online(self.call(adapter_provider, "query_account")):
+                    return True
+            except Exception:
+                pass  # 可以忽略：查不到账户按“还没恢复”，到截止时间由调用方放弃并推送
+            if self._now() >= until:
+                return False
+            self._sleep(SUBMIT_LINK_POLL_SECONDS)
+
+    def _order_tag(self, adapter_provider: AdapterProvider, intent_id: str) -> str:
+        def compute() -> str:
+            method = getattr(adapter_provider(), "order_tag", None)
+            return str(method(intent_id) or "") if callable(method) else ""
+
+        try:
+            return str(self.call_function(compute, operation="order_tag") or "")
+        except Exception:
+            return ""
+
+    def _apply_found_order(self, intent_id: str, order: Mapping[str, Any]) -> dict[str, Any]:
+        from src.trade_recovery import TradeRecoveryCoordinator, normalize_broker_orders
+
+        normalized = normalize_broker_orders([order])
+        intent = self.intent_store.get_intent(intent_id) or {}
+        if not normalized:
+            raise RuntimeError(f"券商委托无法归一化:{intent_id}")
+        return TradeRecoveryCoordinator(self.intent_store)._apply_order_truth(intent, normalized[0], None)
+
+    def _resolve_unknown(
+        self,
+        adapter_provider: AdapterProvider,
+        request: OrderRequest,
+        intent_id: str,
+        *,
+        until: datetime,
+    ) -> tuple[str, OrderResult | None]:
+        """核实一笔结果未知的委托：查到→按真实委托返回；在线两次都查不到→认定没送达（CANCELLED）；
+        到时间还核实不了→留 RECOVERY_REQUIRED 给后台。"""
+
+        with self._resolving_lock:
+            self._resolving.add(intent_id)
+        try:
+            tag = self._order_tag(adapter_provider, intent_id)
+            self._sleep(RESOLVE_FIRST_WAIT_SECONDS)
+            confirmations = 0
+            while True:
+                online, orders = self._probe(adapter_provider)
+                if orders is not None:
+                    matches = [item for item in orders if order_belongs_to_intent(item, intent_id, tag)]
+                    if len(matches) > 1:
+                        return "AMBIGUOUS", None
+                    if matches:
+                        row = self._apply_found_order(intent_id, matches[0])
+                        return "FOUND", self._result_from_row(request, row)
+                    confirmations = confirmations + 1 if online else 0
+                    if confirmations >= RESOLVE_ONLINE_CONFIRMATIONS:
+                        self.intent_store.transition_intent(
+                            intent_id, STATUS_CANCELLED, expected_statuses={STATUS_RECOVERY_REQUIRED},
+                            reason="提交后没有回应；券商在线，连续两次查当日委托都没有这笔，认定没送达",
+                            error_code=ERROR_NOT_DELIVERED,
+                        )
+                        return ERROR_NOT_DELIVERED, None
+                else:
+                    confirmations = 0
+                if self._now() >= until:
+                    return "UNRESOLVED", None
+                self._sleep(RESOLVE_POLL_SECONDS)
+        finally:
+            with self._resolving_lock:
+                self._resolving.discard(intent_id)
+
+    @staticmethod
+    def _result_from_row(request: OrderRequest, row: Mapping[str, Any]) -> OrderResult:
+        status = str(row.get("status", ""))
+        order_id = str(row.get("broker_order_id", "") or "")
+        rejected = status == STATUS_REJECTED or not order_id
+        return OrderResult(
+            ts_code=request.ts_code,
+            broker_code=request.broker_code,
+            side=request.side,
+            quantity=request.quantity,
+            accepted=not rejected,
+            order_id=order_id,
+            message="BROKER_REJECTED" if rejected else "BROKER_ACKNOWLEDGED_AFTER_CHECK",
+            intent_id=str(row.get("intent_id", "") or ""),
+        )
+
+    def _submit_one(
         self,
         adapter_provider: AdapterProvider,
         request: OrderRequest,
@@ -525,124 +880,252 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         if status != STATUS_PREPARED:
             raise RuntimeError(f"交易意图不在可提交状态:{intent_id} status={status}")
 
-        def execute() -> OrderResult:
-            if request.side.upper() == "BUY":
-                # 同一资金族（ACE=A/C/E/D，M，新框架再加 L）同一时间只许一笔未终态买入意图。各族资金分开、按规则各自定仓，
-                # 回测里同一天各自在开盘买入（2026-11-12 ACE+M；2026-11-26 ACE+M+L），所以一族的买单不挡另一族
-                # （2026-11-18：M 09:20竞价单挡住了E 09:24竞价单和09:30第一片POV）。
-                conflicts = [
-                    conflict
-                    for conflict in self.intent_store.list_active_intents(
-                        account_fingerprint=spec.account_fingerprint,
-                        side="BUY",
-                        exclude_intent_id=intent_id,
-                    )
-                    if fund_family(conflict.get("strategy_leg", "")) == fund_family(spec.strategy_leg)
-                ]
-                if conflicts:
-                    conflict = conflicts[0]
-                    self.intent_store.transition_intent(
-                        intent_id,
-                        STATUS_REJECTED,
-                        expected_statuses={STATUS_PREPARED},
-                        reason=(
-                            "已有未终态买入意图占用统一资金通道:"
-                            f"{conflict.get('strategy_leg', '')} "
-                            f"{conflict.get('ts_code', '')} "
-                            f"{conflict.get('status', '')}"
-                        ),
-                        error_code="ACTIVE_BUY_INTENT_EXISTS",
-                    )
-                    return OrderResult(
-                        ts_code=request.ts_code,
-                        broker_code=request.broker_code,
-                        side=request.side,
-                        quantity=request.quantity,
-                        accepted=False,
-                        message=(
-                            "ACTIVE_BUY_INTENT_EXISTS:"
-                            f"{conflict.get('strategy_leg', '')}:"
-                            f"{conflict.get('ts_code', '')}:"
-                            f"{conflict.get('status', '')}"
-                        ),
-                        intent_id=intent_id,
-                    )
-            self.intent_store.transition_intent(
-                intent_id,
-                STATUS_SUBMITTING,
-                expected_statuses={STATUS_PREPARED},
-                reason="进入唯一QMT执行通道",
+        return self.call_function(
+            lambda: self._execute_prepared(adapter_provider, request, spec, intent_id),
+            operation=f"submit_intent:{intent_id}",
+            timeout=timeout,
+        )
+
+    def _reject_for_active_buy(self, request: OrderRequest, spec: TradeIntentSpec, intent_id: str) -> OrderResult | None:
+        # 同一资金族（ACE=A/C/E/D，M，新框架再加 L）同一时间只许一笔未终态买入意图。各族资金分开、按规则各自定仓，
+        # 回测里同一天各自在开盘买入（2026-11-12 ACE+M；2026-11-26 ACE+M+L），所以一族的买单不挡另一族
+        # （2026-11-18：M 09:20竞价单挡住了E 09:24竞价单和09:30第一片POV）。
+        conflicts = [
+            conflict
+            for conflict in self.intent_store.list_active_intents(
+                account_fingerprint=spec.account_fingerprint,
+                side="BUY",
+                exclude_intent_id=intent_id,
             )
-            try:
-                result = adapter_provider().place_order(replace(
-                    request, metadata={**dict(request.metadata or {}), "_execution_intent_id": intent_id}
-                ))
-            except BaseException as exc:
-                try:
-                    self.intent_store.transition_intent(
-                        intent_id,
-                        STATUS_RECOVERY_REQUIRED,
-                        expected_statuses={STATUS_SUBMITTING},
-                        reason="QMT提交抛异常，结果未知",
-                        error_code=type(exc).__name__,
-                        error_message=str(exc),
-                    )
-                finally:
-                    self._notify_recovery_required(
-                        f"券商提交异常且结果未知:intent={intent_id} {type(exc).__name__}:{exc}"
-                    )
-                raise
-            if bool(result.accepted):
-                order_id = str(result.order_id or "").strip()
-                if not order_id:
-                    try:
-                        self.intent_store.transition_intent(
-                            intent_id,
-                            STATUS_RECOVERY_REQUIRED,
-                            expected_statuses={STATUS_SUBMITTING},
-                            reason="QMT受理但未返回券商单号",
-                            error_code="MISSING_ORDER_ID",
-                        )
-                    finally:
-                        self._notify_recovery_required(
-                            f"券商受理但未返回委托号:intent={intent_id}"
-                        )
-                    raise RuntimeError("QMT受理委托但未返回order_id，禁止盲目重发")
-                try:
-                    self.intent_store.transition_intent(
-                        intent_id,
-                        STATUS_SUBMITTED,
-                        expected_statuses={STATUS_SUBMITTING},
-                        reason="QMT委托已受理",
-                        broker_order_id=order_id,
-                    )
-                except BaseException as exc:
-                    self._notify_recovery_required(
-                        f"券商已受理但事务账本绑定失败:intent={intent_id} order={order_id} "
-                        f"{type(exc).__name__}:{exc}"
-                    )
-                    raise
-            else:
+            if fund_family(conflict.get("strategy_leg", "")) == fund_family(spec.strategy_leg)
+        ]
+        if conflicts:
+            conflict = conflicts[0]
+            return self._reject_buy(
+                request, intent_id, error_code="ACTIVE_BUY_INTENT_EXISTS",
+                reason=("已有未终态买入意图占用统一资金通道:"
+                        f"{conflict.get('strategy_leg', '')} {conflict.get('ts_code', '')} {conflict.get('status', '')}"),
+                detail=f"{conflict.get('strategy_leg', '')}:{conflict.get('ts_code', '')}:{conflict.get('status', '')}",
+            )
+        # 同族当天这只股票有晚到并已成交的买单（当时放弃或认定没送达，后来在券商成交）：策略后面的补仓
+        # 不知道这笔成交，再买会超过计划仓位。宁可少买，这只股票当天同族不再买（2026-12-03）。
+        late = [
+            row
+            for row in self.intent_store.list_late_filled_buys(
+                account_fingerprint=spec.account_fingerprint,
+                business_date=spec.business_date,
+                ts_code=spec.ts_code,
+            )
+            if fund_family(row.get("strategy_leg", "")) == fund_family(spec.strategy_leg)
+        ]
+        if late:
+            row = late[0]
+            return self._reject_buy(
+                request, intent_id, error_code=ERROR_LATE_FILL_EXISTS,
+                reason=(f"同族今天这只股票已有晚到成交{int(row.get('filled_qty', 0) or 0)}股"
+                        f"（{row.get('strategy_leg', '')} 委托{row.get('broker_order_id', '')}），当天不再买"),
+                detail=f"{row.get('strategy_leg', '')}:{row.get('ts_code', '')}:{int(row.get('filled_qty', 0) or 0)}",
+            )
+        return None
+
+    def _reject_buy(self, request: OrderRequest, intent_id: str, *, error_code: str, reason: str, detail: str) -> OrderResult:
+        self.intent_store.transition_intent(
+            intent_id,
+            STATUS_REJECTED,
+            expected_statuses={STATUS_PREPARED},
+            reason=reason,
+            error_code=error_code,
+        )
+        return OrderResult(
+            ts_code=request.ts_code,
+            broker_code=request.broker_code,
+            side=request.side,
+            quantity=request.quantity,
+            accepted=False,
+            message=f"{error_code}:{detail}",
+            intent_id=intent_id,
+        )
+
+    def _execute_prepared(
+        self,
+        adapter_provider: AdapterProvider,
+        request: OrderRequest,
+        spec: TradeIntentSpec,
+        intent_id: str,
+    ) -> OrderResult:
+        """在唯一执行线程里把一笔 PREPARED 意图发给券商。"""
+
+        if request.side.upper() == "BUY":
+            rejected = self._reject_for_active_buy(request, spec, intent_id)
+            if rejected is not None:
+                return rejected
+        self.intent_store.transition_intent(
+            intent_id,
+            STATUS_SUBMITTING,
+            expected_statuses={STATUS_PREPARED},
+            reason="进入唯一QMT执行通道",
+        )
+        try:
+            result = adapter_provider().place_order(replace(
+                request, metadata={**dict(request.metadata or {}), "_execution_intent_id": intent_id}
+            ))
+        except Exception as exc:
+            if getattr(exc, "not_sent", False):
+                # 请求写出之前就失败了（桥心跳过期、桥重启、写请求失败）：引擎没收到，确定没下单
                 self.intent_store.transition_intent(
                     intent_id,
                     STATUS_REJECTED,
                     expected_statuses={STATUS_SUBMITTING},
-                    reason="QMT明确拒单",
-                    error_code="QMT_REJECTED",
-                    error_message=str(result.message or ""),
+                    reason="请求没发到QMT引擎，确定没下单",
+                    error_code=ERROR_REQUEST_NOT_SENT,
+                    error_message=f"{type(exc).__name__}:{exc}",
                 )
-            return replace(result, intent_id=intent_id)
-
-        try:
-            return self.call_function(
-                execute,
-                operation=f"submit_intent:{intent_id}",
-                timeout=timeout,
+                return OrderResult(
+                    ts_code=request.ts_code,
+                    broker_code=request.broker_code,
+                    side=request.side,
+                    quantity=request.quantity,
+                    accepted=False,
+                    message=f"NOT_SUBMITTED: 请求没发到QMT引擎（{exc}）",
+                    intent_id=intent_id,
+                )
+            # 发出去了但没拿到明确结果：记成结果未知，交给下单入口核实（不封锁通道、不重启）
+            self.intent_store.transition_intent(
+                intent_id,
+                STATUS_RECOVERY_REQUIRED,
+                expected_statuses={STATUS_SUBMITTING},
+                reason="QMT提交抛异常，结果未知",
+                error_code=type(exc).__name__,
+                error_message=str(exc),
             )
-        except TimeoutError:
-            # 工作线程仍可能完成并自行写SUBMITTED；若进程终止则保留SUBMITTING，
-            # 两种情况都由启动恢复统一查询券商，调用方不得重发。
+            raise SubmitResultUnknown(intent_id, exc) from exc
+        except BaseException as exc:
+            # 线程被强行中止等非普通异常：维持原来的封锁通道、进程级恢复
+            try:
+                self.intent_store.transition_intent(
+                    intent_id,
+                    STATUS_RECOVERY_REQUIRED,
+                    expected_statuses={STATUS_SUBMITTING},
+                    reason="QMT提交被中止，结果未知",
+                    error_code=type(exc).__name__,
+                    error_message=str(exc),
+                )
+            finally:
+                self._notify_recovery_required(
+                    f"券商提交被中止且结果未知:intent={intent_id} {type(exc).__name__}:{exc}"
+                )
             raise
+        if bool(result.accepted):
+            order_id = str(result.order_id or "").strip()
+            if not order_id:
+                self.intent_store.transition_intent(
+                    intent_id,
+                    STATUS_RECOVERY_REQUIRED,
+                    expected_statuses={STATUS_SUBMITTING},
+                    reason="QMT受理但未返回券商单号",
+                    error_code="MISSING_ORDER_ID",
+                )
+                raise SubmitResultUnknown(intent_id, RuntimeError("QMT受理委托但未返回order_id"))
+            try:
+                self.intent_store.transition_intent(
+                    intent_id,
+                    STATUS_SUBMITTED,
+                    expected_statuses={STATUS_SUBMITTING},
+                    reason="QMT委托已受理",
+                    broker_order_id=order_id,
+                )
+            except BaseException as exc:
+                self._notify_recovery_required(
+                    f"券商已受理但事务账本绑定失败:intent={intent_id} order={order_id} "
+                    f"{type(exc).__name__}:{exc}"
+                )
+                raise
+        else:
+            message = str(result.message or "")
+            link_down = message.startswith("NOT_SUBMITTED") and LINK_DOWN_MESSAGE_MARK in message
+            self.intent_store.transition_intent(
+                intent_id,
+                STATUS_REJECTED,
+                expected_statuses={STATUS_SUBMITTING},
+                reason="券商交易服务器掉线，引擎没下单" if link_down else "QMT明确拒单",
+                error_code=ERROR_LINK_DOWN if link_down else "QMT_REJECTED",
+                error_message=message,
+            )
+        return replace(result, intent_id=intent_id)
+
+    # ------------------------------------------------------------------
+    # 后台核实（守护进程每30秒调一次，2026-12-03）
+    # ------------------------------------------------------------------
+
+    def reconcile_unknown_intents(self, adapter_provider: AdapterProvider) -> dict[str, list[dict[str, Any]]]:
+        """核实还停在 RECOVERY_REQUIRED 的意图，并盯“认定没送达”的单子有没有晚到。
+
+        返回 resolved（查到了券商委托、已按真实状态记账）、not_delivered（券商在线、连续两轮查不到，认定没送达）、
+        late（认定没送达或调用方已放弃后，又在券商出现的委托）、pending（还核实不了）。正在下单入口里核实的意图不碰。
+        """
+
+        account_fingerprint = str(self.account_fingerprint_provider() or "").strip()
+        business_date = str(self.business_date_provider() or "").strip()
+        report: dict[str, list[dict[str, Any]]] = {"resolved": [], "not_delivered": [], "late": [], "pending": []}
+        with self._resolving_lock:
+            busy = set(self._resolving)
+        unknown = [
+            row for row in self.intent_store.list_recoverable_intents(
+                account_fingerprint=account_fingerprint, business_date_on_or_before=business_date)
+            if str(row.get("status", "")) == STATUS_RECOVERY_REQUIRED and str(row["intent_id"]) not in busy
+        ]
+        watch = [
+            row for row in self.intent_store.list_intents_with_error_code(
+                account_fingerprint=account_fingerprint, business_date=business_date, error_code=ERROR_NOT_DELIVERED)
+            if str(row.get("status", "")) == STATUS_CANCELLED and str(row["intent_id"]) not in busy
+        ]
+        if not unknown and not watch:
+            self._background_confirmations.clear()
+            return report
+        online, orders = self._probe(adapter_provider)
+        if orders is None:
+            report["pending"].extend(unknown)
+            return report
+        by_order_id = {str(item.get("order_id", "") or ""): item for item in orders if item.get("order_id")}
+        for row in unknown:
+            intent_id = str(row["intent_id"])
+            order_id = str(row.get("broker_order_id", "") or "")
+            tag = self._order_tag(adapter_provider, intent_id)
+            matches = ([by_order_id[order_id]] if order_id in by_order_id else []) if order_id else [
+                item for item in orders if order_belongs_to_intent(item, intent_id, tag)]
+            if len(matches) == 1:
+                updated = self._apply_found_order(intent_id, matches[0])
+                self._background_confirmations.pop(intent_id, None)
+                metadata = dict(updated.get("metadata") or {})
+                report["late" if metadata.get("caller_gave_up") or metadata.get("late_arrival") else "resolved"].append(updated)
+                continue
+            if order_id or len(matches) > 1 or str(row.get("business_date", "")) != business_date:
+                report["pending"].append(row)  # 有单号却不在当日委托、或跨日：交启动恢复规则处理
+                continue
+            count = self._background_confirmations.get(intent_id, 0) + 1 if online else 0
+            self._background_confirmations[intent_id] = count
+            if count >= RESOLVE_ONLINE_CONFIRMATIONS:
+                updated = self.intent_store.transition_intent(
+                    intent_id, STATUS_CANCELLED, expected_statuses={STATUS_RECOVERY_REQUIRED},
+                    reason="后台核实：券商在线，连续两轮查当日委托都没有这笔，认定没送达",
+                    error_code=ERROR_NOT_DELIVERED,
+                )
+                self._background_confirmations.pop(intent_id, None)
+                report["not_delivered"].append(updated)
+            else:
+                report["pending"].append(row)
+        for row in watch:
+            intent_id = str(row["intent_id"])
+            tag = self._order_tag(adapter_provider, intent_id)
+            matches = [item for item in orders if order_belongs_to_intent(item, intent_id, tag)]
+            if len(matches) != 1:
+                continue
+            self.intent_store.reopen_undelivered_intent(
+                intent_id, error_code=ERROR_NOT_DELIVERED,
+                reason="认定没送达后，这笔委托又出现在券商当日委托里（晚到），改回按券商真实状态记账",
+            )
+            report["late"].append(self._apply_found_order(intent_id, matches[0]))
+        return report
 
     def request_cancel(
         self,
@@ -670,27 +1153,37 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             )
         try:
             return bool(self.call(adapter_provider, "cancel_order", order_id, timeout=timeout))
+        except Exception as exc:
+            # 2026-12-03：撤单没回应或报错不再封锁通道、不再重启。请求没发到引擎的，订单状态没变；
+            # 其余记成 RECOVERY_REQUIRED（有券商单号），后台每30秒按单号查当日委托改回真实状态。
+            if not getattr(exc, "not_sent", False):
+                self._mark_cancel_unknown(order_id, account_fingerprint, business_date, exc)
+            raise
         except BaseException as exc:
             try:
-                current = self.intent_store.get_by_broker_order_id(
-                    order_id,
-                    account_fingerprint=account_fingerprint,
-                    business_date=business_date,
-                )
-                if current is not None and str(current["status"]) not in TERMINAL_STATUSES:
-                    self.intent_store.transition_intent(
-                        str(current["intent_id"]),
-                        STATUS_RECOVERY_REQUIRED,
-                        expected_statuses={str(current["status"])},
-                        reason="撤单调用异常，订单终态未知",
-                        error_code=type(exc).__name__,
-                        error_message=str(exc),
-                    )
+                self._mark_cancel_unknown(order_id, account_fingerprint, business_date, exc)
             finally:
                 self._notify_recovery_required(
-                    f"撤单调用异常且终态未知:order={order_id} {type(exc).__name__}:{exc}"
+                    f"撤单被中止且终态未知:order={order_id} {type(exc).__name__}:{exc}"
                 )
             raise
+
+    def _mark_cancel_unknown(self, order_id: str, account_fingerprint: str, business_date: str,
+                             exc: BaseException) -> None:
+        current = self.intent_store.get_by_broker_order_id(
+            order_id,
+            account_fingerprint=account_fingerprint,
+            business_date=business_date,
+        )
+        if current is not None and str(current["status"]) not in TERMINAL_STATUSES:
+            self.intent_store.transition_intent(
+                str(current["intent_id"]),
+                STATUS_RECOVERY_REQUIRED,
+                expected_statuses={str(current["status"])},
+                reason="撤单调用异常，订单终态未知",
+                error_code=type(exc).__name__,
+                error_message=str(exc),
+            )
 
     def query_order_fill(
         self,
@@ -765,6 +1258,9 @@ class IntentSerializedBrokerProxy(SerializedBrokerProxy):
 
     def cancel_order(self, order_id: str) -> bool:
         return self._intent_service.request_cancel(self._adapter_provider, order_id)
+
+    def reconcile_unknown_intents(self) -> dict[str, list[dict[str, Any]]]:
+        return self._intent_service.reconcile_unknown_intents(self._adapter_provider)
 
     def get_order_fill(self, order_id: str) -> OrderFill:
         return self._intent_service.query_order_fill(self._adapter_provider, order_id)

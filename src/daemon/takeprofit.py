@@ -18,9 +18,11 @@ from src.daemon.state import _position_manual_exit_only, load_positions
 from src.daemon.plans import _configured_exit_pov_handoff_time
 from src.daemon.qmt import _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
+from src.broker_execution_service import SUBMIT_MAX_HOLD_SECONDS
 from src.daemon.sell import (
     _alert_exit_safety_once,
     _apply_known_exit_fill,
+    _clock_before,
     _exit_intent_by_broker_order_id,
     _exit_order_submission_block_reason,
     _normalize_exit_slice_quantity,
@@ -29,6 +31,8 @@ from src.daemon.sell import (
     _safe_new_exit_order_quantity,
     _update_exit_order_intent,
 )
+
+TAKEPROFIT_CANCEL_AT = datetime.time(14, 45)  # 起撤未成交的止盈单，不再发新的
 
 
 def _takeprofit_submission_label(submitted_at: datetime.time) -> str:
@@ -288,10 +292,18 @@ def _takeprofit_handle_position(
             signal_date=str(pos.get("signal_date", "")),
             planned_exit_date=str(pos.get("planned_exit_date", "")),
             purpose="CLOSE",
+            # 第2次起加轮次：统一执行通道放弃过的一笔（同一来源键）不会再发，
+            # 卖出不按“当天放弃”，下一轮换新来源键重挂（2026-12-03）。
             source_key=(
                 f"TAKEPROFIT|{today_str}|{pos.get('order_id', '')}|{ts_code}"
+                + (f"|第{place_tries[short]}轮" if place_tries[short] > 1 else "")
             ),
             metadata={"execution_channel": "盘中止盈", "name": name_s},
+            # 14:45起撤止盈单，午后重试不越过它；其余时段按交易时段截止。
+            submit_deadline=(
+                _clock_before(TAKEPROFIT_CANCEL_AT, 10)
+                if datetime.time(13, 0) <= now_beijing().time() < TAKEPROFIT_CANCEL_AT else ""
+            ),
         )
         blocked = _exit_order_submission_block_reason()
         if blocked:
@@ -311,7 +323,17 @@ def _takeprofit_handle_position(
             )
             log.error("[盘中止盈] %s PREPARED后触发时间门禁:%s", ts_code, blocked)
             return
-        result = _polite_qmt("place_order", (request,))
+        # 统一执行通道掉线时等恢复、没回应时核实后重发，最长约5分钟，调用时限要盖住它；
+        # 拿不到QMT锁说明根本没发出，标成被拒，下一轮再挂，不能留成“状态未知”挡住收盘平仓。
+        place_call: dict[str, bool] = {}
+        result = _polite_qmt(
+            "place_order", (request,), lock_timeout=30.0,
+            call_timeout=SUBMIT_MAX_HOLD_SECONDS + 60.0, outcome=place_call,
+        )
+        if result is None and not place_call.get("called", False):
+            _update_exit_order_intent(intent_token, status="REJECTED", terminal_known=True)
+            log.warning("[盘中止盈] %s QMT通道正忙，本轮没有发单，下一轮再挂。", ts_code)
+            return
         if result is None:
             # 调用可能已送达券商；PREPARED保持全量未知占用，严禁下轮
             # 因query_orders暂时查不到就重复预挂。
@@ -406,10 +428,16 @@ def _intraday_takeprofit_monitor() -> None:
             if not due:
                 time.sleep(300); continue   # 无当日到期持仓：不碰QMT，5分钟后再看
 
-            def _polite_qmt(fn_name: str, args: tuple = (), lock_timeout: float = 3.0, call_timeout: float = 8.0):
-                """礼让式QMT调用：拿不到锁或调用超时都返回None放弃，绝不堵塞他人。"""
+            def _polite_qmt(fn_name: str, args: tuple = (), lock_timeout: float = 3.0, call_timeout: float = 8.0,
+                            outcome: dict[str, bool] | None = None):
+                """礼让式QMT调用：拿不到锁或调用超时都返回None放弃，绝不堵塞他人。
+                outcome给了就记下有没有真的调用（called），区分“没发出”和“发了没结果”。"""
                 if not _qmt_lock.acquire(timeout=lock_timeout):
+                    if outcome is not None:
+                        outcome["called"] = False
                     return None
+                if outcome is not None:
+                    outcome["called"] = True
                 try:
                     result: list[Any] = []; err: list[BaseException] = []
                     def _run() -> None:
@@ -483,7 +511,7 @@ def _intraday_takeprofit_monitor() -> None:
                         return to_int(first_present(od2, ["order_status", "m_nOrderStatus", "status"], -1), -1)
                 return -2
 
-            cancel_window = t >= datetime.time(14, 45)
+            cancel_window = t >= TAKEPROFIT_CANCEL_AT
             # 可发新委托的时段：9:20~9:25（竞价申报）、9:30~11:30、13:00~14:45。
             # 午休、9:25~9:30静默期等非交易时间不发委托（无论是否刚重启），
             # 已挂单的成交监控/撤单照常。

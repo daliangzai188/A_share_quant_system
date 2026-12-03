@@ -121,7 +121,11 @@ def _cancel_active_close_orders_for_auction_locked(
                 continue
             oid = str(first_present(data, ["order_id", "m_nOrderID"], ""))
             if oid:
-                adapter.cancel_order(oid)
+                try:
+                    adapter.cancel_order(oid)
+                except Exception as exc:
+                    # 撤单没回应不封锁通道（2026-12-03）；照样等它的真实状态，没撤掉就返回False由下一轮再撤。
+                    logger().warning("[收盘竞价交接] 撤单%s没有确认（%s），按委托真实状态继续核对", oid, exc)
                 found.append(oid)
     if not found:
         return True

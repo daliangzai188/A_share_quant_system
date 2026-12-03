@@ -20,6 +20,7 @@ from pathlib import Path
 from qmt_inner.protocol import (
     PROTOCOL, atomic_json, canonical, read_json, remove_file, signature, lock_owner,
     LINK_DOWN_MARKS, link_down_status,  # noqa: F401  掉线判断（2026-12-03），定义在 protocol 供门禁共用
+    PREOPEN_GAP_FILL_PREFIXES, preopen_gap_fill, submission_tag,  # noqa: F401  定义在 protocol，QMT 外下单入口共用
 )
 
 
@@ -28,15 +29,6 @@ class PendingSubmission(Exception):
 
 
 ENGINE_REVISION = '20260917-order-tag-limits-v3'
-
-# 2026-12-02 (user approved): L/M buy the auction shortfall at the open price. Exchanges accept
-# orders 09:25-09:30 and match them at 09:30, so only these BUY orders may be submitted then.
-# Cancels and every other order keep the original sessions.
-PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
-
-
-def preopen_gap_fill(p):
-    return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
 
 
 def plain(value):
@@ -471,7 +463,7 @@ class Engine:
             raise
         except Exception as exc:
             intent = p.get('metadata', {}).get('_execution_intent_id', '')
-            tag = 'AS' + hashlib.sha256((self.account + ':' + intent).encode()).hexdigest()[:28]
+            tag = submission_tag(self.account, intent)
             saved = self.db.execute('SELECT state FROM submissions WHERE tag=?', (tag,)).fetchone()
             if saved is None:
                 # There is proof that passorder was never reached. Distinguish a
@@ -483,7 +475,7 @@ class Engine:
         intent = p.get('metadata', {}).get('_execution_intent_id', '')
         if not intent:
             raise RuntimeError('Missing execution intent id')
-        tag = 'AS' + hashlib.sha256((self.account + ':' + intent).encode()).hexdigest()[:28]
+        tag = submission_tag(self.account, intent)
         saved = self.db.execute('SELECT * FROM submissions WHERE tag=?', (tag,)).fetchone()
         if saved:
             if saved['payload'] != canonical(p):

@@ -649,6 +649,7 @@ def _get_qmt_execution_service() -> IntentBrokerExecutionService:
                 default_timeout=35.0,
                 timeout_callback=_on_qmt_execution_timeout,
                 recovery_required_callback=_on_broker_result_unknown,
+                submit_event_callback=_on_submit_event,
             )
         return _qmt_execution_service
 
@@ -1071,6 +1072,45 @@ def _on_broker_result_unknown(reason: str, sequence: int) -> None:
         clear_qmt_cache=True,
     )
 
+
+
+def _on_submit_event(event: str, info: dict[str, Any]) -> None:
+    """下单入口的重试结果（2026-12-03 用户要求）：今日放弃、结果未知、掉线或没回应后重发成功，都推送。
+
+    同一策略、同一股票、同一方向10分钟内只推一次，长时间掉线时开盘后补仓每一片都放弃也不会刷屏。"""
+
+    leg = str(info.get("strategy_leg", "") or "")
+    code = str(info.get("ts_code", "") or "")
+    name = str(info.get("name", "") or "")
+    side = "买入" if str(info.get("side", "")).upper() == "BUY" else "卖出"
+    channel = str(info.get("channel", "") or "")
+    what = f"策略={leg} {code} {name} {side}{int(info.get('quantity', 0) or 0)}股" + (f"（{channel}）" if channel else "")
+    reason = str(info.get("reason", "") or "")
+    deadline = str(info.get("deadline", "") or "")
+    if event == "gave_up" and side == "卖出":
+        # 卖出不按“当天放弃”（2026-12-03 用户决定）：放弃的只是这一笔。
+        title = f"⚠️ {leg}卖出这一笔没发出去，稍后补挂"
+        body = (f"{what}：{reason}" + (f"（这一笔有效时间到{deadline}）" if deadline else "")
+                + "。这一笔放弃；平仓看门狗和后面的卖出步骤会按同样规则补挂，今天卖不掉的明天开盘接着卖。")
+        logger().error("⚠️ [卖出这一笔放弃] %s：%s", what, reason)
+    elif event == "gave_up":
+        title = f"⚠️ {leg}{side}没发出去，本笔今日取消"
+        body = (f"{what}：{reason}。本笔今日取消、不再重发" + (f"（有效时间到{deadline}）" if deadline else "")
+                + "；策略后面的步骤照原规则继续（如开盘前预挂、开盘后补仓）。")
+        logger().error("⚠️ [下单放弃] %s：%s", what, reason)
+    elif event == "unknown":
+        title = f"⚠️ {leg}{side}结果未知，后台核实中"
+        body = (f"{what}：{reason}。" + ("核实前同策略不再买入，" if side == "买入" else
+                "平仓核算按券商真实委托算，不会重复卖，")
+                + "后台每30秒查一次券商当日委托：查到就按真实委托记账，券商在线、连续两轮查不到就认定没送达，都会再推送。")
+        logger().error("⚠️ [下单结果未知] %s：%s", what, reason)
+    elif event == "sent_after_retry":
+        title = f"✅ {leg}{side}重发成功"
+        body = f"{what}：券商掉线或没回应后重发，已被券商受理（委托在券商可查到）。"
+        logger().warning("✅ [下单重发成功] %s", what)
+    else:
+        return
+    _notify_once_per(f"submit_event:{event}:{leg}:{code}:{side}", 600, title, body, level="timeSensitive")
 
 # 快照不通过的推送（2026-11-18 用户要求优化）：QMT 偶尔返回空持仓列表（当天5段，最长15:17~15:23约7分钟，
 # 都自己恢复），以前每段都推一次。改为连续不通过满10分钟才推（写明持续多久和原因），之后每30分钟最多
@@ -2096,8 +2136,8 @@ def _recover_trade_execution_state_once() -> RecoveryOutcome:
         trades=trades or [],
         broker_online=broker_online,
     )
-    if outcome.status == "PASS":
-        _project_recovered_buy_intents(positions or [])
+    # 2026-12-03：有核实不了的意图也照样补写其它已成交的买单（只补写有成交、还没进持仓的，和那几笔无关）
+    _project_recovered_buy_intents(positions or [])
     return outcome
 
 
@@ -2137,18 +2177,29 @@ def _recovered_buy_exit_n_days(intent: dict[str, Any]) -> int:
     return int(value)
 
 
-def _project_recovered_buy_intents(broker_positions: Any) -> int:
+def _project_recovered_buy_intents(
+    broker_positions: Any,
+    *,
+    only_intent_ids: set[str] | None = None,
+    execution_channel: str = "启动交易恢复",
+) -> int:
     """将已由QMT确认成交的BUY意图补写到positions.json。
 
     这是“券商已成交、daemon在record_buy前退出”的通用恢复闭环。
     只使用意图累计成交量和券商真实持仓交叉确认；数量对不上就抛错，
     让启动恢复门禁持续阻断，不会猜测归属。
+
+    only_intent_ids：盘中只补写这些意图（2026-12-03：晚到的委托、调用方已放弃后才在券商出现的委托，
+    策略流程不知道它们，成交要由这里计入持仓、按计划卖出日卖出）；其余意图由各策略流程自己记账，
+    盘中不碰，免得和策略流程同时写同一笔。
     """
     store = _trade_intent_store()
     account = _exit_account_fingerprint()
     intents = store.list_buy_intents_requiring_position_projection(
         account_fingerprint=account
     )
+    if only_intent_ids is not None:
+        intents = [item for item in intents if str(item.get("intent_id", "")) in only_intent_ids]
     if not intents:
         return 0
     broker_by_code = {
@@ -2215,7 +2266,7 @@ def _project_recovered_buy_intents(broker_positions: Any) -> int:
             strategy_leg=str(intent.get("strategy_leg", "") or "").upper(),
             exit_n_days=_recovered_buy_exit_n_days(intent),
             traded_at=str(metadata.get("traded_at", "") or ""),
-            execution_channel="启动交易恢复",
+            execution_channel=execution_channel,
             planned_order_qty=int(intent.get("target_qty", 0) or filled_qty),
             planned_exit_date_override=str(intent.get("planned_exit_date", "") or ""),
             strategy_branch_id=str(metadata.get("strategy_branch_id", "") or ""),
@@ -2232,6 +2283,150 @@ def _project_recovered_buy_intents(broker_positions: Any) -> int:
             intent.get("strategy_leg", ""), ts_code, filled_qty, order_id,
         )
     return projected_count
+
+
+def _quarantine_unresolved_intents(outcome: RecoveryOutcome) -> None:
+    """启动对账核实不了的意图：记“发起它的进程已不在”（以后在券商查到按晚到委托处理：未成交的撤掉、
+    已成交的计入持仓按计划卖出），推送一次（2026-12-03）。"""
+
+    store = _trade_intent_store()
+    items = []
+    for item in outcome.unresolved:
+        intent_id = str(item.get("intent_id", "") or "")
+        current = store.get_intent(intent_id) if intent_id else None
+        if current is not None:
+            status = str(current["status"])
+            try:
+                store.transition_intent(intent_id, status, expected_statuses={status},
+                                        reason="启动对账核实不了，隔离并交后台继续核实",
+                                        metadata_patch={"caller_gave_up": True})
+            except Exception as exc:
+                logger().warning("隔离意图%s时补记标记失败（不影响隔离）：%s", intent_id, exc)
+            side = "买入" if str(current.get("side", "")).upper() == "BUY" else "卖出"
+            items.append(f"{current.get('strategy_leg', '')} {current.get('ts_code', '')} {side}")
+        logger().warning("⚠️ [交易恢复] 隔离核实不了的意图 %s %s：%s", item.get("ts_code", ""), intent_id,
+                         item.get("reason", ""))
+    write_broker_health("trade_recovery_quarantined", error="；".join(items[:3]))
+    _notify_once_per(
+        "trade_recovery_quarantined", 1800, "⚠️ 有委托结果未知，已隔离，其余交易照常",
+        f"{len(items)}笔委托在券商查不到唯一对应（{'；'.join(items[:5])}）。这几笔所在策略核实前不再买入、"
+        "卖出照常，其余策略照常交易；后台每30秒查一次券商当日委托，核实后再推送。",
+        level="timeSensitive",
+    )
+
+
+_UNKNOWN_RECONCILE_INTERVAL_SEC = 30
+
+
+def _unknown_order_reconciler() -> None:
+    """后台线程：交易日09:10~15:30每30秒核实结果未知的委托、处理晚到的委托（2026-12-03）。"""
+
+    log = logger()
+    while not _PROCESS_RECOVERY_EVENT.is_set():
+        try:
+            now = now_beijing()
+            if is_trade_day(now.date()) and datetime.time(9, 10) <= now.time() <= datetime.time(15, 30):
+                _reconcile_unknown_orders_once()
+        except Exception as exc:
+            log.error("后台核实结果未知的委托失败（30秒后再试）：%s", exc)
+        time.sleep(_UNKNOWN_RECONCILE_INTERVAL_SEC)
+
+
+def _describe_intent(row: dict[str, Any]) -> str:
+    metadata = dict(row.get("metadata") or {})
+    side = "买入" if str(row.get("side", "")).upper() == "BUY" else "卖出"
+    return (f"策略={row.get('strategy_leg', '')} {row.get('ts_code', '')} {metadata.get('name', '')} "
+            f"{side}{int(row.get('target_qty', 0) or 0)}股")
+
+
+def _reconcile_unknown_orders_once() -> dict[str, list[dict[str, Any]]]:
+    config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+    if not (config.get("broker_adapter_enabled") and config.get("qmt_enabled")
+            and config.get("broker", {}).get("enabled")):
+        return {}
+    broker_cfg = config.get("broker", {})
+    with _qmt_lock:
+        report = _qmt_get(broker_cfg).reconcile_unknown_intents()
+    log = logger()
+    for row in report.get("resolved", []):
+        log.warning("✅ [后台核实] %s 在券商查到委托%s，已按真实状态记账：%s", _describe_intent(row),
+                    row.get("broker_order_id", ""), row.get("status", ""))
+        _notify("buy_result", "✅ 结果未知的委托已核实",
+                f"{_describe_intent(row)}：券商有这张委托（{row.get('broker_order_id', '')}），已按真实状态记账。",
+                level="timeSensitive")
+    for row in report.get("not_delivered", []):
+        log.warning("✅ [后台核实] %s 券商在线、连续两轮查不到，认定没送达", _describe_intent(row))
+        _notify("buy_result", "✅ 结果未知的委托已核实：没送达",
+                f"{_describe_intent(row)}：券商在线，连续两轮查当日委托都没有这笔，认定没送达、已取消"
+                + ("；同策略恢复正常买入。" if str(row.get("side", "")).upper() == "BUY"
+                   else "；卖出由平仓看门狗按同样规则补挂。"), level="timeSensitive")
+    for row in report.get("late", []):
+        log.error("⚠️ [晚到委托] %s 在券商出现，委托%s，状态%s", _describe_intent(row),
+                  row.get("broker_order_id", ""), row.get("status", ""))
+        _notify("buy_result", "⚠️ 晚到的委托在券商出现",
+                f"{_describe_intent(row)}：原先认定没送达或已放弃，现在券商当日委托里有这张（{row.get('broker_order_id', '')}，"
+                f"状态{row.get('status', '')}）。"
+                + ("还没成交的部分能撤就撤，已成交的计入持仓、按计划卖出日卖出。"
+                   if str(row.get("side", "")).upper() == "BUY"
+                   else "卖单保留不撤，平仓核算已把它算进去，不会重复卖。"),
+                level="timeSensitive", call=True)
+    _handle_late_intents(broker_cfg)
+    return report
+
+
+def _is_late_intent(row: dict[str, Any]) -> bool:
+    metadata = dict(row.get("metadata") or {})
+    return bool(metadata.get("late_arrival") or metadata.get("caller_gave_up"))
+
+
+def _handle_late_intents(broker_cfg: dict[str, Any]) -> None:
+    """晚到的买单：没成交完的能撤就撤（策略流程不知道它，留着会多买），已成交的计入持仓、
+    按计划卖出日卖出（2026-12-03）。
+
+    晚到的卖单不撤：它做的正是要做的事。平仓核算按券商委托备注把它算进已卖/在途，不会重复卖；
+    午后连续竞价的余单由14:56:20收盘交接按备注统一撤掉、14:57按集合竞价重报，止盈单由止盈线程认领。"""
+
+    from src.market_rules import order_cancel_allowed
+    from src.trade_intent_store import STATUS_PARTIALLY_FILLED, STATUS_RECOVERY_REQUIRED, STATUS_SUBMITTED, TERMINAL_STATUSES
+
+    store = _trade_intent_store()
+    account = _exit_account_fingerprint()
+    today = today_beijing().strftime("%Y%m%d")
+    log = logger()
+    open_late = [
+        row for row in store.list_recoverable_intents(account_fingerprint=account, business_date_on_or_before=today)
+        if str(row.get("business_date", "")) == today and _is_late_intent(row)
+        and str(row.get("side", "")).upper() == "BUY"
+        and str(row.get("broker_order_id", "") or "") and str(row.get("status", "")) != STATUS_RECOVERY_REQUIRED
+    ]
+    for row in open_late:
+        order_id = str(row["broker_order_id"])
+        with _qmt_lock:
+            proxy = _qmt_get(broker_cfg)
+            proxy.get_order_fill(order_id)  # 按券商真实状态更新这笔意图
+        current = store.get_intent(str(row["intent_id"])) or row
+        if str(current.get("status", "")) in {STATUS_SUBMITTED, STATUS_PARTIALLY_FILLED} and order_cancel_allowed(now_beijing()):
+            try:
+                with _qmt_lock:
+                    _qmt_get(broker_cfg).cancel_order(order_id)
+                log.warning("⚠️ [晚到委托] 已撤 %s 委托%s 还没成交的部分", _describe_intent(current), order_id)
+            except Exception as exc:
+                log.error("⚠️ [晚到委托] 撤 %s 委托%s 失败（30秒后再试）：%s", _describe_intent(current), order_id, exc)
+    after_close = now_beijing().time() >= datetime.time(15, 0)  # 收盘后不会再成交，部成的也按已成交量计入
+    to_project = {
+        str(row["intent_id"])
+        for row in store.list_buy_intents_requiring_position_projection(account_fingerprint=account)
+        if _is_late_intent(row) and (str(row.get("status", "")) in TERMINAL_STATUSES or after_close)
+    }
+    if not to_project:
+        return
+    with _qmt_lock:
+        _account, positions = _qmt_query_account_positions(_qmt_get(broker_cfg))
+    projected = _project_recovered_buy_intents(positions or [], only_intent_ids=to_project,
+                                               execution_channel="晚到委托补记")
+    if projected:
+        _notify("buy_result", "⚠️ 晚到委托的成交已计入持仓",
+                f"{projected}笔晚到委托的买入成交已计入持仓，按各自计划卖出日卖出。", level="timeSensitive")
 
 
 def _validate_local_execution_state_for_startup() -> dict[str, int]:
@@ -2292,27 +2487,20 @@ def wait_for_trade_recovery_gate() -> None:
                     local_state["pov_items"],
                 )
                 return
-            short_reasons = "；".join(
-                f"{item.get('ts_code', '')}:{item.get('reason', '')}"
-                for item in outcome.unresolved[:3]
+            # 2026-12-03（用户要求：一笔下单出问题不能卡死整个程序）：核实不了的意图只隔离它自己——
+            # 它仍是未终态，同一资金族（ACE/M/L）在核实前不会再买（统一下单入口的同族买单互斥），
+            # 卖出不会多卖（QMT 引擎按可卖数量拦），其余交易照常启动；后台每30秒继续核实。
+            _quarantine_unresolved_intents(outcome)
+            local_state = _validate_local_execution_state_for_startup()
+            log.warning(
+                "⚠️ 交易恢复门禁放行（隔离%d笔核实不了的意图，其余交易照常）：待恢复%d笔，已对账%d笔，"
+                "仍在券商活跃%d笔，recovery_id=%s；本地状态校验=持仓%d/待确认买单%d/退出意图%d/D接力%d/POV条目%d。",
+                outcome.unresolved_count, outcome.recoverable_count, outcome.recovered_count,
+                outcome.active_count, outcome.recovery_id, local_state["positions"],
+                local_state["pending_buys"], local_state["exit_intents"], local_state["d_relay_active"],
+                local_state["pov_items"],
             )
-            log.critical(
-                "🛑 交易恢复门禁阻断：%d笔意图无唯一券商证据；%s；"
-                "禁止启动任何交易任务。",
-                outcome.unresolved_count,
-                short_reasons,
-            )
-            write_broker_health("trade_recovery_blocked", error=short_reasons)
-            write_heartbeat("trade_recovery_blocked")
-            _notify_once_per(
-                "trade_recovery_blocked",
-                1800,
-                "🛑 交易恢复门禁已阻断",
-                f"{outcome.unresolved_count}笔未终态交易意图无法与QMT真实委托/成交唯一对应。"
-                "系统已停在交易线程启动前，不会盲目重发。请核对控制台恢复日志和QMT委托。",
-                level="critical",
-                call=True,
-            )
+            return
         except Exception as exc:
             log.exception("交易恢复门禁第%d轮异常：%s", round_no, exc)
             write_broker_health("trade_recovery_error", error=exc, failure_count=round_no)

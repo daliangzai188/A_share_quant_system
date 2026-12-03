@@ -246,7 +246,11 @@ def _cancel_active_exit_pov_orders_locked(
             oid = str(first_present(data, ["order_id", "m_nOrderID"], ""))
             code = str(first_present(data, ["stock_code", "m_strInstrumentID", "ts_code"], ""))
             if oid:
-                adapter.cancel_order(oid)
+                try:
+                    adapter.cancel_order(oid)
+                except Exception as exc:
+                    # 撤单没回应不封锁通道（2026-12-03）；照样等它的真实状态，没撤掉就返回False。
+                    logger().warning("[卖出POV交接] 撤单%s没有确认（%s），按委托真实状态继续核对", oid, exc)
                 found.append((oid, code))
     if not found:
         return True

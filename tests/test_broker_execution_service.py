@@ -182,12 +182,18 @@ class IntentBrokerExecutionServiceTests(unittest.TestCase):
             self.assertEqual(row["broker_order_id"], first.order_id)
             service.shutdown()
 
-    def test_unknown_submit_result_blocks_blind_retry(self) -> None:
+    def test_unknown_submit_result_is_checked_not_poisoned(self) -> None:
+        """2026-12-03 起：发出后结果未知不再封锁通道、不再重启进程；先到券商当日委托核实，
+        券商在线、连续两次查不到才认定没送达。午休时段（不在可下单时段）只发一次、不重发。"""
+
+        import datetime as dt
+
         class ExplodingAdapter(FakeAdapter):
             def place_order(self, request: OrderRequest) -> OrderResult:
                 self._enter(f"place:{request.remark}")
                 raise RuntimeError("QMT reply lost")
 
+        noon = dt.datetime(2026, 8, 17, 12, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "execution_events.sqlite3"
             adapter = ExplodingAdapter()
@@ -198,19 +204,21 @@ class IntentBrokerExecutionServiceTests(unittest.TestCase):
                 business_date_provider=lambda: "20260817",
                 default_timeout=2,
                 recovery_required_callback=lambda reason, _sequence: recovery_reasons.append(reason),
+                now_provider=lambda: noon,
+                sleep=lambda _seconds: None,
             )
             proxy = service.proxy(lambda: adapter)
-            with self.assertRaisesRegex(RuntimeError, "reply lost"):
-                proxy.place_order(self._request())
-            row = TradeIntentStore(path).list_recoverable_intents()[0]
-            self.assertEqual(row["status"], STATUS_RECOVERY_REQUIRED)
-            with self.assertRaisesRegex(RuntimeError, "中毒|禁止重发"):
-                proxy.place_order(self._request())
-            with self.assertRaisesRegex(RuntimeError, "中毒"):
-                proxy.query_account()
-            self.assertEqual(adapter.calls, ["place:盘前买入-20260817"])
-            self.assertEqual(len(recovery_reasons), 1)
-            self.assertIn("结果未知", recovery_reasons[0])
+            result = proxy.place_order(self._request())
+            self.assertFalse(result.accepted)
+            self.assertTrue(result.message.startswith("SUBMIT_GAVE_UP"))
+            row = TradeIntentStore(path).get_intent(result.intent_id)
+            self.assertEqual((row["status"], row["error_code"]), (STATUS_CANCELLED, "SUBMIT_NOT_DELIVERED"))
+            again = proxy.place_order(self._request())  # 同一来源键再调用：今天不再发
+            self.assertFalse(again.accepted)
+            self.assertEqual(proxy.query_account().account_id, "masked")  # 通道没封锁
+            self.assertEqual(adapter.calls.count("place:盘前买入-20260817"), 1)
+            self.assertEqual(recovery_reasons, [])
+            self.assertFalse(service.metrics()["poisoned"])
             service.shutdown()
 
     def test_fill_and_cancel_update_same_authoritative_intent(self) -> None:

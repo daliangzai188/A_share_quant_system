@@ -95,6 +95,9 @@ class OrderRequest:
     purpose: str = ""
     source_key: str = ""
     metadata: dict[str, Any] | None = None
+    # 调用方给的最晚提交时间（北京时间HH:MM:SS，空=只按交易时段）。统一执行通道掉线等待、
+    # 核实后重发都不越过它，例如收盘交接前的平仓单（2026-12-03）。不进交易意图，不影响幂等。
+    submit_deadline: str = ""
 
 
 @dataclass(frozen=True)

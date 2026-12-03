@@ -64,6 +64,7 @@ from src.daemon.plans import (
 )
 from src.daemon.qmt import (
     _print_account_status,
+    _unknown_order_reconciler,
     qmt_is_critical_window,
     reconcile_positions_with_broker,
     wait_for_qmt_startup_gate,
@@ -871,6 +872,12 @@ def _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has
         target=_exit_pov_monitor,
         daemon=True,
         name="exit-pov",
+    ).start()
+    # 2026-12-03：后台每30秒核实结果未知的委托、处理晚到的委托（下单没回应不再重启程序）
+    threading.Thread(
+        target=_unknown_order_reconciler,
+        daemon=True,
+        name="unknown-order-reconciler",
     ).start()
     if startup_has_position:
         log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过D/E盘中补开仓逻辑。")

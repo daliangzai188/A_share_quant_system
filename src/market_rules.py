@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import datetime as _dt
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
 from typing import Iterable
@@ -211,3 +212,42 @@ def orderable_buy_quantity(
     if segment == "bj":
         return raw if raw >= 100 else 0
     return (raw // 100) * 100
+
+
+# 下单有效时间（2026-12-03，用户定的规则）：一笔委托只在它要参加的那一次撮合之前有效，
+# 发不出去、没有回应时可以重试，但过了截止时间，哪怕还有重试次数也取消。截止时间留10秒余量：
+#   09:15~09:25 集合竞价（09:25撮合）→ 09:24:50
+#   09:25~09:30 只收开盘前预挂的买单（09:30开盘撮合）→ 09:29:50
+#   09:30~11:30 上午连续竞价 → 11:29:50
+#   13:00~15:00 下午连续竞价和收盘集合竞价（15:00撮合）→ 14:59:50
+ORDER_SUBMIT_MARGIN_SECONDS = 10
+_ORDER_SUBMIT_WINDOWS = (
+    (_dt.time(9, 15), _dt.time(9, 25), False),
+    (_dt.time(9, 25), _dt.time(9, 30), True),
+    (_dt.time(9, 30), _dt.time(11, 30), False),
+    (_dt.time(13, 0), _dt.time(15, 0), False),
+)
+
+
+def order_submit_deadline(now: _dt.datetime, *, preopen_buy: bool = False) -> _dt.datetime | None:
+    """当前时刻（北京时间）这笔委托最晚还能发到什么时候；不在可下单时段返回 None。
+
+    preopen_buy：09:25~09:30 只有开盘前预挂的买单可以发，其它委托这段时间返回 None。
+    """
+    clock = now.time().replace(tzinfo=None)
+    for start, end, preopen_only in _ORDER_SUBMIT_WINDOWS:
+        if start <= clock < end:
+            if preopen_only and not preopen_buy:
+                return None
+            deadline = _dt.datetime.combine(now.date(), end, tzinfo=now.tzinfo) - _dt.timedelta(
+                seconds=ORDER_SUBMIT_MARGIN_SECONDS)
+            return deadline if now < deadline else None
+    return None
+
+
+def order_cancel_allowed(now: _dt.datetime) -> bool:
+    """此刻（北京时间）交易所接不接受撤单：09:20~09:25、09:25~09:30、14:57~15:00 不能撤，其余交易时段可以。
+    与 QMT 里引擎的撤单时段一致（qmt_inner/engine.py trading_time(cancel=True)）。"""
+    clock = now.time().replace(tzinfo=None)
+    return (_dt.time(9, 15) <= clock < _dt.time(9, 20) or _dt.time(9, 30) <= clock < _dt.time(11, 30)
+            or _dt.time(13, 0) <= clock < _dt.time(14, 57))

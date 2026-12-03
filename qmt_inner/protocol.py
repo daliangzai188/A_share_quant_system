@@ -27,6 +27,32 @@ def link_down_status(account_row):
                 down.append(text)
     return ', '.join(down)
 
+# 2026-12-02（用户同意）：L/M 竞价没买够的部分按开盘价开盘前预挂。交易所 09:25~09:30 收单、09:30 撮合，
+# 只有这两类买单可以在这段时间发；撤单和其它委托仍按原时段。QMT 里的引擎和 QMT 外的下单入口
+# （算这笔委托的有效截止时间）都用这一份。
+PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
+
+
+def preopen_gap_fill(p):
+    return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
+
+
+def submission_tag(account, intent_id):
+    """一笔交易意图在券商委托上的备注（m_strRemark）。QMT 里的引擎下单时写上，QMT 外核实
+    “这笔到底到没到券商”时按它在当日委托里找；两边只用这一份算法。"""
+    return 'AS' + hashlib.sha256((str(account) + ':' + str(intent_id)).encode('utf-8')).hexdigest()[:28]
+
+
+def mark_not_sent(exc):
+    """标记这个异常发生在请求写出之前：引擎没收到，确定没下单（2026-12-03）。QMT 外的下单入口
+    据此按“没发出去”处理、等恢复后重发，而不是按“结果未知”。保留原异常类型和文字。"""
+    try:
+        exc.not_sent = True
+    except Exception:
+        pass  # 可以忽略：个别内置异常不能加属性，按原来的“结果未知”处理，不会重复下单
+    return exc
+
+
 # Windows Defender、索引器或另一个 Python 进程可能会短暂以不共享删除/读取的
 # 方式打开文件。文件通道本身仍然正常时，这类 sharing violation 不能被上层
 # 解释成 QMT 账户断开。总等待约 1.5 秒，仍失败则保持原异常并 fail-closed。
@@ -193,9 +219,13 @@ class FileClient:
         return self.call('hello', {})
 
     def call(self, method, params):
-        hb = self.heartbeat()
+        # 请求文件写出之前的失败（心跳过期、桥重启、写请求失败）都说明引擎没收到，标成“没发出去”。
+        try:
+            hb = self.heartbeat()
+        except Exception as exc:
+            raise mark_not_sent(exc)
         if self.instance != hb['instance']:
-            raise RuntimeError('QMT inner bridge restarted; reconnect and reconcile before trading')
+            raise mark_not_sent(RuntimeError('QMT inner bridge restarted; reconnect and reconcile before trading'))
         rid = uuid.uuid4().hex
         now = time.time()
         timeout = self.timeout if method in ('submit', 'cancel') else self.query_timeout
@@ -204,7 +234,11 @@ class FileClient:
                     expires=now + timeout, method=method, params=params)
         request_path = self.root / 'requests' / (rid + '.json')
         response_path = self.root / 'responses' / (rid + '.json')
-        atomic_json(request_path, dict(body=body, signature=signature(body, self.token)))
+        try:
+            atomic_json(request_path, dict(body=body, signature=signature(body, self.token)))
+        except Exception as exc:
+            # atomic_json 最后一步才原子改名成请求文件；失败就没有请求文件，引擎收不到
+            raise mark_not_sent(exc)
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             if response_path.exists():

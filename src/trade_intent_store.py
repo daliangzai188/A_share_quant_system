@@ -320,6 +320,11 @@ class TradeIntentStore:
         payload["metadata"] = json.loads(str(payload.pop("metadata_json", "{}") or "{}"))
         return payload
 
+    # 意图建好后由系统补记的标记（不是调用方给的业务字段）：同一来源键再调用做幂等比对时不算差异。
+    # position_projected_qty：成交已写进持仓投影；submit_gave_up/caller_gave_up：下单入口今日放弃这笔
+    # （2026-12-03）；late_arrival：认定没送达后又在券商出现。
+    ANNOTATION_METADATA_KEYS = frozenset({"position_projected_qty", "submit_gave_up", "caller_gave_up", "late_arrival"})
+
     @staticmethod
     def _immutable_payload(spec: TradeIntentSpec) -> dict[str, Any]:
         payload = asdict(spec)
@@ -341,6 +346,11 @@ class TradeIntentStore:
                 if existing is not None:
                     current = self._row_to_dict(existing) or {}
                     expected = self._immutable_payload(normalized)
+                    compared = dict(current)
+                    compared["metadata"] = {
+                        key: value for key, value in dict(current.get("metadata") or {}).items()
+                        if key not in self.ANNOTATION_METADATA_KEYS
+                    }
                     immutable_columns = (
                         "account_fingerprint",
                         "strategy_leg",
@@ -358,7 +368,7 @@ class TradeIntentStore:
                         "metadata",
                     )
                     mismatch = [
-                        name for name in immutable_columns if current.get(name) != expected.get(name)
+                        name for name in immutable_columns if compared.get(name) != expected.get(name)
                     ]
                     if mismatch:
                         raise ValueError(
@@ -509,6 +519,97 @@ class TradeIntentStore:
                 (str(account_fingerprint), str(business_date)),
             ).fetchall()
         return {str(row[0]) for row in rows if str(row[0] or "")}
+
+    def list_intents_with_error_code(
+        self,
+        *,
+        account_fingerprint: str,
+        business_date: str,
+        error_code: str,
+    ) -> list[dict[str, Any]]:
+        """当日带某个错误码的意图（2026-12-03：后台盯“认定没送达券商”的单子有没有晚到）。"""
+
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM trade_intents WHERE account_fingerprint=? AND business_date=? "
+                "AND error_code=? ORDER BY created_at,intent_id",
+                (str(account_fingerprint), str(business_date), str(error_code)),
+            ).fetchall()
+        return [self._row_to_dict(row) or {} for row in rows]
+
+    def list_late_filled_buys(
+        self,
+        *,
+        account_fingerprint: str,
+        business_date: str,
+        ts_code: str,
+    ) -> list[dict[str, Any]]:
+        """当日这只股票晚到并已有成交的买入意图（2026-12-03）：下单入口当时放弃或认定没送达，
+        后来在券商当日委托里出现并成交（元数据带 late_arrival 或 caller_gave_up）。"""
+
+        with self._lock, self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM trade_intents WHERE account_fingerprint=? AND business_date=? AND side='BUY' "
+                "AND ts_code=? AND filled_qty>0 ORDER BY created_at,intent_id",
+                (str(account_fingerprint), str(business_date), str(ts_code)),
+            ).fetchall()
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            item = self._row_to_dict(row) or {}
+            metadata = dict(item.get("metadata") or {})
+            if metadata.get("late_arrival") or metadata.get("caller_gave_up"):
+                result.append(item)
+        return result
+
+    def reopen_undelivered_intent(self, intent_id: str, *, error_code: str, reason: str) -> dict[str, Any]:
+        """“认定没送达券商”而取消的意图，后来在券商当日委托里出现了（晚到）：改回 RECOVERY_REQUIRED，
+        再按券商真实委托/成交记账（2026-12-03）。只认这一种情形：状态 CANCELLED、错误码相符、零成交、
+        没有券商单号；其它终态照旧不能回退。"""
+
+        now = _utc_now()
+        with self._lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = connection.execute(
+                    "SELECT * FROM trade_intents WHERE intent_id=?", (str(intent_id),)
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"交易意图不存在:{intent_id}")
+                current = self._row_to_dict(row) or {}
+                if (
+                    str(current["status"]) != STATUS_CANCELLED
+                    or str(current.get("error_code", "") or "") != str(error_code)
+                    or int(current.get("filled_qty", 0) or 0) != 0
+                    or str(current.get("broker_order_id", "") or "")
+                ):
+                    raise RuntimeError(f"交易意图不是“认定没送达”的取消单，不能改回:{intent_id}")
+                old_version = int(current["version"])
+                metadata = dict(current.get("metadata") or {})
+                metadata["late_arrival"] = True
+                connection.execute(
+                    "UPDATE trade_intents SET status=?,metadata_json=?,version=?,updated_at=? "
+                    "WHERE intent_id=? AND version=?",
+                    (STATUS_RECOVERY_REQUIRED, _canonical_json(metadata), old_version + 1, now,
+                     str(intent_id), old_version),
+                )
+                updated_row = connection.execute(
+                    "SELECT * FROM trade_intents WHERE intent_id=?", (str(intent_id),)
+                ).fetchone()
+                connection.execute(
+                    "INSERT INTO trade_intent_transitions("
+                    "intent_id,from_status,to_status,from_version,to_version,reason,"
+                    "snapshot_json,recorded_at) VALUES(?,?,?,?,?,?,?,?)",
+                    (str(intent_id), STATUS_CANCELLED, STATUS_RECOVERY_REQUIRED, old_version,
+                     old_version + 1, str(reason or ""), _canonical_json(dict(updated_row)), now),
+                )
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
+        result = self.get_intent(str(intent_id))
+        if result is None:
+            raise RuntimeError("交易意图改回后无法读取")
+        return result
 
     def list_buy_intents_requiring_position_projection(
         self,

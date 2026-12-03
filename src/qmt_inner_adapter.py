@@ -5,7 +5,7 @@ import os
 from dataclasses import asdict
 from typing import Any
 
-from qmt_inner.protocol import FileClient, load_settings
+from qmt_inner.protocol import FileClient, load_settings, submission_tag
 from src.broker_adapter import BrokerConnectionConfig, OrderRequest, OrderResult
 from src.qmt_adapter import QMTBrokerAdapter, qmt_bar_hhmm, to_float
 
@@ -84,6 +84,10 @@ class QMTInnerBrokerAdapter(QMTBrokerAdapter):
             accepted=response['accepted'], order_id=response.get('order_id', ''),
             message=response['message'], raw=response,
         )
+
+    def order_tag(self, intent_id: str) -> str:
+        """这笔意图在券商委托备注里的提交标记（QMT 引擎下单时写上）；下单入口核实“到没到券商”时按它找。"""
+        return submission_tag(self.config.account_id, intent_id)
 
     def cancel_order(self, order_id: str) -> bool:
         if self.trader is None:
