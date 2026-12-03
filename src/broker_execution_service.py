@@ -9,7 +9,7 @@ import itertools
 import queue
 import threading
 import time
-from concurrent.futures import Future, TimeoutError as FutureTimeoutError, wait as futures_wait
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
@@ -199,14 +199,17 @@ class BrokerExecutionService:
                 self._submitted += 1
 
         wait_timeout = self.default_timeout if timeout is None else max(float(timeout), 0.01)
-        # 先等命令做完，再取结果：命令自己抛的 TimeoutError（如QMT桥没回应）原样交给调用方，
-        # 不能当成“工作线程卡住”去封锁通道（Python 3.11 起 concurrent.futures.TimeoutError
-        # 就是内置 TimeoutError，直接 result(timeout) 会把两者混为一谈；QMT 里的 3.6 不混）。
-        futures_wait([command.future], timeout=wait_timeout)
+        # 必须用 future.result(timeout) 等：QMT 原生版把 Future 换成只计 QMT 能运行时间的版本，
+        # 平台冻结（10-28、10-30 回调线程卡住 50~60 秒）不算进超时，否则一次冻结就会误判通道卡死、
+        # 重启进程（回归 test_freeze 守这一条；2026-12-03 改成 concurrent.futures.wait 时绕开了它）。
+        # 超时后命令已经做完的（命令自己抛的 TimeoutError，如QMT桥没回应——Python 3.11 起
+        # concurrent.futures.TimeoutError 就是内置 TimeoutError，会在这里被接住；或刚好在超时那一刻做完），
+        # 按命令的真实结果交给调用方，不能当成“工作线程卡住”去封锁通道。
         try:
-            if not command.future.done():
-                raise FutureTimeoutError()
+            return command.future.result(timeout=wait_timeout)
         except FutureTimeoutError as exc:
+            if command.future.done():
+                return command.future.result()
             # 命令可能已经在QMT内部执行，绝不能把超时解释为“肯定未提交”。调用方必须
             # 让对应交易意图进入RECOVERY_REQUIRED，再查券商真实委托。
             reason = (
@@ -231,7 +234,6 @@ class BrokerExecutionService:
                 f"券商执行命令超时:{reason};"
                 "结果未知，执行通道已封锁，禁止盲目重发"
             ) from exc
-        return command.future.result()
 
     def call(
         self,

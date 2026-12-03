@@ -426,6 +426,49 @@ class BrokerExecutionServiceResilienceTests(unittest.TestCase):
         )
         service.shutdown()
 
+    def test_platform_freeze_does_not_count_against_timeout(self) -> None:
+        """QMT 原生版把 Future 换成只计 QMT 能运行时间的版本（平台冻结不算进超时）。执行通道必须用
+        future.result(timeout) 等，冻结才不会被误判成工作线程卡死、封锁通道重启进程（回归 test_freeze；
+        2026-12-03 曾改成 concurrent.futures.wait，绕开了它）。这里用“等待时额外放宽0.5秒”模拟冻结。"""
+
+        import concurrent.futures
+        from unittest import mock
+
+        real_result = concurrent.futures.Future.result
+
+        def freeze_aware_result(future, timeout=None):
+            return real_result(future, None if timeout is None else timeout + 0.5)
+
+        callbacks: list[tuple[str, int]] = []
+        service = BrokerExecutionService(
+            default_timeout=2, timeout_callback=lambda reason, sequence: callbacks.append((reason, sequence)))
+
+        def slow() -> str:
+            time.sleep(0.2)
+            return "done"
+
+        with mock.patch.object(concurrent.futures.Future, "result", freeze_aware_result):
+            self.assertEqual(service.call_function(slow, operation="query_account", timeout=0.05), "done")
+        self.assertEqual(callbacks, [])
+        self.assertFalse(service.metrics()["poisoned"])
+        self.assertEqual(service.call_function(lambda: "next", timeout=1), "next")
+        service.shutdown()
+
+    def test_command_own_timeout_error_reaches_caller_without_poison(self) -> None:
+        """命令自己抛的 TimeoutError（如QMT桥没回应）原样交给调用方，不当成工作线程卡住
+        （Python 3.11 起它和 concurrent.futures.TimeoutError 是同一个类）。"""
+
+        service = BrokerExecutionService(default_timeout=2)
+
+        def bridge_silent() -> str:
+            raise TimeoutError("QMT inner request timed out")
+
+        with self.assertRaisesRegex(TimeoutError, "QMT inner request timed out"):
+            service.call_function(bridge_silent, operation="query_account", timeout=1)
+        self.assertFalse(service.metrics()["poisoned"])
+        self.assertEqual(service.call_function(lambda: "next", timeout=1), "next")
+        service.shutdown()
+
     def test_timeout_poisoning_rejects_followup_and_calls_restart_hook_once(self) -> None:
         adapter = FakeAdapter()
         callbacks: list[tuple[str, int]] = []
