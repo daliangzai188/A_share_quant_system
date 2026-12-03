@@ -243,16 +243,26 @@ class TradeRecoveryCoordinator:
         只有同时具备已受理单号、账本零成交、日期确实跨日、同票无持仓、
         当日无同票委托/成交时才可安全归为 CANCELLED。任何一项存在歧义都继续
         fail-closed，不能用这条规则吞掉人工成交或真实持仓。
+
+        2026-12-03（用户同意）：提交时超时、结果未知、没拿到券商单号的买单
+        （已进入 RECOVERY_REQUIRED）同样适用。当天 09:20 券商交易服务器掉线，
+        L 竞价单没到券商却没有单号，旧规则要求单号，恢复门禁就永远阻断，
+        连次日持仓卖出也停。A股T+1：前一交易日真买到的股票，次日一定还在账户里，
+        所以跨日后账本零成交、同票无持仓、当日无同票委托/成交，足以说明没买到。
+        其余条件不变；没有单号时只认 RECOVERY_REQUIRED（提交中、已提交等状态
+        先由本轮转成 RECOVERY_REQUIRED，下一轮再判）。
         """
 
         intent_date = str(intent.get("business_date", "") or "").strip()
         current_date = str(business_date or "").strip()
         ts_code = _normalize_code(intent.get("ts_code", ""))
+        status = str(intent.get("status", "") or "")
+        has_order_id = bool(str(intent.get("broker_order_id", "") or "").strip())
         if (
             str(intent.get("side", "") or "").upper() != "BUY"
-            or str(intent.get("status", "") or "")
+            or status
             not in {STATUS_SUBMITTED, STATUS_CANCEL_REQUESTED, STATUS_RECOVERY_REQUIRED}
-            or not str(intent.get("broker_order_id", "") or "").strip()
+            or (not has_order_id and status != STATUS_RECOVERY_REQUIRED)
             or int(intent.get("filled_qty", 0) or 0) != 0
             or len(intent_date) != 8
             or len(current_date) != 8
@@ -464,8 +474,12 @@ class TradeRecoveryCoordinator:
                     str(intent["intent_id"]),
                     STATUS_CANCELLED,
                     expected_statuses={str(intent["status"])},
-                    reason="跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交",
-                    broker_order_id=order_id,
+                    reason=(
+                        "跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交"
+                        if order_id else
+                        "跨日失效：提交结果未知且无券商单号，账本零成交且同票无持仓/当日委托/成交"
+                    ),
+                    broker_order_id=order_id or None,
                 )
                 recovered += 1
                 continue

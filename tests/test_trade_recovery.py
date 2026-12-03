@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from src.trade_intent_store import (
@@ -213,6 +214,104 @@ class TradeRecoveryCoordinatorTests(unittest.TestCase):
 
             self.assertEqual(result.status, "BLOCKED")
             self.assertEqual(result.unresolved_count, 1)
+
+    # 2026-12-03：09:20 券商交易服务器掉线，L 竞价单提交超时、结果未知、没有券商单号。
+    # 当天保持阻断；次日按 T+1 证据（账本零成交、同票无持仓、当日无同票委托/成交）归为失效。
+    def _unknown_submit_without_order_id(self, store: TradeIntentStore, source_key: str) -> dict:
+        row = advance_to_prepared(store, source_key)
+        row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTING)
+        return store.transition_intent(
+            str(row["intent_id"]), STATUS_RECOVERY_REQUIRED, reason="QMT提交抛异常，结果未知"
+        )
+
+    def _recover(self, store: TradeIntentStore, business_date: str, **broker) -> object:
+        return TradeRecoveryCoordinator(store).recover(
+            daemon_boot_id="boot-" + business_date,
+            account_fingerprint="acct",
+            business_date=business_date,
+            positions=broker.get("positions", []),
+            orders=broker.get("orders", []),
+            trades=broker.get("trades", []),
+        )
+
+    def test_unknown_submit_without_order_id_blocks_same_day_then_expires_next_day(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            row = self._unknown_submit_without_order_id(store, "unknown-no-id")
+            intent_id = str(row["intent_id"])
+
+            same_day = self._recover(store, "20260817")
+            self.assertEqual(same_day.status, "BLOCKED")
+            self.assertEqual(store.get_intent(intent_id)["status"], STATUS_RECOVERY_REQUIRED)
+
+            next_day = self._recover(
+                store, "20260818", positions=[{"stock_code": "600000.SH", "volume": 600}]
+            )
+            self.assertEqual(next_day.status, "PASS")
+            self.assertEqual(next_day.recovered_count, 1)
+            recovered = store.get_intent(intent_id)
+            self.assertEqual(recovered["status"], STATUS_CANCELLED)
+            self.assertEqual(recovered["filled_qty"], 0)
+            self.assertEqual(recovered["broker_order_id"] or "", "")
+
+    def test_unknown_submit_without_order_id_still_blocks_with_same_stock_evidence(self) -> None:
+        """次日同票有持仓、当日委托或成交，都可能是那笔单真的到了券商，继续阻断。"""
+
+        evidence = {
+            "position": dict(positions=[{"stock_code": "000001.SZ", "volume": 1000}]),
+            "order": dict(orders=[{
+                "order_id": "QMT-OTHER",
+                "stock_code": "000001.SZ",
+                "order_type": 24,
+                "order_volume": 500,
+                "traded_volume": 0,
+                "order_status": 50,
+                "order_remark": "OTHER",
+            }]),
+            "trade": dict(trades=[{
+                "order_id": "QMT-OTHER",
+                "stock_code": "000001.SZ",
+                "order_type": 24,
+                "traded_volume": 500,
+                "traded_price": 10.0,
+            }]),
+        }
+        for name, broker in evidence.items():
+            with self.subTest(evidence=name), tempfile.TemporaryDirectory() as temporary:
+                store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+                row = self._unknown_submit_without_order_id(store, "unknown-" + name)
+                result = self._recover(store, "20260818", **broker)
+                self.assertEqual(result.status, "BLOCKED")
+                self.assertEqual(
+                    store.get_intent(str(row["intent_id"]))["status"], STATUS_RECOVERY_REQUIRED
+                )
+
+    def test_submitting_without_order_id_is_marked_first_then_expires_next_round(self) -> None:
+        """进程在提交中崩溃、跨日才恢复：本轮先转 RECOVERY_REQUIRED，下一轮才按跨日规则判。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            row = advance_to_prepared(store, "submitting-crash")
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTING)
+            first = self._recover(store, "20260818")
+            self.assertEqual(first.status, "BLOCKED")
+            second = self._recover(store, "20260818")
+            self.assertEqual(second.status, "PASS")
+            self.assertEqual(store.get_intent(str(row["intent_id"]))["status"], STATUS_CANCELLED)
+
+    def test_unknown_sell_without_order_id_never_expires(self) -> None:
+        """卖出没有 T+1 这条证据，跨日规则只管买入。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            spec = make_spec("unknown-sell")
+            spec = replace(spec, side="SELL", purpose="CLOSE",
+                           idempotency_key=spec.idempotency_key + "-sell")
+            row = store.create_intent(spec)
+            for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING, STATUS_RECOVERY_REQUIRED):
+                row = store.transition_intent(str(row["intent_id"]), status)
+            result = self._recover(store, "20260818")
+            self.assertEqual(result.status, "BLOCKED")
 
     def test_position_alone_never_guesses_intent_attribution(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

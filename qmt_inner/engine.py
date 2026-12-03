@@ -38,6 +38,23 @@ def preopen_gap_fill(p):
     return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
 
 
+# 2026-12-03（用户同意）：券商交易服务器掉线时账户对象状态字段里的字（见过“登录失败”“初始化中”），
+# 与 QMT 宿主 qn_host.py 的 QN_LINK_DOWN_MARKS 是同一组：失败、初始化、断开、未连接、未登录。
+LINK_DOWN_MARKS = ('失败', '初始化', '断开', '未连接', '未登录')
+
+
+def link_down_status(account_row):
+    """账户行里说明交易服务器没连上的状态字段（m_开头、名字含status），如“m_strStatus=登录失败”；
+    都正常或没有状态字段时返回空串（模拟券商没有这个字段，按在线处理，同宿主）。"""
+    down = []
+    for key in sorted(account_row):
+        if str(key).startswith('m_') and 'status' in str(key).lower():
+            text = '%s=%s' % (key, account_row[key])
+            if any(mark in text for mark in LINK_DOWN_MARKS):
+                down.append(text)
+    return ', '.join(down)
+
+
 def plain(value):
     if isinstance(value, dict):
         return {str(k): plain(v) for k, v in value.items()}
@@ -502,6 +519,13 @@ class Engine:
         if p['broker_code'] != p['ts_code'] or not re.match(r'^\d{6}\.(SH|SZ|BJ)$', p['broker_code']):
             raise RuntimeError('Invalid security identity')
         account = self.account_snapshot()
+        # 2026-12-03 09:20：券商交易服务器掉线（账户状态“登录失败”）时 L 竞价单照常调了 passorder，
+        # 单子没到券商，只能等超时按“结果未知”处理，恢复门禁因此阻断全部交易。写提交标记之前先看
+        # 刚查到的账户状态：掉线就不下单，submit() 按“确定没发出去”（NOT_SUBMITTED）退回，
+        # 由调用方原有的重试和补仓接着做（平仓看门狗补挂、L/M 开盘前预挂和补仓、盘前买入补挂）。
+        down = link_down_status(account)
+        if down:
+            raise RuntimeError('券商交易服务器掉线（%s），本单未发出' % down)
         risk_price = price
         if native_price_type == 5:
             # Preserve the original gateway's latest-price orders. Never silently
