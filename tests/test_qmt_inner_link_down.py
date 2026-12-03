@@ -55,9 +55,35 @@ class LinkDownStatusTests(unittest.TestCase):
     def test_marks(self) -> None:
         self.assertEqual(link_down_status({"m_strStatus": "登录失败"}), "m_strStatus=登录失败")
         self.assertEqual(link_down_status({"m_strStatus": "初始化中"}), "m_strStatus=初始化中")
+        self.assertEqual(link_down_status({"m_strStatus": "尚未登录"}), "m_strStatus=尚未登录")
         self.assertEqual(link_down_status({"m_strStatus": "登录成功"}), "")
         self.assertEqual(link_down_status({"m_dAvailable": 1.0}), "")             # 没有状态字段：按在线
         self.assertEqual(link_down_status({"status_note": "失败"}), "")           # 只看 m_ 开头的字段
+
+
+class RecoveryGateBrokerOnlineTests(unittest.TestCase):
+    """恢复门禁按本轮账户快照判断券商在线，才允许没有单号的未知买单当天放行（2026-12-03）。"""
+
+    def test_online_from_raw_account_row(self) -> None:
+        from src.broker_adapter import AccountSnapshot
+        from src.daemon.qmt import _account_broker_online
+
+        def snap(raw):
+            return AccountSnapshot(account_id="TEST", raw=raw)
+
+        self.assertTrue(_account_broker_online(snap({"m_strStatus": "登录成功", "m_dAvailable": 1.0})))
+        for status in ("登录失败", "初始化中", "尚未登录"):
+            with self.subTest(status=status):
+                self.assertFalse(_account_broker_online(snap({"m_strStatus": status})))
+        self.assertFalse(_account_broker_online(snap(None)))
+        self.assertFalse(_account_broker_online(snap({})))
+        self.assertFalse(_account_broker_online(object()))
+
+    def test_engine_and_gate_share_one_definition(self) -> None:
+        import qmt_inner.protocol as P
+
+        self.assertIs(E.link_down_status, P.link_down_status)
+        self.assertIs(E.LINK_DOWN_MARKS, P.LINK_DOWN_MARKS)
 
 
 class LinkDownSubmitTests(unittest.TestCase):

@@ -6,6 +6,7 @@ fail-closed，不允许猜测或重发。
 """
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping
 
@@ -23,6 +24,11 @@ from src.trade_intent_store import (
     TradeIntentStore,
 )
 
+
+# 2026-12-03（用户要求当天恢复交易）：提交结果未知、没有券商单号的买单，当天放行至少要等这么久。
+# 单子真到了券商，几秒内就会出现在当日委托里（连被拒的单也在）；等30分钟再看同票无委托/成交/持仓，
+# 足以说明没发出去。
+SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS = 30 * 60
 
 _ORDER_ID_FIELDS = ["order_id", "m_nOrderID", "order_sysid", "m_strOrderSysID"]
 _CODE_FIELDS = ["ts_code", "stock_code", "m_strInstrumentID", "instrument_id"]
@@ -233,6 +239,8 @@ class TradeRecoveryCoordinator:
         positions: Iterable[Mapping[str, Any]],
         orders: Iterable[Mapping[str, Any]],
         trades: Iterable[Mapping[str, Any]],
+        broker_online: bool = False,
+        now_utc: dt.datetime | None = None,
     ) -> bool:
         """严格识别已经跨日失效、且无任何成交迹象的A股买入委托。
 
@@ -251,6 +259,12 @@ class TradeRecoveryCoordinator:
         所以跨日后账本零成交、同票无持仓、当日无同票委托/成交，足以说明没买到。
         其余条件不变；没有单号时只认 RECOVERY_REQUIRED（提交中、已提交等状态
         先由本轮转成 RECOVERY_REQUIRED，下一轮再判）。
+
+        2026-12-03（用户要求当天恢复交易）：没有单号、结果未知的买单，当天也可放行，
+        另加两条：意图建立已满 ``SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS``（单子真到了
+        券商，几秒内就会出现在当日委托里）；本轮查询时券商在线（``broker_online``，
+        账户状态没有“登录失败”之类，掉线时券商快照可能是旧的）。同票无持仓、
+        无当日委托/成交照旧要求。有单号的委托当天仍不放行（它确实到过券商）。
         """
 
         intent_date = str(intent.get("business_date", "") or "").strip()
@@ -268,8 +282,15 @@ class TradeRecoveryCoordinator:
             or len(current_date) != 8
             or not intent_date.isdigit()
             or not current_date.isdigit()
-            or intent_date >= current_date
+            or intent_date > current_date
             or not ts_code
+        ):
+            return False
+        if intent_date == current_date and not (
+            not has_order_id
+            and broker_online
+            and TradeRecoveryCoordinator._intent_age_seconds(intent, now_utc)
+            >= SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS
         ):
             return False
         if any(
@@ -282,6 +303,21 @@ class TradeRecoveryCoordinator:
         if any(item.get("ts_code") == ts_code for item in trades):
             return False
         return True
+
+    @staticmethod
+    def _intent_age_seconds(intent: Mapping[str, Any], now_utc: dt.datetime | None) -> float:
+        """意图建立到现在的秒数；created_at 缺失、读不了或带不了时区时返回 -1（按太新处理，不放行）。"""
+
+        try:
+            created = dt.datetime.fromisoformat(str(intent.get("created_at", "") or "").strip())
+        except ValueError:
+            return -1.0
+        if created.tzinfo is None:
+            return -1.0
+        now = now_utc or dt.datetime.now(dt.timezone.utc)
+        if now.tzinfo is None:
+            return -1.0
+        return (now - created).total_seconds()
 
     @staticmethod
     def _target_status(
@@ -366,7 +402,11 @@ class TradeRecoveryCoordinator:
         positions: Iterable[Any],
         orders: Iterable[Any],
         trades: Iterable[Any],
+        broker_online: bool = False,
+        now_utc: dt.datetime | None = None,
     ) -> RecoveryOutcome:
+        """``broker_online``：本轮券商账户状态正常（没有“登录失败”之类），只用于没有单号的
+        未知买单当天放行；默认 False，即只按跨日放行（2026-12-03）。"""
         recovery_id = self.store.start_recovery_run(daemon_boot_id)
         normalized_positions = normalize_broker_positions(positions)
         normalized_orders = normalize_broker_orders(orders)
@@ -469,16 +509,23 @@ class TradeRecoveryCoordinator:
                 positions=normalized_positions,
                 orders=normalized_orders,
                 trades=normalized_trades,
+                broker_online=broker_online,
+                now_utc=now_utc,
             ):
+                if order_id:
+                    reason = "跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交"
+                elif str(intent.get("business_date", "")) == str(business_date):
+                    reason = (
+                        "当日失效：提交结果未知且无券商单号，提交已超过%d分钟、券商在线，"
+                        "账本零成交且同票无持仓/当日委托/成交" % (SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS // 60)
+                    )
+                else:
+                    reason = "跨日失效：提交结果未知且无券商单号，账本零成交且同票无持仓/当日委托/成交"
                 self.store.transition_intent(
                     str(intent["intent_id"]),
                     STATUS_CANCELLED,
                     expected_statuses={str(intent["status"])},
-                    reason=(
-                        "跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交"
-                        if order_id else
-                        "跨日失效：提交结果未知且无券商单号，账本零成交且同票无持仓/当日委托/成交"
-                    ),
+                    reason=reason,
                     broker_order_id=order_id or None,
                 )
                 recovered += 1

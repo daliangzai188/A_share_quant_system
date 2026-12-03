@@ -299,6 +299,110 @@ class TradeRecoveryCoordinatorTests(unittest.TestCase):
             self.assertEqual(second.status, "PASS")
             self.assertEqual(store.get_intent(str(row["intent_id"]))["status"], STATUS_CANCELLED)
 
+    # 2026-12-03（用户要求当天恢复交易）：没有单号、结果未知的买单，提交满30分钟、券商在线、
+    # 同票无持仓/当日委托/成交时当天放行；任何一条不满足仍阻断到跨日。
+    def _created_utc(self, store: TradeIntentStore, intent_id: str):
+        import datetime as dt
+
+        return dt.datetime.fromisoformat(store.get_intent(intent_id)["created_at"])
+
+    def _recover_same_day(self, store, intent_id, *, minutes, online=True, **broker):
+        import datetime as dt
+
+        return TradeRecoveryCoordinator(store).recover(
+            daemon_boot_id="boot-same-day-release",
+            account_fingerprint="acct",
+            business_date="20260817",
+            positions=broker.get("positions", []),
+            orders=broker.get("orders", []),
+            trades=broker.get("trades", []),
+            broker_online=online,
+            now_utc=self._created_utc(store, intent_id) + dt.timedelta(minutes=minutes),
+        )
+
+    def test_unknown_submit_without_order_id_released_same_day_after_30_minutes_online(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            intent_id = str(self._unknown_submit_without_order_id(store, "same-day-release")["intent_id"])
+
+            early = self._recover_same_day(store, intent_id, minutes=29)
+            self.assertEqual(early.status, "BLOCKED")
+            self.assertEqual(store.get_intent(intent_id)["status"], STATUS_RECOVERY_REQUIRED)
+
+            released = self._recover_same_day(
+                store, intent_id, minutes=30, positions=[{"stock_code": "600000.SH", "volume": 600}]
+            )
+            self.assertEqual(released.status, "PASS")
+            self.assertEqual(released.recovered_count, 1)
+            row = store.get_intent(intent_id)
+            self.assertEqual(row["status"], STATUS_CANCELLED)
+            self.assertEqual(row["filled_qty"], 0)
+            conn = store._connect()
+            try:
+                reasons = [
+                    r[0] for r in conn.execute(
+                        "SELECT reason FROM trade_intent_transitions WHERE intent_id=? ORDER BY transition_id",
+                        (intent_id,),
+                    )
+                ]
+            finally:
+                conn.close()
+            self.assertTrue(reasons[-1].startswith("当日失效：提交结果未知且无券商单号，提交已超过30分钟、券商在线"))
+
+    def test_same_day_release_needs_broker_online(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            intent_id = str(self._unknown_submit_without_order_id(store, "same-day-offline")["intent_id"])
+            result = self._recover_same_day(store, intent_id, minutes=180, online=False)
+            self.assertEqual(result.status, "BLOCKED")
+            self.assertEqual(store.get_intent(intent_id)["status"], STATUS_RECOVERY_REQUIRED)
+
+    def test_same_day_release_never_applies_to_order_with_broker_id(self) -> None:
+        """有券商单号说明单子到过券商；当天快照缺单仍阻断，只能跨日按原规则放行。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            row = advance_to_prepared(store, "same-day-with-id")
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTING)
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTED, broker_order_id="QMT-TODAY")
+            intent_id = str(row["intent_id"])
+            first = self._recover_same_day(store, intent_id, minutes=180)
+            self.assertEqual(first.status, "BLOCKED")
+            second = self._recover_same_day(store, intent_id, minutes=181)
+            self.assertEqual(second.status, "BLOCKED")
+            self.assertEqual(store.get_intent(intent_id)["status"], STATUS_RECOVERY_REQUIRED)
+
+    def test_same_day_release_still_blocks_with_same_stock_evidence(self) -> None:
+        evidence = {
+            "position": dict(positions=[{"stock_code": "000001.SZ", "volume": 1000}]),
+            "order": dict(orders=[{
+                "order_id": "QMT-OTHER", "stock_code": "000001.SZ", "order_type": 23,
+                "order_volume": 1000, "traded_volume": 0, "order_status": 57, "order_remark": "OTHER",
+            }]),
+            "trade": dict(trades=[{
+                "order_id": "QMT-OTHER", "stock_code": "000001.SZ", "order_type": 23,
+                "traded_volume": 1000, "traded_price": 10.0,
+            }]),
+        }
+        for name, broker in evidence.items():
+            with self.subTest(evidence=name), tempfile.TemporaryDirectory() as temporary:
+                store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+                intent_id = str(self._unknown_submit_without_order_id(store, "same-day-" + name)["intent_id"])
+                result = self._recover_same_day(store, intent_id, minutes=180, **broker)
+                self.assertEqual(result.status, "BLOCKED")
+                self.assertEqual(store.get_intent(intent_id)["status"], STATUS_RECOVERY_REQUIRED)
+
+    def test_same_day_release_treats_unreadable_created_at_as_too_new(self) -> None:
+        import datetime as dt
+
+        now = dt.datetime(2026, 8, 17, 6, 0, tzinfo=dt.timezone.utc)
+        for created in ("", "garbage", "2026-08-17T01:00:00"):
+            with self.subTest(created_at=created):
+                self.assertEqual(TradeRecoveryCoordinator._intent_age_seconds({"created_at": created}, now), -1.0)
+        self.assertEqual(
+            TradeRecoveryCoordinator._intent_age_seconds({"created_at": "2026-08-17T05:30:00+00:00"}, now), 1800.0
+        )
+
     def test_unknown_sell_without_order_id_never_expires(self) -> None:
         """卖出没有 T+1 这条证据，跨日规则只管买入。"""
 

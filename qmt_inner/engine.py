@@ -19,6 +19,7 @@ import uuid
 from pathlib import Path
 from qmt_inner.protocol import (
     PROTOCOL, atomic_json, canonical, read_json, remove_file, signature, lock_owner,
+    LINK_DOWN_MARKS, link_down_status,  # noqa: F401  掉线判断（2026-12-03），定义在 protocol 供门禁共用
 )
 
 
@@ -36,23 +37,6 @@ PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
 
 def preopen_gap_fill(p):
     return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
-
-
-# 2026-12-03（用户同意）：券商交易服务器掉线时账户对象状态字段里的字（见过“登录失败”“初始化中”），
-# 与 QMT 宿主 qn_host.py 的 QN_LINK_DOWN_MARKS 是同一组：失败、初始化、断开、未连接、未登录。
-LINK_DOWN_MARKS = ('失败', '初始化', '断开', '未连接', '未登录')
-
-
-def link_down_status(account_row):
-    """账户行里说明交易服务器没连上的状态字段（m_开头、名字含status），如“m_strStatus=登录失败”；
-    都正常或没有状态字段时返回空串（模拟券商没有这个字段，按在线处理，同宿主）。"""
-    down = []
-    for key in sorted(account_row):
-        if str(key).startswith('m_') and 'status' in str(key).lower():
-            text = '%s=%s' % (key, account_row[key])
-            if any(mark in text for mark in LINK_DOWN_MARKS):
-                down.append(text)
-    return ', '.join(down)
 
 
 def plain(value):

@@ -10,6 +10,23 @@ from pathlib import Path
 
 PROTOCOL = 1
 
+# 2026-12-03（用户同意）：券商交易服务器掉线时账户对象状态字段里的字（见过“登录失败”“初始化中”），
+# 与 QMT 宿主 qn_host.py 的 QN_LINK_DOWN_MARKS 是同一组：失败、初始化、断开、未连接、未登录。
+# QMT 里的引擎（掉线不下单）和 QMT 外的恢复门禁（当天放行要求券商在线）都用这一份。
+LINK_DOWN_MARKS = ('失败', '初始化', '断开', '未连接', '未登录')
+
+
+def link_down_status(account_row):
+    """账户行里说明交易服务器没连上的状态字段（m_开头、名字含status），如“m_strStatus=登录失败”；
+    都正常或没有状态字段时返回空串（模拟券商没有这个字段，按在线处理，同宿主）。"""
+    down = []
+    for key in sorted(account_row):
+        if str(key).startswith('m_') and 'status' in str(key).lower():
+            text = '%s=%s' % (key, account_row[key])
+            if any(mark in text for mark in LINK_DOWN_MARKS):
+                down.append(text)
+    return ', '.join(down)
+
 # Windows Defender、索引器或另一个 Python 进程可能会短暂以不共享删除/读取的
 # 方式打开文件。文件通道本身仍然正常时，这类 sharing violation 不能被上层
 # 解释成 QMT 账户断开。总等待约 1.5 秒，仍失败则保持原异常并 fail-closed。

@@ -20,6 +20,7 @@ from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.broker_execution_service import IntentBrokerExecutionService
 from src.qmt_adapter import ACTIVE_ORDER_STATUSES, BrokerPositionsUnknownError
 from src.trade_recovery import RecoveryOutcome, TradeRecoveryCoordinator, normalize_broker_positions
+from qmt_inner.protocol import link_down_status
 from src.portfolio_ace_m import L_LEG, M_LEG
 from src.daemon.common import (
     PROJECT_ROOT,
@@ -2080,7 +2081,8 @@ def _recover_trade_execution_state_once() -> RecoveryOutcome:
         orders = adapter.query_orders()
         # 最终持仓不能孤立查询；必须连同账户资产走统一结构/code/资产自洽认证。
         # 否则启动恢复恰逢QMT假空仓时，仍可能绕开心跳侧的完整快照门禁。
-        _, positions = _qmt_query_account_positions(adapter)
+        account, positions = _qmt_query_account_positions(adapter)
+    broker_online = _account_broker_online(account)
     # 启动恢复门禁已经拿到两轮明确成功的券商事实快照。先恢复近期自动误清的
     # 策略仓，再做事务意图对账和持仓投影；这样后续启动平仓检查、止盈预挂、
     # 旧仓阻断读取到的都是恢复后的权威本地状态。
@@ -2092,10 +2094,22 @@ def _recover_trade_execution_state_once() -> RecoveryOutcome:
         positions=positions or [],
         orders=orders or [],
         trades=trades or [],
+        broker_online=broker_online,
     )
     if outcome.status == "PASS":
         _project_recovered_buy_intents(positions or [])
     return outcome
+
+
+def _account_broker_online(account: Any) -> bool:
+    """本轮账户快照说明券商交易服务器在线（2026-12-03）：取到了券商原始账户行，且状态字段没有
+    “登录失败、初始化、断开、未连接、未登录”。只给恢复门禁判断“提交结果未知、没有单号的买单
+    能不能当天放行”用；没有原始账户行时按不在线，只能等跨日。"""
+
+    raw = getattr(account, "raw", None)
+    if not isinstance(raw, dict) or not raw:
+        return False
+    return not link_down_status(raw)
 
 
 def _recovered_buy_exit_n_days(intent: dict[str, Any]) -> int:
