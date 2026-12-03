@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from src.config_check import new_entry_block_reason
+from src.market_rules import open_buy_pov_submit_deadline
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
 from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits
@@ -917,12 +918,13 @@ def _e_auction_submit(
         planned_exit_date=planned_exit,
         purpose="OPEN",
         source_key=f"E_AUCTION|{today_str}|{ts_code}",
+        submit_deadline="09:24:50",
         metadata={"execution_channel": "E竞价动态", "name": name_s,
                   "exit_n_days": exit_n},
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        result = adapter.place_order(request)
+    result = adapter.place_order(request)
     if result.accepted:
         pending_order = {
             "order_id": str(result.order_id or f"eauction-{today_str}-{ts_code}"),
@@ -1602,7 +1604,7 @@ def _confirmed_entry_actual_amount(it: dict[str, Any], broker_positions: Any) ->
 
 def _pov_submit_buy_slice(
     it, broker_cfg, today_str, log, lot_size, actual_amount, OrderRequest, qty, last, ts_code, name_s, price,
-    target_amount, slice_no, budget, open_p, order_amount_cap,
+    target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline,
 ):
     """提交一片买入POV委托，确认成交（未成撤单再确认终态），累计实际成交额并判断是否完成（从 _pov_execute_slice 拆出，语句原样）。"""
     request = OrderRequest(
@@ -1616,6 +1618,7 @@ def _pov_submit_buy_slice(
         planned_exit_date=str(it.get("planned_exit_date", "")),
         purpose="OPEN",
         source_key=f"BUY_POV|{today_str}|{ts_code}|{slice_no + 1}",
+        submit_deadline=submit_deadline,
         metadata={
             "execution_channel": "买入POV",
             "name": name_s,
@@ -1626,7 +1629,7 @@ def _pov_submit_buy_slice(
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        result = adapter.place_order(request)
+    result = adapter.place_order(request)
     if not result.accepted:
         log.error("❌ [POV] %s 片%d提交失败：%s", ts_code, slice_no + 1, result.message)
         _pov_log_slice(_pov_slice_row(it, last_price=last, order_qty=qty, note=f"提交失败:{result.message}"))
@@ -1701,6 +1704,7 @@ def _pov_execute_slice(
     """按累计实际成交额执行一片POV，并在下单前锁死本次最坏委托金额硬顶。"""
     from src.broker_adapter import OrderRequest
 
+    submit_deadline = open_buy_pov_submit_deadline(now_beijing())
     ts_code = str(it["ts_code"])
     name_s = str(it.get("name", ""))
     slice_no = int(it.get("slice_no", 0))
@@ -1853,7 +1857,7 @@ def _pov_execute_slice(
             return
         _done, _value = _pov_submit_buy_slice(
             it, broker_cfg, today_str, log, lot_size, actual_amount, OrderRequest, qty, last, ts_code, name_s,
-            price, target_amount, slice_no, budget, open_p, order_amount_cap,
+            price, target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline,
         )
         if _done:
             return _value

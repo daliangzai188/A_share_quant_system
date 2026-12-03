@@ -428,6 +428,48 @@ class InnerTests(unittest.TestCase):
         self.assertTrue(result['accepted'])
         self.assertEqual(self.broker.calls[0][4], 5)
 
+    def test_business_deadline_after_native_pre_submit_save(self):
+        market_time = dt.datetime(2026, 9, 15, 14, 56, 9, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+        now = market_time.timestamp()
+
+        def native_passorder(*args, submit_until):
+            nonlocal now
+            entry = self.engine.db.execute('SELECT state FROM submissions').fetchone()
+            self.assertEqual(entry['state'], 'SUBMITTING')
+            self.assertEqual(submit_until, now + 1)
+            now += 2
+            if now >= submit_until:
+                return False
+            self.broker.passorder(*args)
+            return True
+
+        self.engine.api['passorder_with_deadline'] = native_passorder
+        params = dict(self.request, business_date='20260915', submit_deadline='14:56:10')
+        with self.gates(), patch('time.time', side_effect=lambda: now):
+            body = self.body(params)
+            body['expires'] = now + 8
+            result = self.engine.submit(params, body)
+            replay = self.engine.submit(params, body)
+        self.assertFalse(result['accepted'])
+        self.assertTrue(result['message'].startswith('NOT_SUBMITTED'))
+        self.assertEqual(result, replay)
+        self.assertEqual(self.broker.calls, [])
+        self.assertEqual(self.engine.db.execute('SELECT state FROM submissions').fetchone()['state'], 'NOT_SUBMITTED')
+
+    def test_signed_submit_queued_past_business_deadline(self):
+        now = dt.datetime(2026, 9, 15, 14, 56, 11, tzinfo=dt.timezone(dt.timedelta(hours=8))).timestamp()
+        params = dict(self.request, business_date='20260915', submit_deadline='14:56:10')
+        with self.gates(), patch('time.time', return_value=now):
+            body = self.body(params)
+            body['created'] = now - 2
+            atomic_json(self.engine.root / 'requests' / (body['id'] + '.json'),
+                        dict(body=body, signature=signature(body, self.cfg['token'])))
+            self.engine.pump()
+        reply = read_json(self.engine.root / 'responses' / (body['id'] + '.json'))['body']
+        self.assertTrue(reply['ok'])
+        self.assertTrue(reply['result']['message'].startswith('NOT_SUBMITTED'))
+        self.assertEqual(self.broker.calls, [])
+
     def test_latest_price_does_not_bypass_notional_cap_with_zero_price(self):
         self.cfg['max_order_notional'] = 500
         request = dict(self.request, price_type='LATEST_PRICE', price=0.)
@@ -523,18 +565,23 @@ class InnerTests(unittest.TestCase):
                     live_trade=dict(enabled=True, real_order_enabled=True, allow_buy=True, allow_sell=True)))
         fingerprint = hashlib.sha256(b'TEST').hexdigest()[:16]
         store = TradeIntentStore(self.cfg['intent_database'])
+        market_time = dt.datetime(2026, 9, 15, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
         service = IntentBrokerExecutionService(intent_store=store,
                     account_fingerprint_provider=lambda:fingerprint,
-                    business_date_provider=lambda:'20260915', default_timeout=3)
+                    business_date_provider=lambda:'20260915', default_timeout=3,
+                    now_provider=lambda:market_time)
         adapter = QMTInnerBrokerAdapter(BrokerConnectionConfig('test','TEST','STOCK','',0),self.cfg)
         stop = threading.Event()
         def pump():
             while not stop.wait(.01):
                 self.engine.pump()
         thread = threading.Thread(target=pump)
-        thread.start()
         time_patch = patch.object(self.engine,'trading_time',return_value='20260915')
+        clock_patch = patch('time.time', return_value=market_time.timestamp())
         time_patch.start()
+        clock_patch.start()
+        self.engine.heartbeat()
+        thread.start()
         try:
             service.call_function(adapter.connect, operation='connect')
             proxy = service.proxy(lambda:adapter)
@@ -558,7 +605,8 @@ class InnerTests(unittest.TestCase):
             service.shutdown()
             service = IntentBrokerExecutionService(intent_store=TradeIntentStore(self.cfg['intent_database']),
                         account_fingerprint_provider=lambda:fingerprint,
-                        business_date_provider=lambda:'20260915', default_timeout=3)
+                        business_date_provider=lambda:'20260915', default_timeout=3,
+                        now_provider=lambda:market_time)
             proxy = service.proxy(lambda:adapter)
             proxy.place_order(request)
             self.assertEqual(len(self.broker.calls),1)
@@ -575,10 +623,11 @@ class InnerTests(unittest.TestCase):
             self.assertTrue(proxy.get_order_fill(sold.order_id).is_filled)
             self.assertEqual(store.get_intent(sold.intent_id)['status'],'FILLED')
         finally:
-            time_patch.stop()
             service.shutdown()
             stop.set()
             thread.join()
+            clock_patch.stop()
+            time_patch.stop()
             adapter.disconnect()
 
     def test_lost_ack_recovery_binds_exact_intent_even_with_same_remark(self):

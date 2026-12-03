@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from src.broker_execution_service import run_order_job
 from src.utils.logger import setup_logger
 from src.config_check import block_new_entries, clear_new_entry_block, entry_block_text, production_config_status
 from src.utils.config import load_json_config, mkdir_p
@@ -611,7 +612,91 @@ def next_event_after(
     )
 
 
-def run_job(scheduled_time: datetime.time) -> None:
+class _PremarketTradeJobs:
+    """集合买入首次依次申报。单笔进入等待时，下一资金族和定时平仓可以继续。"""
+
+    def __init__(self) -> None:
+        self.auction: dict[str, threading.Thread] = {}
+        self._opening_lock = threading.Lock()
+        self._confirming: set[str] = set()
+        self._opening = False
+
+    def _launch(self, name: str, task, *, auction_family: str = "") -> None:
+        def run() -> None:
+            try:
+                task()
+            except Exception as exc:
+                logger().exception("盘前任务%s异常：%s", name, exc)
+                _notify(
+                    "system_error", "❌ 盘前任务异常",
+                    f"{name}任务执行异常，其他定时任务继续，请查终端。", level="timeSensitive",
+                )
+
+        thread = threading.Thread(target=run, name=name, daemon=True)
+        if auction_family:
+            self.auction[auction_family] = thread
+        thread.start()
+
+    def _dispatch(self, name: str, task, *, previous: threading.Thread | None = None, auction_family: str = "") -> None:
+        next_family = threading.Event()
+
+        def run() -> None:
+            try:
+                if previous is not None and previous.is_alive():
+                    # 前一阶段本族仍在核实，只推迟本族；其他资金族按已登记的预留继续。
+                    next_family.set()
+                    previous.join()
+                run_order_job(task, next_family.set)
+            finally:
+                next_family.set()
+
+        self._launch(name, run, auction_family=auction_family)
+        next_family.wait()
+
+    def start_auction(self) -> None:
+        self.auction.clear()
+        with self._opening_lock:
+            self._opening = False
+
+        def run() -> None:
+            job_morning()
+            for family, job in (("ACE", job_premarket_buy), ("L", job_l_premarket_buy), ("M", job_m_premarket_buy)):
+                self._dispatch(f"auction-{family}", job, auction_family=family)
+
+        self._launch("premarket-auction", run)
+
+    def start_confirmation(self) -> None:
+        with self._opening_lock:
+            self._confirming.update(("L", "M"))
+
+        def confirm(family: str, job, start_pov) -> None:
+            try:
+                job()
+            finally:
+                with self._opening_lock:
+                    self._confirming.remove(family)
+                    start_now = self._opening
+                if start_now:
+                    start_pov()
+
+        def run() -> None:
+            self._dispatch("after-auction-L", lambda: confirm("L", job_l_after_auction, _l_start_pov_worker),
+                           previous=self.auction.get("L"))
+            self._dispatch("after-auction-M", lambda: confirm("M", job_m_after_auction, _m_start_pov_worker),
+                           previous=self.auction.get("M"))
+
+        self._launch("premarket-confirmation", run)
+
+    def start_opening_workers(self) -> None:
+        with self._opening_lock:
+            self._opening = True
+            starters = [start for family, start in (("L", _l_start_pov_worker), ("M", _m_start_pov_worker))
+                        if family not in self._confirming]
+        for start in starters:
+            start()
+
+
+def run_job(scheduled_time: datetime.time, *, premarket: _PremarketTradeJobs | None = None) -> None:
     today = today_beijing()
     trade_day = is_trade_day(today)
     if scheduled_time == SCHED_MORNING_PLAN_PUSH:   # 08:50 早盘推送今日开仓计划
@@ -619,7 +704,9 @@ def run_job(scheduled_time: datetime.time) -> None:
     elif scheduled_time == SCHED_PREOPEN_PLAN:   # 09:00
         job_preopen_plan() if trade_day else logger().info("非交易日，跳过盘前计划生成")
     elif scheduled_time == SCHED_MORNING_REVIEW:   # 09:20
-        if trade_day:
+        if trade_day and premarket is not None:
+            premarket.start_auction()
+        elif trade_day:
             job_morning()
             job_premarket_buy()
             job_l_premarket_buy()   # 2026-11-26 ACE+M+L：同日顺序 ACE→L→M（只在新框架下执行，现行框架直接返回）
@@ -649,15 +736,21 @@ def run_job(scheduled_time: datetime.time) -> None:
     elif scheduled_time == SCHED_PREMARKET_SYNC:   # 09:26
         if trade_day:
             job_premarket_position_sync()
-            job_l_after_auction()   # 2026-11-26 ACE+M+L：L竞价结果处理/启动L买入POV（只在新框架下执行）
-            job_m_after_auction()   # 2026-11-12 ACE+M：M竞价结果处理/换候选/启动M买入POV
+            if premarket is None:
+                job_l_after_auction()
+                job_m_after_auction()
+            else:
+                premarket.start_confirmation()
         else:
             logger().info("非交易日，跳过盘前持仓同步")
     elif scheduled_time == SCHED_OPENING_BUY:   # 09:30
         if trade_day:
             job_opening_buy()
-            _l_start_pov_worker()   # 2026-11-26 ACE+M+L：确保L买入POV在运行（重启恢复；只在新框架下执行）
-            _m_start_pov_worker()   # 2026-11-12 ACE+M：确保M买入POV在运行（重启恢复）
+            if premarket is None:
+                _l_start_pov_worker()   # 09:26 完成或开盘后重启时兜底恢复
+                _m_start_pov_worker()
+            else:
+                premarket.start_opening_workers()
         else:
             logger().info("非交易日，跳过开盘买入任务")
     elif scheduled_time == SCHED_OPEN_PLAN_FILL_CHECK:   # 09:35 开仓计划成交核查
@@ -753,6 +846,7 @@ def _run_schedule_loop(log):
     # 首项按当前墙钟选择；此后严格沿SCHEDULE推进。这样临近任务不会被30秒
     # 护栏跳过，前一任务稍慢也不会吞掉09:23/09:26/09:30等紧邻节点。
     scheduled_dt, scheduled_time = next_event(now_beijing())
+    premarket = _PremarketTradeJobs()
     while True:
         write_heartbeat("running")
         now = now_beijing()
@@ -810,8 +904,10 @@ def _run_schedule_loop(log):
         # monotonic等待偶尔会比Windows墙钟早数毫秒唤醒；交易任务提交前再按
         # 北京墙钟对齐一次。任务身份仍会传入具体job，不靠墙钟猜是不是14:55。
         _sleep_until_beijing(scheduled_time, max_wait=5.0)
+        if now_beijing() < scheduled_dt:
+            continue
         try:
-            run_job(scheduled_time)
+            run_job(scheduled_time, premarket=premarket)
         except Exception as e:
             log.exception("任务执行异常（守护进程继续）：%s", e)
             _notify("system_error", "❌ 定时任务异常",

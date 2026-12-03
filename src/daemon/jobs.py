@@ -119,7 +119,7 @@ def job_premarket_position_sync() -> None:
             if not _d_relay_reconcile_pending_sell(
                 relay_state, broker_cfg, cancel_nonterminal=True
             ):
-                logger().error("09:26 D接力竞价卖单未安全收口，后续成对POV已停止。")
+                logger().error("09:26 D接力竞价卖单未安全收口，暂停后续卖出及接力买入，直到卖单核实。")
             elif str(relay_state.get("status", "")).upper() != "BLOCKED":
                 relay_state["status"] = "ACTIVE"
                 _d_relay_pair_save_state(relay_state)
@@ -242,6 +242,7 @@ def _premarket_submit_auction_order(
         source_key=(
             f"PREMARKET_OPEN|{today_str}|{row.get('strategy_leg', '')}|{ts_code}"
         ),
+        submit_deadline="09:24:50",
         metadata={
             "execution_channel": "盘前买入",
             "name": name_s,
@@ -256,7 +257,7 @@ def _premarket_submit_auction_order(
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        result  = adapter.place_order(request)
+    result = adapter.place_order(request)
 
     if result.accepted:
         # 09:20集合竞价预挂单09:25开始撮合，此处不立即记录持仓，落盘待确认，09:30按实盘成交确认

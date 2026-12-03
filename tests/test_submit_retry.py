@@ -34,6 +34,7 @@ from src.trade_intent_store import (
     STATUS_SUBMITTED,
     TradeIntentStore,
 )
+from src.trade_recovery import TradeRecoveryCoordinator
 
 BJ = dt.timezone(dt.timedelta(hours=8))
 UNKNOWN = "QMT inner request timed out; result UNKNOWN; do not resubmit: submit"
@@ -297,17 +298,68 @@ class SubmitRetryTests(unittest.TestCase):
         self.assertEqual(len(broker.placed), 1)
         self.assertEqual(self.events, [])
 
-    def test_outside_window_single_attempt_no_retry(self) -> None:
-        """不在可下单时段（午休）：照原来只发一次，没回应核实后不重发。"""
+    def test_outside_window_does_not_attempt(self) -> None:
 
         clock = FakeClock(12, 0, 0)
         broker = ScriptedBroker(clock, ["timeout", "ok"])
         service = self.service(clock)
         result = service.proxy(lambda: broker).place_order(request())
         self.assertFalse(result.accepted)
-        self.assertEqual(len(broker.placed), 1)
-        self.assertEqual(self.rows()[0]["error_code"], ERROR_NOT_DELIVERED)
+        self.assertTrue(result.message.startswith("NOT_SUBMITTED"))
+        self.assertEqual(broker.placed, [])
+        self.assertEqual(self.rows(), [])
         self.assert_not_poisoned(service)
+
+    def test_link_recovery_reported_after_deadline_does_not_retry(self) -> None:
+        clock = FakeClock(14, 56, 9)
+
+        class SlowAccountBroker(ScriptedBroker):
+            def query_account(self) -> AccountSnapshot:
+                clock.sleep(2)
+                return super().query_account()
+
+        broker = SlowAccountBroker(clock, ["link_down", "ok"])
+        service = self.service(clock)
+        close_order = replace(request("close", side="SELL"), submit_deadline="14:56:10")
+        result = service.proxy(lambda: broker).place_order(close_order)
+        self.assertFalse(result.accepted)
+        self.assertEqual(len(broker.placed), 1)
+        self.assert_not_poisoned(service)
+
+    def test_queue_wait_is_rechecked_before_broker_call(self) -> None:
+        clock = FakeClock(14, 56, 9)
+        broker = ScriptedBroker(clock, ["ok"])
+        service = self.service(clock)
+        real_call = service.call_function
+
+        def delayed_call(fn, **kwargs):
+            clock.sleep(2)
+            return real_call(fn, **kwargs)
+
+        service.call_function = delayed_call
+        close_order = replace(request("close", side="SELL"), submit_deadline="14:56:10")
+        result = service.proxy(lambda: broker).place_order(close_order)
+        self.assertTrue(result.message.startswith("NOT_SUBMITTED"))
+        self.assertEqual(broker.placed, [])
+        self.assertEqual(self.rows()[0]["status"], STATUS_REJECTED)
+
+    def test_acknowledgement_after_deadline_is_still_reconciled(self) -> None:
+        clock = FakeClock(14, 56, 9)
+
+        class SlowAckBroker(ScriptedBroker):
+            def place_order(self, order: OrderRequest) -> OrderResult:
+                try:
+                    return super().place_order(order)
+                finally:
+                    clock.sleep(2)
+
+        broker = SlowAckBroker(clock, ["timeout_at_broker"])
+        service = self.service(clock)
+        close_order = replace(request("close", side="SELL"), submit_deadline="14:56:10")
+        result = service.proxy(lambda: broker).place_order(close_order)
+        self.assertTrue(result.accepted)
+        self.assertEqual(len(broker.placed), 1)
+        self.assertEqual(self.rows()[0]["status"], STATUS_SUBMITTED)
 
     def test_unresolved_unknown_isolates_family_until_background_check(self) -> None:
         """没回应又一直掉线、核实不了：这笔今天放弃、留着待核实；同策略（L）不再买，别的策略照常；
@@ -327,16 +379,17 @@ class SubmitRetryTests(unittest.TestCase):
         self.assert_not_poisoned(service)
         broker.always_down = False
         broker.script = ["ok", "ok", "ok"]
-        blocked = proxy.place_order(request("L_PREFILL|20261207|920092.BJ"))
+        clock.sleep((FakeClock(9, 30)() - clock()).total_seconds())
+        blocked = proxy.place_order(request("L_POV|20261207|920092.BJ|1"))
         self.assertTrue(blocked.message.startswith("ACTIVE_BUY_INTENT_EXISTS"))
-        other = proxy.place_order(request("M_AUCTION|20261207|920092.BJ", leg="M"))
+        other = proxy.place_order(request("M_POV|20261207|920092.BJ|1", leg="M"))
         self.assertTrue(other.accepted)  # M 不受影响
         first = proxy.reconcile_unknown_intents()
         self.assertEqual(first["not_delivered"], [])
         second = proxy.reconcile_unknown_intents()
         self.assertEqual([item["intent_id"] for item in second["not_delivered"]], [row["intent_id"]])
         self.assertEqual(TradeIntentStore(self.path).get_intent(row["intent_id"])["status"], STATUS_CANCELLED)
-        now_ok = proxy.place_order(request("L_POV|20261207|920092.BJ|1"))
+        now_ok = proxy.place_order(request("L_POV|20261207|920092.BJ|2"))
         self.assertTrue(now_ok.accepted)
 
     def test_background_finds_order_after_give_up_as_late(self) -> None:
@@ -367,6 +420,30 @@ class SubmitRetryTests(unittest.TestCase):
         self.assertEqual(late["status"], STATUS_SUBMITTED)
         self.assertTrue(late["metadata"]["late_arrival"])
         self.assertEqual(proxy.reconcile_unknown_intents()["late"], [])  # 只报一次
+
+    def test_startup_cancellation_after_30_minutes_keeps_tracking_late_order(self) -> None:
+        clock = FakeClock(9, 20, 2)
+        broker = ScriptedBroker(clock, ["timeout"], always_down=True)
+        service = self.service(clock)
+        proxy = service.proxy(lambda: broker)
+        proxy.place_order(request())
+        (old,) = self.rows()
+        store = service.intent_store
+        broker.always_down = False
+        out = TradeRecoveryCoordinator(store).recover(
+            daemon_boot_id="restart", account_fingerprint="acct-hash", business_date="20261207",
+            positions=[], orders=[], trades=[], broker_online=True,
+            now_utc=dt.datetime.fromisoformat(old["created_at"]) + dt.timedelta(minutes=31),
+        )
+        self.assertEqual(out.status, "PASS")
+        cancelled = store.get_intent(old["intent_id"])
+        self.assertEqual((cancelled["status"], cancelled["error_code"]), (STATUS_CANCELLED, ERROR_NOT_DELIVERED))
+        self.assertFalse(proxy.place_order(request()).accepted)
+        self.assertEqual(len(broker.placed), 1)
+        broker._broker_order(old["intent_id"], request(), with_intent=False)
+        (late,) = proxy.reconcile_unknown_intents()["late"]
+        self.assertEqual((late["intent_id"], late["status"]), (old["intent_id"], STATUS_SUBMITTED))
+        self.assertTrue(late["metadata"]["late_arrival"])
 
     def test_cancel_no_response_does_not_poison(self) -> None:
         clock = FakeClock(10, 0, 0)

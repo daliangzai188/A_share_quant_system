@@ -1,5 +1,6 @@
 # coding: utf-8
 """Local, authenticated file transport. Python 3.6 compatible; no xtquant."""
+import datetime as dt
 import hashlib
 import hmac
 import json
@@ -9,6 +10,8 @@ import uuid
 from pathlib import Path
 
 PROTOCOL = 1
+BEIJING = dt.timezone(dt.timedelta(hours=8))
+SUBMIT_EXPIRED_MESSAGE = 'NOT_SUBMITTED: 已过最晚提交时间，本单未发出'
 
 # 2026-12-03（用户同意）：券商交易服务器掉线时账户对象状态字段里的字（见过“登录失败”“初始化中”），
 # 与 QMT 宿主 qn_host.py 的 QN_LINK_DOWN_MARKS 是同一组：失败、初始化、断开、未连接、未登录。
@@ -35,6 +38,15 @@ PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
 
 def preopen_gap_fill(p):
     return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
+
+
+def submit_deadline_timestamp(params, now):
+    """签名请求中的北京时间业务截止；旧请求无该字段，仍用原请求有效期。"""
+    cutoff = params.get('submit_deadline')
+    if not cutoff:
+        return None
+    day = params.get('business_date') or dt.datetime.fromtimestamp(now, BEIJING).strftime('%Y%m%d')
+    return dt.datetime.strptime(day + cutoff, '%Y%m%d%H:%M:%S').replace(tzinfo=BEIJING).timestamp()
 
 
 def submission_tag(account, intent_id):
@@ -228,6 +240,9 @@ class FileClient:
             raise mark_not_sent(RuntimeError('QMT inner bridge restarted; reconnect and reconcile before trading'))
         rid = uuid.uuid4().hex
         now = time.time()
+        submit_until = submit_deadline_timestamp(params, now) if method == 'submit' else None
+        if submit_until is not None and now >= submit_until:
+            return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
         timeout = self.timeout if method in ('submit', 'cancel') else self.query_timeout
         body = dict(protocol=PROTOCOL, id=rid, instance=self.instance,
                     account_id=self.settings['account_id'], created=now,

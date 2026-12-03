@@ -110,7 +110,8 @@ def _cancel_active_close_orders_for_auction_locked(
     found: list[str] = []
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        for order in adapter.query_orders() or []:
+        orders = adapter.query_orders() or []
+        for order in orders:
             data = object_to_dict(order)
             remark = str(first_present(data, ["order_remark", "m_strRemark", "remark"], ""))
             status = to_int(first_present(data, ["order_status", "m_nOrderStatus", "status"], -1), -1)
@@ -128,6 +129,9 @@ def _cancel_active_close_orders_for_auction_locked(
                     logger().warning("[收盘竞价交接] 撤单%s没有确认（%s），按委托真实状态继续核对", oid, exc)
                 found.append(oid)
     if not found:
+        date_key = today_beijing().strftime("%Y%m%d")
+        if any(_exit_commitments_by_code(code, trade_date=date_key, orders=orders)[2] for code in shorts):
+            logger().warning("[收盘竞价交接] 无可识别待撤单，结果未知的卖单仍保留数量占用；逐票核算集合竞价补单。")
         return True
 
     logger().warning(
@@ -140,7 +144,6 @@ def _cancel_active_close_orders_for_auction_locked(
         time.sleep(0.5)
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            statuses: dict[str, int] = {}
             terminal_fills: dict[str, int] = {}
             for order in adapter.query_orders() or []:
                 data = object_to_dict(order)
@@ -149,7 +152,6 @@ def _cancel_active_close_orders_for_auction_locked(
                     status = to_int(
                         first_present(data, ["order_status", "m_nOrderStatus", "status"], -1), -1
                     )
-                    statuses[oid] = status
                     if status in {53, 54, 56, 57}:
                         ordered = max(to_int(first_present(
                             data, ["order_volume", "m_nOrderVolume", "volume", "order_qty"], 0
@@ -163,10 +165,7 @@ def _cancel_active_close_orders_for_auction_locked(
                 oid, filled_qty=filled_qty, terminal_known=True
             )
         # 缺OID=未知，不能当作撤单成功；否则旧单晚成后14:57会重复补卖。
-        pending = {
-            oid for oid in pending
-            if oid not in statuses or statuses[oid] in active_states
-        }
+        pending = {oid for oid in pending if oid not in terminal_fills}
     if pending:
         logger().error(
             "[收盘竞价交接] %d笔连续竞价余单未在14:57前确认撤销；禁止重复覆盖，"
@@ -664,7 +663,7 @@ def _watchdog_rescue_sell(
                         accepted.append((str(result.order_id or ""), chunk))
                     else:
                         log.error(
-                            "[平仓看门狗] %s 未覆盖余量子单%d/%d %d股@%.2f被拒：%s",
+                            "[平仓看门狗] %s 未覆盖余量子单%d/%d %d股@%.2f未确认受理：%s",
                             ts_code,
                             chunk_no,
                             len(chunks),

@@ -22,7 +22,7 @@ if "dotenv" not in sys.modules:
     sys.modules["dotenv"] = stub
 
 from scripts import trading_daemon as td
-from src.daemon import buy_l
+from src.daemon import buy_l, buy_m
 from tests.daemon_testing import patch_daemon
 from src import portfolio_ace_m as PM
 from src import strategy_l as SL
@@ -307,6 +307,42 @@ class LExecutionTests(unittest.TestCase):
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 45), decisions=decisions)
         self.assertEqual(len(adapter.orders), 1)
 
+    def test_l_reservation_exists_until_auction_result_is_known(self) -> None:
+        adapter = self._adapter()
+        seen = []
+
+        def submit(*args, **kwargs):
+            self.assertFalse(self.l_state.exists())
+            seen.append(td.l_commitment_for_m("20260921", []))
+            return False, "", "券商委托待核实"
+
+        with patch_daemon("_l_submit_buy", submit):
+            self._premarket(adapter)
+        self.assertAlmostEqual(seen[0]["unfilled"], 25_000.0)
+        self.assertEqual(seen[0]["frozen"], 0)
+        self.assertIn("300100.SZ", seen[0]["codes"])
+        self.assertFalse(seen[0]["finalized"])
+        self.assertEqual(json.loads(self.l_state.read_text(encoding="utf-8"))["items"][0]["stage"], "pov")
+
+    def test_m_snapshot_retries_if_l_changes_while_broker_data_is_read(self) -> None:
+        adapter = self._adapter()
+        original_query = adapter.query_positions
+        queries = []
+
+        def query_positions():
+            queries.append(None)
+            if len(queries) == 1:
+                state = {"date": "20260921", "state_revision": 1, "items": [{"stage": "select", "signal": self.signal}]}
+                self.l_state.write_text(json.dumps(state), encoding="utf-8")
+            return original_query()
+
+        adapter.query_positions = query_positions
+        _, _, _, extras = self._run(lambda: buy_m._m_sizing_snapshot({}, self.config, "20260921"), adapter,
+                                    now=datetime.datetime(2026, 9, 21, 9, 30, 10))
+        self.assertEqual(len(queries), 2)
+        self.assertIn("300100.SZ", extras["codes"])
+        self.assertEqual(extras["l_unfilled"], 25_000.0)
+
     def test_scheduler_order_ace_then_l_then_m(self) -> None:
         calls: list[str] = []
         with patch_daemon("is_trade_day", lambda _d: True), \
@@ -320,6 +356,94 @@ class LExecutionTests(unittest.TestCase):
             td.run_job(td.SCHED_MORNING_REVIEW)
             td.run_job(td.SCHED_PREMARKET_SYNC)
         self.assertEqual(calls, ["morning", "ACE", "L", "M", "sync", "L26", "M26"])
+
+    def test_delayed_l_auction_releases_m_and_scheduled_sell(self) -> None:
+        import threading
+
+        from src.broker_execution_service import release_next_order_job
+        from src.daemon.scheduler import _PremarketTradeJobs
+
+        calls: list[str] = []
+        l_waiting = threading.Event()
+        finish_retry = threading.Event()
+        m_started = threading.Event()
+        jobs = _PremarketTradeJobs()
+
+        def l_auction() -> None:
+            calls.append("L")
+            l_waiting.set()
+            release_next_order_job()
+            finish_retry.wait(5)
+            calls.append("L done")
+
+        def m_auction() -> None:
+            calls.append("M")
+            m_started.set()
+
+        with patch_daemon("is_trade_day", lambda _d: True), \
+                patch_daemon("job_morning", lambda: None), \
+                patch_daemon("job_premarket_buy", lambda: calls.append("ACE")), \
+                patch_daemon("job_l_premarket_buy", l_auction), \
+                patch_daemon("job_m_premarket_buy", m_auction), \
+                patch_daemon("_has_premarket_close_plan", lambda: False), \
+                patch_daemon("job_premarket_sell", lambda: calls.append("sell")):
+            try:
+                td.run_job(td.SCHED_MORNING_REVIEW, premarket=jobs)
+                self.assertTrue(l_waiting.wait(3))
+                self.assertTrue(m_started.wait(3))
+                td.run_job(td.SCHED_PREMARKET_SELL, premarket=jobs)
+                self.assertEqual(calls, ["ACE", "L", "M", "sell"])
+            finally:
+                finish_retry.set()
+                for worker in list(jobs.auction.values()):
+                    worker.join(3)
+
+    def test_m_opening_worker_can_start_while_l_confirmation_is_pending(self) -> None:
+        import threading
+
+        from src.broker_execution_service import release_next_order_job
+        from src.daemon.scheduler import _PremarketTradeJobs
+
+        jobs = _PremarketTradeJobs()
+        finish_l = threading.Event()
+        l_waiting = threading.Event()
+        l_pov = threading.Event()
+        m_pov = threading.Event()
+        m_done = threading.Event()
+
+        def l_confirmation() -> None:
+            release_next_order_job()
+            l_waiting.set()
+            finish_l.wait(5)
+
+        def m_confirmation() -> None:
+            m_done.set()
+
+        with patch_daemon("is_trade_day", lambda _d: True), \
+                patch_daemon("job_premarket_position_sync", lambda: None), \
+                patch_daemon("job_l_after_auction", l_confirmation), \
+                patch_daemon("job_m_after_auction", m_confirmation), \
+                patch_daemon("job_opening_buy", lambda: None), \
+                patch_daemon("_l_start_pov_worker", l_pov.set), \
+                patch_daemon("_m_start_pov_worker", m_pov.set):
+            try:
+                td.run_job(td.SCHED_PREMARKET_SYNC, premarket=jobs)
+                self.assertTrue(l_waiting.wait(3))
+                self.assertTrue(m_done.wait(3))
+                td.run_job(td.SCHED_OPENING_BUY, premarket=jobs)
+                self.assertTrue(m_pov.wait(3))
+                self.assertFalse(l_pov.is_set())
+            finally:
+                finish_l.set()
+            self.assertTrue(l_pov.wait(3))
+
+    def test_auction_sell_does_not_run_before_its_scheduled_time(self) -> None:
+        calls = []
+        early = datetime.datetime(2026, 9, 21, 9, 22, 59, 999_000, tzinfo=td.BEIJING_TZ)
+        with patch_daemon("now_beijing", lambda: early), \
+                patch_daemon("check_and_close_positions", lambda: calls.append("close")):
+            td.job_premarket_sell()
+        self.assertEqual(calls, [])
 
 
 class CombinedEngineLTests(unittest.TestCase):

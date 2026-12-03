@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from qmt_inner.protocol import link_down_status, preopen_gap_fill
+from qmt_inner.protocol import SUBMIT_EXPIRED_MESSAGE, link_down_status, preopen_gap_fill
 from src.market_rules import order_submit_deadline
 
 from src.config_check import new_entry_block_reason
@@ -29,6 +29,7 @@ from src.broker_adapter import (
     QuoteSnapshot,
 )
 from src.trade_intent_store import (
+    ERROR_NOT_DELIVERED,
     RECOVERABLE_STATUSES,
     STATUS_CANCELLED,
     STATUS_CANCEL_REQUESTED,
@@ -51,6 +52,24 @@ from src.strategy_identity import normalize_strategy_leg
 
 
 AdapterProvider = Callable[[], BrokerAdapter]
+
+_submit_retry_hook = threading.local()
+
+
+def run_order_job(job: Callable[[], None], on_retry: Callable[[], None]) -> None:
+    """在交易任务线程中标记首笔已应答或转入核实，以便调度其它资金族。"""
+    old = getattr(_submit_retry_hook, "callback", None)
+    _submit_retry_hook.callback = on_retry
+    try:
+        job()
+    finally:
+        _submit_retry_hook.callback = old
+
+
+def release_next_order_job() -> None:
+    callback = getattr(_submit_retry_hook, "callback", None)
+    if callback is not None:
+        callback()
 
 
 @dataclass
@@ -407,9 +426,9 @@ RESOLVE_POLL_SECONDS = 1.5
 RESOLVE_ONLINE_CONFIRMATIONS = 2      # 连续两次查到券商在线、当日委托里没有这笔，才认定没送达
 RESOLVE_MIN_SECONDS = 15.0
 RETRY_SOURCE_SUFFIX = "#R"
-ERROR_NOT_DELIVERED = "SUBMIT_NOT_DELIVERED"
 ERROR_LINK_DOWN = "BROKER_LINK_DOWN"
 ERROR_REQUEST_NOT_SENT = "REQUEST_NOT_SENT"
+ERROR_SUBMIT_DEADLINE_EXPIRED = "SUBMIT_DEADLINE_EXPIRED"
 ERROR_LATE_FILL_EXISTS = "LATE_FILL_EXISTS"
 LINK_RETRY_ERROR_CODES = frozenset({ERROR_LINK_DOWN, ERROR_REQUEST_NOT_SENT})
 RETRYABLE_ERROR_CODES = LINK_RETRY_ERROR_CODES | {ERROR_NOT_DELIVERED}
@@ -602,15 +621,9 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         *,
         timeout: float | None = None,
     ) -> OrderResult:
-        cap = self._caller_deadline(request, self._now())
-        if cap is not None and self._now() >= cap:
-            # 调用方给的最晚提交时间已过（例如平仓单碰上收盘交接）：不发，由调用方按自己的规则后面再挂。
-            return OrderResult(
-                ts_code=request.ts_code, broker_code=request.broker_code, side=request.side,
-                quantity=request.quantity, accepted=False, order_id="",
-                message=f"NOT_SUBMITTED: 已过最晚提交时间{request.submit_deadline}，本单未发出",
-            )
         deadline = self._submit_deadline(request)  # 这笔委托的有效截止时间，开始时定下，整个重试过程不变
+        hold_until = self._now() + timedelta(seconds=SUBMIT_MAX_HOLD_SECONDS)
+        send_until = min(deadline, hold_until) if deadline is not None else None
         chain = self._attempt_chain(request)
         sends = sum(1 for _, row in chain if str(row.get("error_code", "")) == ERROR_NOT_DELIVERED)
         link_retries = sum(1 for _, row in chain if str(row.get("error_code", "")) in LINK_RETRY_ERROR_CODES)
@@ -623,16 +636,15 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             )
             if not retryable:
                 # 已受理、已成、结果未知、业务拒单、今天已放弃：按原来的幂等规则返回，不再发
-                return self._submit_one(adapter_provider, last_request, timeout=timeout)
-            if deadline is None:
-                return self._give_up(request, last_row, sends, "已过这笔委托的有效时间", deadline=deadline)
+                return self._submit_one(adapter_provider, last_request, send_until=send_until, timeout=timeout)
+        if send_until is None or self._now() >= send_until:
+            return self._deadline_rejection(request)
         attempt_no = len(chain) + 1
-        hold_until = self._now() + timedelta(seconds=SUBMIT_MAX_HOLD_SECONDS)
         while True:
             attempt = self._attempt_request(request, attempt_no)
             attempt_no += 1
             try:
-                result = self._submit_one(adapter_provider, attempt, timeout=timeout)
+                result = self._submit_one(adapter_provider, attempt, send_until=send_until, timeout=timeout)
             except SubmitResultUnknown as unknown:
                 # 核实到这笔委托的有效截止时间（至少15秒、最多占用调用方5分钟）：截止前券商恢复在线、
                 # 确认没送达，还来得及重发；过了截止时间仍核实不了，交给后台
@@ -661,11 +673,12 @@ class IntentBrokerExecutionService(BrokerExecutionService):
                 why = str(result.message or "券商交易服务器掉线，本单未发出")
             if sends >= SUBMIT_MAX_SENDS:
                 return self._give_up(request, row, sends, f"尝试{sends}次未成功（{why}）", deadline=deadline)
-            if deadline is None or self._now() >= min(deadline, hold_until):
+            if self._now() >= send_until:
                 return self._give_up(request, row, sends, f"已过这笔委托的有效时间（{why}）", deadline=deadline)
             if link_retries > SUBMIT_MAX_LINK_RETRIES:
                 return self._give_up(request, row, sends, f"券商连接反复中断（{why}）", deadline=deadline)
-            if not self._wait_until_online(adapter_provider, until=min(deadline, hold_until)):
+            release_next_order_job()
+            if not self._wait_until_online(adapter_provider, until=send_until):
                 return self._give_up(request, row, sends, f"券商交易服务器到有效时间截止仍未恢复（{why}）", deadline=deadline)
 
     @staticmethod
@@ -726,18 +739,21 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             orders = self.call(adapter_provider, "query_orders")
         except Exception:
             return False, None
-        return online, [dict(item) for item in (orders or []) if isinstance(item, Mapping)]
+        if not isinstance(orders, (list, tuple)) or not all(isinstance(item, Mapping) for item in orders):
+            return False, None
+        return online, [dict(item) for item in orders]
 
     def _wait_until_online(self, adapter_provider: AdapterProvider, *, until: datetime) -> bool:
-        while True:
+        while self._now() < until:
             try:
                 if account_link_online(self.call(adapter_provider, "query_account")):
-                    return True
+                    return self._now() < until
             except Exception:
                 pass  # 可以忽略：查不到账户按“还没恢复”，到截止时间由调用方放弃并推送
-            if self._now() >= until:
-                return False
-            self._sleep(SUBMIT_LINK_POLL_SECONDS)
+            remaining = (until - self._now()).total_seconds()
+            if remaining > 0:
+                self._sleep(min(SUBMIT_LINK_POLL_SECONDS, remaining))
+        return False
 
     def _order_tag(self, adapter_provider: AdapterProvider, intent_id: str) -> str:
         def compute() -> str:
@@ -772,6 +788,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         with self._resolving_lock:
             self._resolving.add(intent_id)
         try:
+            release_next_order_job()
             tag = self._order_tag(adapter_provider, intent_id)
             self._sleep(RESOLVE_FIRST_WAIT_SECONDS)
             confirmations = 0
@@ -817,11 +834,23 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             intent_id=str(row.get("intent_id", "") or ""),
         )
 
+    def _deadline_rejection(self, request: OrderRequest, intent_id: str = "", status: str = "") -> OrderResult:
+        if intent_id:
+            self.intent_store.transition_intent(
+                intent_id, STATUS_REJECTED, expected_statuses={status},
+                reason=SUBMIT_EXPIRED_MESSAGE, error_code=ERROR_SUBMIT_DEADLINE_EXPIRED,
+            )
+        return OrderResult(
+            ts_code=request.ts_code, broker_code=request.broker_code, side=request.side,
+            quantity=request.quantity, accepted=False, order_id="", message=SUBMIT_EXPIRED_MESSAGE, intent_id=intent_id,
+        )
+
     def _submit_one(
         self,
         adapter_provider: AdapterProvider,
         request: OrderRequest,
         *,
+        send_until: datetime | None,
         timeout: float | None = None,
     ) -> OrderResult:
         spec = self._intent_spec(request)
@@ -869,6 +898,8 @@ class IntentBrokerExecutionService(BrokerExecutionService):
                 intent_id=intent_id,
             )
 
+        if send_until is None or self._now() >= send_until:
+            return self._deadline_rejection(request, intent_id, status)
         if status == STATUS_PLANNED:
             row = self.intent_store.transition_intent(
                 intent_id, STATUS_VALIDATED, expected_statuses={STATUS_PLANNED}, reason="统一执行校验通过"
@@ -883,7 +914,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             raise RuntimeError(f"交易意图不在可提交状态:{intent_id} status={status}")
 
         return self.call_function(
-            lambda: self._execute_prepared(adapter_provider, request, spec, intent_id),
+            lambda: self._execute_prepared(adapter_provider, request, spec, intent_id, send_until),
             operation=f"submit_intent:{intent_id}",
             timeout=timeout,
         )
@@ -954,9 +985,12 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         request: OrderRequest,
         spec: TradeIntentSpec,
         intent_id: str,
+        send_until: datetime,
     ) -> OrderResult:
         """在唯一执行线程里把一笔 PREPARED 意图发给券商。"""
 
+        if self._now() >= send_until:
+            return self._deadline_rejection(request, intent_id, STATUS_PREPARED)
         if request.side.upper() == "BUY":
             rejected = self._reject_for_active_buy(request, spec, intent_id)
             if rejected is not None:
@@ -968,8 +1002,12 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             reason="进入唯一QMT执行通道",
         )
         try:
-            result = adapter_provider().place_order(replace(
-                request, metadata={**dict(request.metadata or {}), "_execution_intent_id": intent_id}
+            adapter = adapter_provider()
+            if self._now() >= send_until:
+                return self._deadline_rejection(request, intent_id, STATUS_SUBMITTING)
+            result = adapter.place_order(replace(
+                request, business_date=spec.business_date, submit_deadline=send_until.strftime("%H:%M:%S"),
+                metadata={**dict(request.metadata or {}), "_execution_intent_id": intent_id},
             ))
         except Exception as exc:
             if getattr(exc, "not_sent", False):
@@ -1044,6 +1082,8 @@ class IntentBrokerExecutionService(BrokerExecutionService):
                 raise
         else:
             message = str(result.message or "")
+            if message == SUBMIT_EXPIRED_MESSAGE:
+                return self._deadline_rejection(request, intent_id, STATUS_SUBMITTING)
             link_down = message.startswith("NOT_SUBMITTED") and LINK_DOWN_MESSAGE_MARK in message
             self.intent_store.transition_intent(
                 intent_id,
@@ -1086,6 +1126,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             return report
         online, orders = self._probe(adapter_provider)
         if orders is None:
+            self._background_confirmations.clear()
             report["pending"].extend(unknown)
             return report
         by_order_id = {str(item.get("order_id", "") or ""): item for item in orders if item.get("order_id")}
@@ -1102,6 +1143,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
                 report["late" if metadata.get("caller_gave_up") or metadata.get("late_arrival") else "resolved"].append(updated)
                 continue
             if order_id or len(matches) > 1 or str(row.get("business_date", "")) != business_date:
+                self._background_confirmations.pop(intent_id, None)
                 report["pending"].append(row)  # 有单号却不在当日委托、或跨日：交启动恢复规则处理
                 continue
             count = self._background_confirmations.get(intent_id, 0) + 1 if online else 0

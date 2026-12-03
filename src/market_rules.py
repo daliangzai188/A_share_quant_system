@@ -251,3 +251,13 @@ def order_cancel_allowed(now: _dt.datetime) -> bool:
     clock = now.time().replace(tzinfo=None)
     return (_dt.time(9, 15) <= clock < _dt.time(9, 20) or _dt.time(9, 30) <= clock < _dt.time(11, 30)
             or _dt.time(13, 0) <= clock < _dt.time(14, 57))
+
+
+def open_buy_pov_submit_deadline(now: _dt.datetime) -> str:
+    """冻结正在计算的开盘买入片截止，慢查询或重试不能把旧价格带进下一片。"""
+    start = now.replace(hour=9, minute=30, second=10, microsecond=0)
+    end = now.replace(hour=10, minute=30, second=0, microsecond=0)
+    interval = 300
+    slot = int(max((now - start).total_seconds(), 0.0)) // interval + 1
+    boundary = min(end, start + _dt.timedelta(seconds=slot * interval))
+    return boundary.strftime("%H:%M:%S")

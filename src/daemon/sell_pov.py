@@ -40,6 +40,7 @@ from src.daemon.sell import (
     _place_exit_order_with_intent,
     _resolve_exit_intent_by_broker_order_id,
     _safe_new_exit_order_quantity,
+    _sell_submission_unknown,
     _update_exit_order_intent,
 )
 
@@ -361,11 +362,12 @@ def _exit_pov_submit_slice(
             local_order_id=str(pos.get("order_id", "")),
         )
     if not result.accepted:
-        log.error("❌ [卖出POV] %s提交失败:%s", ts_code, result.message)
+        status = "结果未知，保留占用" if _sell_submission_unknown(result) else "提交失败"
+        log.error("❌ [卖出POV] %s%s:%s", ts_code, status, result.message)
         _record_exit_pov_slice(
             plan, external_flow=external_flow, budget=budget,
             depth_limit_qty=depth_qty, depth_note=depth_note,
-            order_price=price, order_qty=qty, status="提交失败", note=result.message,
+            order_price=price, order_qty=qty, status=status, note=result.message,
         )
         return True, None
     oid = str(result.order_id or "")

@@ -12,6 +12,7 @@ from typing import Any, Iterable, Mapping
 
 from src.market_rules import normalize_ts_code
 from src.trade_intent_store import (
+    ERROR_NOT_DELIVERED,
     STATUS_CANCELLED,
     STATUS_CANCEL_REQUESTED,
     STATUS_FILLED,
@@ -215,6 +216,86 @@ class TradeRecoveryCoordinator:
         self.store = store
 
     @staticmethod
+    def is_cross_day_unknown_buy(intent: Mapping[str, Any], business_date: str) -> bool:
+        intent_date = str(intent.get("business_date", "") or "").strip()
+        return (
+            len(intent_date) == 8
+            and intent_date.isdigit()
+            and intent_date < business_date
+            and str(intent.get("side", "")).upper() == "BUY"
+            and intent.get("status") == STATUS_RECOVERY_REQUIRED
+            and not str(intent.get("broker_order_id", "") or "").strip()
+            and int(intent.get("filled_qty", 0) or 0) == 0
+        )
+
+    def release_cross_day_unknown_buys(
+        self,
+        intent_ids: Iterable[str],
+        *,
+        account_fingerprint: str,
+        business_date: str,
+        broker_online: bool,
+        positions: Iterable[Any],
+        orders: Iterable[Any],
+        trades: Iterable[Any],
+    ) -> list[dict[str, Any]]:
+        """盘中补做跨日失效核对，只释放在线且完整快照证明零成交的旧未知买单。"""
+        if not broker_online or not all(isinstance(rows, (list, tuple)) for rows in (positions, orders, trades)):
+            return []
+        position_rows = normalize_broker_positions(positions)
+        order_rows = normalize_broker_orders(orders)
+        trade_rows = normalize_broker_trades(trades)
+        # 无法识别来源股票的行不能用来证明“同票没有证据”。成交归一化会合并同一委托的多条成交。
+        if (
+            len(position_rows) != len(positions)
+            or len(order_rows) != len(orders)
+            or any(not row["ts_code"] for row in order_rows)
+            or any(
+                not _first_present(raw, _CODE_FIELDS, "") or not _first_present(raw, _ORDER_ID_FIELDS, "")
+                for raw in map(_object_to_dict, trades)
+            )
+        ):
+            return []
+        released = []
+        for intent_id in intent_ids:
+            intent = self.store.get_intent(intent_id)
+            if (
+                not intent
+                or intent.get("account_fingerprint") != account_fingerprint
+                or not self.is_cross_day_unknown_buy(intent, business_date)
+                or not self._is_expired_zero_fill_buy(
+                    intent, business_date=business_date, positions=position_rows, orders=order_rows, trades=trade_rows,
+                )
+            ):
+                continue
+            released.append(self._cancel_expired_buy(intent, business_date))
+        return released
+
+    def _cancel_expired_buy(self, intent: Mapping[str, Any], business_date: str) -> dict[str, Any]:
+        order_id = str(intent.get("broker_order_id", "") or "")
+        same_day = str(intent["business_date"]) == business_date
+        if order_id:
+            reason = "跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交"
+        elif same_day:
+            reason = (
+                "当日失效：提交结果未知且无券商单号，提交已超过%d分钟、券商在线，"
+                "账本零成交且同票无持仓/当日委托/成交" % (SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS // 60)
+            )
+        else:
+            reason = "跨日失效：提交结果未知且无券商单号，账本零成交且同票无持仓/当日委托/成交"
+        return self.store.transition_intent(
+            str(intent["intent_id"]),
+            STATUS_CANCELLED,
+            expected_statuses={str(intent["status"])},
+            expected_version=int(intent["version"]),
+            reason=reason,
+            broker_order_id=order_id or None,
+            # 当天启动确认未送达后仍观察晚到回报，但原调用方已经退出，同一来源键不再重发。
+            error_code=ERROR_NOT_DELIVERED if same_day else None,
+            metadata_patch={"caller_gave_up": True, "submit_gave_up": reason} if same_day else None,
+        )
+
+    @staticmethod
     def _order_matches_intent(order: Mapping[str, Any], intent: Mapping[str, Any]) -> bool:
         if str(order.get("ts_code", "")) != _normalize_code(intent.get("ts_code", "")):
             return False
@@ -293,14 +374,16 @@ class TradeRecoveryCoordinator:
             >= SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS
         ):
             return False
+        # 仅用于排除失效，看到相同六位代码即保留。裸 920 开头可能被旧适配器补成 .SH。
+        short_code = ts_code.split(".")[0]
         if any(
-            item.get("ts_code") == ts_code and int(item.get("volume", 0) or 0) > 0
+            str(item.get("ts_code", "")).split(".")[0] == short_code and int(item.get("volume", 0) or 0) > 0
             for item in positions
         ):
             return False
-        if any(item.get("ts_code") == ts_code for item in orders):
+        if any(str(item.get("ts_code", "")).split(".")[0] == short_code for item in orders):
             return False
-        if any(item.get("ts_code") == ts_code for item in trades):
+        if any(str(item.get("ts_code", "")).split(".")[0] == short_code for item in trades):
             return False
         return True
 
@@ -512,22 +595,7 @@ class TradeRecoveryCoordinator:
                 broker_online=broker_online,
                 now_utc=now_utc,
             ):
-                if order_id:
-                    reason = "跨日当日委托已失效：账本零成交且同票无持仓/当日委托/成交"
-                elif str(intent.get("business_date", "")) == str(business_date):
-                    reason = (
-                        "当日失效：提交结果未知且无券商单号，提交已超过%d分钟、券商在线，"
-                        "账本零成交且同票无持仓/当日委托/成交" % (SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS // 60)
-                    )
-                else:
-                    reason = "跨日失效：提交结果未知且无券商单号，账本零成交且同票无持仓/当日委托/成交"
-                self.store.transition_intent(
-                    str(intent["intent_id"]),
-                    STATUS_CANCELLED,
-                    expected_statuses={str(intent["status"])},
-                    reason=reason,
-                    broker_order_id=order_id or None,
-                )
+                self._cancel_expired_buy(intent, str(business_date))
                 recovered += 1
                 continue
 

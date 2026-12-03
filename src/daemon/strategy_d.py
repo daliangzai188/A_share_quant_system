@@ -82,6 +82,8 @@ from src.daemon.sell import (
     _max_sell_order_shares,
     _normalize_exit_slice_quantity,
     _place_exit_order_with_intent,
+    _sell_submission_truth,
+    _sell_submission_unknown,
     _resolve_exit_intent_by_broker_order_id,
     _safe_new_exit_order_quantity,
     _update_exit_order_intent,
@@ -502,17 +504,25 @@ def _d_relay_block(state: dict[str, Any], reason: str, *, notify: bool = True) -
 
 def _d_relay_recover_order_id(adapter: Any, pending: dict[str, Any], *, side: str) -> str:
     """按唯一remark恢复崩溃窗口内已经受理、但尚未来得及回写单号的委托。"""
+    matches = _d_relay_recovery_order_ids(adapter, pending, side=side)
+    return next(iter(matches)) if matches and len(matches) == 1 else ""
+
+
+def _d_relay_recovery_order_ids(adapter: Any, pending: dict[str, Any], *, side: str) -> set[str] | None:
     existing = str(pending.get("order_id", "") or "").strip()
     if existing:
-        return existing
+        return {existing}
     from src.qmt_adapter import first_present, object_to_dict, to_int
 
     remark = str(pending.get("remark", "") or "")
     target_short = str(pending.get("ts_code", "")).upper().split(".")[0]
     target_qty = max(int(pending.get("quantity", 0) or 0), 0)
     target_side = str(side).upper()
-    matches: list[str] = []
-    for order in adapter.query_orders() or []:
+    orders = adapter.query_orders()
+    if not isinstance(orders, (list, tuple)):
+        return None
+    matches: set[str] = set()
+    for order in orders:
         data = object_to_dict(order)
         code = str(first_present(data, ["stock_code", "m_strInstrumentID", "ts_code"], "")).upper().split(".")[0]
         order_remark = str(first_present(data, ["order_remark", "m_strRemark", "remark"], ""))
@@ -528,8 +538,8 @@ def _d_relay_recover_order_id(adapter: Any, pending: dict[str, Any], *, side: st
         if code == target_short and order_remark == remark and quantity == target_qty and side_ok:
             order_id = str(first_present(data, ["order_id", "m_nOrderID", "order_sysid"], "") or "")
             if order_id:
-                matches.append(order_id)
-    return matches[0] if len(set(matches)) == 1 else ""
+                matches.add(order_id)
+    return matches
 
 
 def _d_relay_apply_sell_fill(
@@ -593,10 +603,24 @@ def _d_relay_reconcile_pending_sell(
     pending = state.get("pending_sell")
     if not isinstance(pending, dict) or str(pending.get("status", "")).upper() == "RESOLVED":
         return True
+    execution_id = str(pending.get("execution_intent_id", "") or "")
+    known_id, not_delivered = _sell_submission_truth(
+        execution_id, str(pending.get("ts_code", "")), str(state["date"]),
+    )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        order_id = _d_relay_recover_order_id(adapter, pending, side="SELL")
+        matches = {known_id} if known_id else _d_relay_recovery_order_ids(adapter, pending, side="SELL")
+    order_id = next(iter(matches)) if matches and len(matches) == 1 else ""
     if not order_id:
+        if not_delivered and matches is not None and not matches:
+            state["pending_sell"] = None
+            _d_relay_pair_save_state(state)
+            _d_relay_pair_log(state, event="未知卖出已核实", note="券商未收到原委托，释放本片，未增加接力可用资金")
+            return True
+        if execution_id:
+            # 后台仍在核实这笔卖单。保持本片全量占用，并允许下一轮继续核实。
+            logger().warning("[D接力] 卖单%s结果未知，本轮不再卖D或买接力候选。", execution_id)
+            return False
         _d_relay_block(state, "D卖单处于PREPARED但无法从QMT唯一恢复，按全量未知占用停止")
         return False
     pending["order_id"] = order_id
@@ -614,6 +638,9 @@ def _d_relay_reconcile_pending_sell(
             "D接力卖撤单终态", timeout_sec=20, poll_sec=2,
         )
     if not fill.is_terminal:
+        if execution_id:
+            logger().warning("[D接力] 卖单%s已找到，尚未确认终态，继续保留本片占用。", order_id)
+            return False
         _d_relay_block(state, f"D卖单{order_id}未确认终态，禁止继续覆盖或买入")
         return False
     try:
@@ -913,6 +940,7 @@ def _d_relay_submit_sell(
     requested_qty: int,
     limit_price: float,
     phase: str,
+    submit_deadline: str = "",
 ) -> bool:
     """在退出安全账本保护下提交一片D卖单。"""
     from src.broker_adapter import OrderRequest
@@ -960,6 +988,7 @@ def _d_relay_submit_sell(
             planned_exit_date=str(d.get("planned_exit_date", "")),
             purpose="CLOSE",
             source_key=remark,
+            submit_deadline=submit_deadline,
             metadata={"execution_channel": phase, "name": d.get("name", "")},
         )
         pending = {
@@ -989,6 +1018,12 @@ def _d_relay_submit_sell(
         pending["order_id"] = str(result.order_id or "")
         pending["intent_token"] = token
         if not result.accepted:
+            if _sell_submission_unknown(result):
+                pending["status"] = "PREPARED"
+                pending["execution_intent_id"] = str(getattr(result, "intent_id", "") or "")
+                _d_relay_pair_save_state(state)
+                _d_relay_pair_log(state, event="卖出结果未知", order_qty=safe_qty, note=str(result.message))
+                return False
             state["pending_sell"] = None
             _d_relay_pair_save_state(state)
             _d_relay_pair_log(state, event="卖出拒单", order_qty=safe_qty, note=str(result.message))
@@ -1135,6 +1170,10 @@ def _d_relay_execute_pair_slice(state: dict[str, Any], broker_cfg: dict) -> None
 def _d_relay_finalize(state: dict[str, Any], reason: str) -> None:
     """10:30收口：D余仓继续持有至原平仓日，不再强行追价接力。"""
     if str(state.get("status", "")).upper() == "BLOCKED":
+        return
+    pending_sell = state.get("pending_sell")
+    if isinstance(pending_sell, dict) and str(pending_sell.get("status", "")).upper() != "RESOLVED":
+        _d_relay_block(state, f"{reason}；D卖单仍未确认终态，保留占用并按券商成交对账")
         return
     state["status"] = "DONE"
     state["done_reason"] = reason
@@ -1302,6 +1341,7 @@ def _premarket_sell_d_relay_part(pos, config, force_relay_sell, ts_code, shares,
                 state, broker_cfg, quote=quote,
                 requested_qty=auction_safe_qty,
                 limit_price=lower_limit, phase="D接力竞价安全部分",
+                submit_deadline="09:24:50",
             )
             state["status"] = "AUCTION_SUBMITTED" if submitted else "ACTIVE"
             _d_relay_pair_save_state(state)
@@ -1312,6 +1352,8 @@ def _premarket_sell_d_relay_part(pos, config, force_relay_sell, ts_code, shares,
                     "实际按开盘撮合价成交，09:26确认后才计入可买资金。",
                     ts_code, name, submitted_qty, shares, lower_limit,
                 )
+            elif state.get("pending_sell"):
+                logger().warning("[D接力竞价安全部分] %s 委托结果未知，确认前不再卖出或使用接力资金。", ts_code)
             else:
                 logger().warning(
                     "[D接力竞价安全部分] %s 未提交成功，保留D，09:30后成对POV继续评估。",
@@ -1414,6 +1456,7 @@ def _premarket_sell_one_position(force_d_sell_codes, qmt_enabled, pos, today_str
             source_key=(
                 f"PREMARKET_CLOSE|{today_str}|{pos.get('order_id', '')}|{ts_code}"
             ),
+            submit_deadline="09:24:50",
             metadata={"execution_channel": "集合竞价平仓", "name": name},
         )
         with _qmt_lock:
@@ -1443,6 +1486,9 @@ def job_premarket_sell() -> None:
     E/ABC/D默认T+2收盘卖由 14:55 job_afternoon/check_and_close_positions 执行。
     """
     logger().info("===== 集合竞价平仓挂单（09:23）=====")
+    if now_beijing().time() < datetime.time(9, 23):
+        logger().warning("09:23集合竞价平仓任务提前唤醒，本轮不提交集合竞价卖单。")
+        return
     # 平仓检查冗余点②：09:20被挤掉时由此兜底（见 job_premarket_buy 处注释）
     try:
         check_and_close_positions()

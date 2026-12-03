@@ -2107,21 +2107,11 @@ def wait_for_qmt_startup_gate() -> None:
 
 def _recover_trade_execution_state_once() -> RecoveryOutcome:
     """在任何交易线程启动前，用券商真实状态恢复统一交易意图。"""
-
     config = load_json_config(PROJECT_ROOT / "config" / "config.json")
     broker_cfg = config.get("broker", {})
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        # 启动期尚未启动任何策略线程；所有查询又都进唯一QMT队列，
-        # 因此此处取到的是一组无本程序并发下单穿插的券商事实快照。
-        positions = adapter.query_positions()
-        orders = adapter.query_orders()
-        trades = adapter.query_trades()
-        # 再读一次委托/仓位，吸收首轮查询期间可能刚到达的成交回报。
-        orders = adapter.query_orders()
-        # 最终持仓不能孤立查询；必须连同账户资产走统一结构/code/资产自洽认证。
-        # 否则启动恢复恰逢QMT假空仓时，仍可能绕开心跳侧的完整快照门禁。
-        account, positions = _qmt_query_account_positions(adapter)
+        account, positions, orders, trades = _trade_recovery_broker_snapshot(adapter)
     broker_online = _account_broker_online(account)
     # 启动恢复门禁已经拿到两轮明确成功的券商事实快照。先恢复近期自动误清的
     # 策略仓，再做事务意图对账和持仓投影；这样后续启动平仓检查、止盈预挂、
@@ -2141,10 +2131,27 @@ def _recover_trade_execution_state_once() -> RecoveryOutcome:
     return outcome
 
 
+def _trade_recovery_broker_snapshot(adapter: Any, *, retain_all_observations: bool = False) -> tuple[Any, Any, Any, Any]:
+    """由持有 QMT 锁的调用方获取持仓、委托、成交及账户在线状态。"""
+    first_positions = adapter.query_positions()
+    first_orders = adapter.query_orders()
+    trades = adapter.query_trades()
+    # 再读一次委托和仓位，吸收查询期间刚到达的成交回报。
+    orders = adapter.query_orders()
+    # 持仓必须连同账户资产走统一结构、代码和资产自洽校验。
+    account, positions = _qmt_query_account_positions(adapter)
+    if not all(isinstance(rows, (list, tuple)) for rows in (first_positions, first_orders, positions, orders, trades)):
+        raise BrokerSnapshotInconsistentError("交易恢复的仓位、委托或成交查询未返回完整列表")
+    if retain_all_observations:
+        # 跨日失效只做“是否出现过”的判断，两轮里任一轮见到同票证据就保持隔离。
+        return account, [*first_positions, *positions], [*first_orders, *orders], trades
+    return account, positions, orders, trades
+
+
 def _account_broker_online(account: Any) -> bool:
     """本轮账户快照说明券商交易服务器在线（2026-12-03）：取到了券商原始账户行，且状态字段没有
-    “登录失败、初始化、断开、未连接、未登录”。只给恢复门禁判断“提交结果未知、没有单号的买单
-    能不能当天放行”用；没有原始账户行时按不在线，只能等跨日。"""
+    “登录失败、初始化、断开、未连接、未登录”。供启动和盘中恢复核实无单号买单使用，
+    没有原始账户行时按不在线。"""
 
     raw = getattr(account, "raw", None)
     if not isinstance(raw, dict) or not raw:
@@ -2346,8 +2353,36 @@ def _reconcile_unknown_orders_once() -> dict[str, list[dict[str, Any]]]:
         return {}
     broker_cfg = config.get("broker", {})
     with _qmt_lock:
-        report = _qmt_get(broker_cfg).reconcile_unknown_intents()
+        adapter = _qmt_get(broker_cfg)
+        report = adapter.reconcile_unknown_intents()
+        business_date = today_beijing().strftime("%Y%m%d")
+        cross_day_ids = [
+            str(row["intent_id"]) for row in report.get("pending", [])
+            if TradeRecoveryCoordinator.is_cross_day_unknown_buy(row, business_date)
+        ]
+        if cross_day_ids:
+            try:
+                account, positions, orders, trades = _trade_recovery_broker_snapshot(
+                    adapter, retain_all_observations=True,
+                )
+            except Exception as exc:
+                # 无法取得完整快照时保留隔离，其它已获得的核实结果仍继续处理。
+                logger().warning("[跨日委托核实] 券商快照不可用，保留未知买单：%s", exc)
+            else:
+                released = TradeRecoveryCoordinator(_trade_intent_store()).release_cross_day_unknown_buys(
+                    cross_day_ids, account_fingerprint=_exit_account_fingerprint(), business_date=business_date,
+                    broker_online=_account_broker_online(account), positions=positions, orders=orders, trades=trades,
+                )
+                if released:
+                    report["expired_cross_day"] = released
+                    released_ids = {row["intent_id"] for row in released}
+                    report["pending"] = [row for row in report["pending"] if row["intent_id"] not in released_ids]
     log = logger()
+    for row in report.get("expired_cross_day", []):
+        log.warning("✅ [后台跨日核实] %s 零成交、无同票持仓/当日委托/成交，旧买单已失效", _describe_intent(row))
+        _notify("buy_result", "✅ 跨日未知买单已核实",
+                f"{_describe_intent(row)}：券商在线，账本零成交且无同票持仓、当日委托或成交，旧买单已失效。"
+                "解除该笔对同策略新买入的限制。", level="timeSensitive")
     for row in report.get("resolved", []):
         log.warning("✅ [后台核实] %s 在券商查到委托%s，已按真实状态记账：%s", _describe_intent(row),
                     row.get("broker_order_id", ""), row.get("status", ""))

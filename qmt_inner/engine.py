@@ -21,6 +21,7 @@ from qmt_inner.protocol import (
     PROTOCOL, atomic_json, canonical, read_json, remove_file, signature, lock_owner,
     LINK_DOWN_MARKS, link_down_status,  # noqa: F401  掉线判断（2026-12-03），定义在 protocol 供门禁共用
     PREOPEN_GAP_FILL_PREFIXES, preopen_gap_fill, submission_tag,  # noqa: F401  定义在 protocol，QMT 外下单入口共用
+    SUBMIT_EXPIRED_MESSAGE, submit_deadline_timestamp,
 )
 
 
@@ -480,7 +481,14 @@ class Engine:
         if saved:
             if saved['payload'] != canonical(p):
                 raise RuntimeError('Idempotency conflict')
+            if saved['state'] == 'NOT_SUBMITTED':
+                return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
             return self.confirm_submission(tag, p)
+        now = time.time()
+        business_until = submit_deadline_timestamp(p, now)
+        submit_until = min(body['expires'], business_until) if business_until is not None else body['expires']
+        if now >= submit_until:
+            return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
         self.runtime_gate(p['side'])
         day = self.trading_time(preopen_buy=preopen_gap_fill(p))
         self.verify_intent(p, day)
@@ -521,15 +529,28 @@ class Engine:
             available = sum(r['can_use_volume'] for r in self.positions() if r['stock_code'] == p['ts_code'])
             if qty > available:
                 raise RuntimeError('T+1 / available position gate rejected sell')
+        if time.time() >= submit_until:
+            return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
         # Persist BEFORE calling passorder. Crash after this line is uncertain,
         # even if the call never reached QMT. This uncertainty is never replayed.
         self.db.execute('INSERT INTO submissions(tag,payload,state,created) VALUES(?,?,?,?)',
                         (tag, canonical(p), 'SUBMITTING', time.time()))
         self.db.commit()
-        if time.time() >= body['expires']:
-            raise RuntimeError('Order expired before broker call; requires reconciliation')
-        self.api['passorder'](23 if p['side'] == 'BUY' else 24, 1101, self.account,
-                              p['broker_code'], native_price_type, float(price), int(qty), p['strategy_name'], 2, tag, self.C)
+        order_args = (23 if p['side'] == 'BUY' else 24, 1101, self.account, p['broker_code'],
+                      native_price_type, float(price), int(qty), p['strategy_name'], 2, tag, self.C)
+        sent = False
+        if time.time() < submit_until:
+            native_passorder = self.api.get('passorder_with_deadline')
+            if native_passorder is None:
+                self.api['passorder'](*order_args)
+                sent = True
+            else:
+                # 原生宿主保存完账本后、实际调用券商前再检查；返回 False 就是确定没发。
+                sent = native_passorder(*order_args, submit_until=submit_until)
+        if not sent:
+            self.db.execute("UPDATE submissions SET state='NOT_SUBMITTED' WHERE tag=?", (tag,))
+            self.db.commit()
+            return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
         # passorder has NO order-id return. Do not invent acceptance from None.
         return self.confirm_submission(tag, p)
 
@@ -636,7 +657,8 @@ class Engine:
                             body['account_id'] != self.account):
                         raise ValueError('Request session/account mismatch')
                     now = time.time()
-                    if not body['created'] - 2 <= now < body['expires'] or body['expires'] - body['created'] > 30:
+                    if (not body['created'] - 2 <= now or not 0 < body['expires'] - body['created'] <= 30
+                            or (now >= body['expires'] and body['method'] != 'submit')):
                         raise ValueError('Expired or invalid request deadline')
                     result = self.dispatch(body)
                     self.reply(body, result=result)

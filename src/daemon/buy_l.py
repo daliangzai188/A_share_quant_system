@@ -20,7 +20,8 @@ from typing import Any
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
-from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment
+from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment, open_buy_pov_submit_deadline
+from src.broker_execution_service import release_next_order_job
 from src.portfolio_ace_m import (
     FRAMEWORK_ACE_M_L,
     L_LEG,
@@ -67,6 +68,7 @@ L_POV_END_TIME = datetime.time(10, 30)
 L_POV_START_TIME = datetime.time(9, 30, 10)
 _l_state_lock = threading.RLock()
 _l_pov_thread: threading.Thread | None = None
+_l_pending_auction: dict[str, Any] = {}
 
 
 def _l_signal_for_today(today_str: str) -> dict[str, Any] | None:
@@ -144,11 +146,27 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
             "ace_active": plan_active or bool(held_ace)}
 
 
-def l_commitment_for_m(today_str: str, broker_positions: Any) -> dict[str, Any]:
+def _l_commitment_state(today_str: str) -> tuple[dict[str, Any], tuple[str, int, bool]]:
+    with _l_state_lock:
+        state = _l_load_state()
+        pending = bool((str(state.get("date", "")) != today_str or not state.get("items"))
+                       and _l_pending_auction.get("date") == today_str)
+        if pending:
+            state = _l_pending_auction
+        revision = (str(state.get("date", "")), int(state.get("state_revision", 0) or 0), pending)
+        return state, revision
+
+
+def l_commitment_revision(today_str: str) -> tuple[str, int, bool]:
+    return _l_commitment_state(today_str)[1]
+
+
+def l_commitment_for_m(today_str: str, broker_positions: Any, *, total_asset: float = 0.0,
+                       streak_mult: float = 1.0) -> dict[str, Any]:
     """新框架里 M 定仓要扣掉的 L 占用（同日顺序 ACE→L→M）：
 
     value=L 当前持仓市值；unfilled=L 今日目标还没成交、也还没收口的金额（M 要给它留着）；
-    frozen=L 竞价预挂单还在挂、已从可用资金冻结的钱（按现金定仓时不重复预留）；codes=M 不能买的 L 股票。
+    frozen=L 已从可用资金冻结的竞价单（定仓时不重复预留）；codes=M 不能买的 L 股票；finalized=L 今日已收口。
     """
     value = _strategy_only_market_value(broker_positions, family=L_LEG)
     codes: set[str] = set()
@@ -156,18 +174,29 @@ def l_commitment_for_m(today_str: str, broker_positions: Any) -> dict[str, Any]:
         if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, L_LEG):
             codes.update(_ts_code_aliases(p.get("ts_code", "")))
     unfilled = frozen = 0.0
-    with _l_state_lock:
-        state = _l_load_state()
+    finalized = False
+    state, revision = _l_commitment_state(today_str)
     if str(state.get("date", "")) == today_str and state.get("items"):
         item = state["items"][0]
         if item.get("ts_code"):
             codes.update(_ts_code_aliases(item.get("ts_code", "")))
-        if not item.get("finalized"):
+        finalized = bool(item.get("finalized"))
+        if not finalized:
             done_amount = float(item.get("auction_cost", 0.0) or 0.0) + float(item.get("cost_amt", 0.0) or 0.0)
             unfilled = max(float(item.get("target_amount", 0.0) or 0.0) - done_amount, 0.0)
             if item.get("stage") == "auction" and item.get("auction_order_id"):
                 frozen = int(item.get("auction_qty", 0) or 0) * float(item.get("auction_price", 0.0) or 0.0)
-    return {"value": value, "unfilled": unfilled, "frozen": frozen, "codes": codes}
+            if item.get("stage") == "select":
+                signal = item.get("signal") or _l_signal_for_today(today_str)
+                if signal is not None:
+                    # 竞价状态尚未写入或竞价没成交。M可以继续，但要先给待按开盘价判定的L留额度并避同票。
+                    codes.update(_ts_code_aliases(signal.get("ts_code", "")))
+                    unfilled = max(unfilled, total_asset * l_target_pct(
+                        ace_mode=_ace_gate_mode_for(today_str), l_self_allowed=bool(signal.get("l_allowed", False)),
+                        streak_mult=streak_mult,
+                    ))
+    return {"value": value, "unfilled": unfilled, "frozen": frozen, "codes": codes,
+            "finalized": finalized, "revision": revision}
 
 
 def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal: dict[str, Any], today_str: str,
@@ -226,7 +255,8 @@ def _l_upper_limit(quote: Any, ts_code: str, name: str) -> float:
 
 
 def _l_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price: float, signal_date: str,
-                  today_str: str, exit_date: str, source_key: str, channel: str) -> tuple[bool, str, str]:
+                  today_str: str, exit_date: str, source_key: str, channel: str,
+                  submit_deadline: str = "") -> tuple[bool, str, str]:
     from src.broker_adapter import OrderRequest
 
     if st_open_forbidden(ts_code, name):
@@ -234,16 +264,19 @@ def _l_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price:
         _notify("buy_result", "⛔ ST股禁买拦截",
                 f"{ts_code} {name} 为ST/风险警示股，全局铁律禁止开仓，已拦截L开仓。", level="timeSensitive")
         return False, "", "ST禁买"
+    stage = source_key.split("|", 1)[0]
+    deadline = submit_deadline or {"L_AUCTION": "09:24:50", "L_PREFILL": "09:29:50"}[stage]
     request = OrderRequest(
         ts_code=ts_code, broker_code=ts_code, side="BUY", quantity=int(qty), price_type="FIXED_PRICE",
         price=float(price), strategy_name="A_SYSTEM_ABC", remark=f"L{channel}-{today_str}",
         strategy_leg=L_LEG, business_date=today_str, signal_date=signal_date, planned_exit_date=exit_date,
-        purpose="OPEN", source_key=source_key,
+        purpose="OPEN", source_key=source_key, submit_deadline=deadline,
         metadata={"execution_channel": f"L{channel}", "name": name, "exit_n_days": 1, "planned_exit_date": exit_date},
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        result = adapter.place_order(request)
+    # 代理本身串行访问券商。等待本单恢复时，查询、平仓和其他资金族必须能进队列。
+    result = adapter.place_order(request)
     if not result.accepted:
         return False, "", str(result.message)
     return True, str(result.order_id or ""), ""
@@ -291,6 +324,8 @@ def _l_check(signal: dict[str, Any], quotes: dict[str, Any], avoid: set[str], *,
 
 def job_l_premarket_buy() -> None:
     """09:20 L集合竞价预挂（在ACE预挂之后、M预挂之前；新框架顺序 ACE→L→M）。"""
+    global _l_pending_auction
+
     log = logger()
     today_str = today_beijing().strftime("%Y%m%d")
     try:
@@ -352,6 +387,9 @@ def job_l_premarket_buy() -> None:
                 "slice_no": 0, "open_price": 0.0, "done": False, "auction_cash_limited": cash_limited}
         ok, order_id, message = False, "", ""
         if qty > 0:
+            # M 即使先于本单的重试完成开始定仓，也看得到 L 的预留和同票约束。
+            with _l_state_lock:
+                _l_pending_auction = {"date": today_str, "items": [dict(item)]}
             ok, order_id, message = _l_submit_buy(broker_cfg, ts_code=code, name=name, qty=qty, price=price,
                                                   signal_date=item["signal_date"], today_str=today_str,
                                                   exit_date=exit_date, source_key=f"L_AUCTION|{today_str}|{code}",
@@ -371,6 +409,8 @@ def job_l_premarket_buy() -> None:
             item["order_ids"].append(order_id)
         with _l_state_lock:
             _l_save_state({"date": today_str, "items": [item], "state_revision": int(state.get("state_revision", 0) or 0)})
+            _l_pending_auction = {}
+        release_next_order_job()
         _l_register_plan(item, today_str, "L竞价预挂" if ok else
                          "L竞价资金被ACE冻结，转开盘前预挂/开盘后补" if qty <= 0 else "L竞价未受理，转开盘后POV")
         note = ("方案甲停手期" if _ace_gate_mode_for(today_str) == "REDUCED" else "ACE正常期") + \
@@ -379,12 +419,13 @@ def job_l_premarket_buy() -> None:
                 if cash_limited and qty > 0 else "")
         budget_text = "预算%s（%s，规则比例上限%.2f%%）" % (_entry_amount_text(budget["amount"], total_asset), note,
                                                     budget["pct"] * 100)
-        log.warning("⏳ [L竞价开仓] %s %s %d股 @涨停价-0.01=%.2f %s%s", code, name, qty, price, budget_text, rest)
-        if qty > 0:
+        if ok:
+            log.warning("⏳ [L竞价开仓] %s %s %d股 @涨停价-0.01=%.2f %s%s",
+                        code, name, qty, price, budget_text, rest)
             _notify("buy_result", "⏳ L集合竞价预挂",
                     f"策略=L {code} {name} {qty}股 限价{price:.2f}（涨停价-0.01，开盘涨停不成交）；{budget_text}{rest}；"
                     f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
-        else:
+        elif qty <= 0:
             _notify("buy_result", "⏳ L竞价没挂，开盘前再挂",
                     f"策略=L {code} {name}：此刻可用资金被ACE按涨停价预挂的买单冻结，竞价一手都挂不了；{budget_text}；"
                     f"09:26看开盘价，开盘没涨停就按开盘价+2%以内预挂{target_qty}股左右（按开盘价重算），09:30开盘撮合；"
@@ -592,6 +633,7 @@ def _l_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
 def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """L买入POV执行一片：stage=select 时按开盘规则检查首选；stage=pov 时补足剩余目标金额。"""
     log = logger()
+    deadline = open_buy_pov_submit_deadline(now_beijing())
     item = state["items"][0]
     lt = config.get("live_trade", {})
     chase = float(lt.get("pov_chase_cap", 0.02))
@@ -684,7 +726,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     ok, order_id, message = _l_submit_buy(
         broker_cfg, ts_code=code, name=name, qty=qty, price=price, signal_date=str(item.get("signal_date", "")),
         today_str=today_str, exit_date=str(item.get("exit_date", "")),
-        source_key=f"L_POV|{today_str}|{code}|{item['slice_no']}", channel="买入POV")
+        source_key=f"L_POV|{today_str}|{code}|{item['slice_no']}", channel="买入POV", submit_deadline=deadline)
     if not ok:
         log.error("[L POV] %s 第%d片未受理：%s", code, item["slice_no"], message)
         _l_note_slice(item, "rejected", message=str(message)[:40])
@@ -854,8 +896,8 @@ def _l_pov_worker() -> None:
             if now.time() < L_POV_START_TIME:
                 time.sleep(min((datetime.datetime.combine(now.date(), L_POV_START_TIME, tzinfo=now.tzinfo) - now).total_seconds(), 60))
                 continue
+            _l_pov_round(state, broker_cfg, config, today_str)
             with _l_state_lock:
-                _l_pov_round(state, broker_cfg, config, today_str)
                 remaining = (float(item.get("target_amount", 0.0) or 0.0) - float(item.get("auction_cost", 0.0) or 0.0)
                              - float(item.get("cost_amt", 0.0) or 0.0))
                 if item.get("stage") == "pov" and item.get("ts_code") and remaining < 1.0:
@@ -885,14 +927,14 @@ def _l_start_pov_worker() -> None:
         return
     if not _l_live_enabled(config):
         return
-    if _l_pov_thread is not None and _l_pov_thread.is_alive():
-        return
-    if now_beijing().time() >= L_POV_END_TIME:
-        with _l_state_lock:
+    with _l_state_lock:
+        if _l_pov_thread is not None and _l_pov_thread.is_alive():
+            return
+        if now_beijing().time() >= L_POV_END_TIME:
             state = _l_load_state()
             if state.get("items") and str(state.get("date", "")) == today_beijing().strftime("%Y%m%d"):
                 _l_pov_finalize(state, "重启时已过10:30，按已成交收口")
                 _l_save_state(state)
-        return
-    _l_pov_thread = threading.Thread(target=_l_pov_worker, name="l-pov", daemon=True)
-    _l_pov_thread.start()
+            return
+        _l_pov_thread = threading.Thread(target=_l_pov_worker, name="l-pov", daemon=True)
+        _l_pov_thread.start()

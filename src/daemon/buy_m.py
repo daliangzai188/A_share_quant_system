@@ -13,7 +13,7 @@ from typing import Any
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
-from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment
+from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment, open_buy_pov_submit_deadline
 from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, M_LEG, ace_limits, m_budget, position_in_family
 from src.daemon.common import (
     PROJECT_ROOT,
@@ -45,7 +45,7 @@ from src.daemon.qmt import (
     _strategy_only_market_value,
 )
 from src.daemon.orders import _confirm_fill, _try_cancel_order
-from src.daemon.buy_l import l_commitment_for_m
+from src.daemon.buy_l import l_commitment_for_m, l_commitment_revision
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -147,27 +147,44 @@ def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float) ->
             "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen}
 
 
-def _m_framework_extras(config: dict[str, Any], today_str: str, broker_positions: Any) -> dict[str, Any]:
+def _m_framework_extras(config: dict[str, Any], today_str: str, broker_positions: Any,
+                        *, total_asset: float = 0.0) -> dict[str, Any]:
     """ACE+M+L 新框架下 M 定仓的额外参数（L 占用、连亏降仓）与要回避的 L 股票；现行框架返回空（M 与原来完全相同）。"""
     if framework_from_config(config) != FRAMEWORK_ACE_M_L:
         return {"on": False, "kwargs": {}, "codes": set(), "l_unfilled": 0.0}
-    l_cm = l_commitment_for_m(today_str, broker_positions)
     streak = loss_streak_multiplier_for(today_str, config)
+    l_cm = l_commitment_for_m(today_str, broker_positions, total_asset=total_asset, streak_mult=streak)
     return {"on": True, "codes": set(l_cm["codes"]), "l_unfilled": float(l_cm["unfilled"]), "streak": streak,
+            "l_finalized": bool(l_cm["finalized"]), "l_revision": l_cm["revision"],
             "kwargs": {"framework": FRAMEWORK_ACE_M_L, "l_value": l_cm["value"], "l_unfilled_target": l_cm["unfilled"],
                        "l_frozen_pending": l_cm["frozen"], "streak_mult": streak}}
+
+
+def _m_sizing_snapshot(broker_cfg: dict, config: dict, today_str: str, codes: list[str] | None = None):
+    """L 状态变化前后的两套估值不能拼在一起定仓。变化时重新查一次。"""
+    shared_budget = framework_from_config(config) == FRAMEWORK_ACE_M_L
+    for _ in range(2):
+        before = l_commitment_revision(today_str) if shared_budget else None
+        with _qmt_lock:
+            adapter = _qmt_get(broker_cfg)
+            account = adapter.query_account()
+            positions = adapter.query_positions()
+            quotes = adapter.get_full_tick(codes) if codes is not None else {}
+        extras = _m_framework_extras(
+            config, today_str, positions, total_asset=float(getattr(account, "total_asset", 0.0) or 0.0),
+        )
+        if not shared_budget or before == extras["l_revision"]:
+            return account, positions, quotes, extras
+    raise RuntimeError("L持仓或预留在查询资金期间变化，暂不使用这组快照给M定仓")
 
 
 def _m_refresh_target_after_l(item: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """新框架：M 定仓时给 L 留了今日目标；L 收口后（买不进或只买到一部分）把没用到的预留还给 M，M 的目标按回放口径重算一次。"""
     if float(item.get("l_reserved", 0.0) or 0.0) <= 0:
         return
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        account = adapter.query_account()
-        positions_live = adapter.query_positions()
-    extras = _m_framework_extras(config, today_str, positions_live)
-    if not extras["on"] or extras["l_unfilled"] > 0:
+    account, positions_live, _, extras = _m_sizing_snapshot(broker_cfg, config, today_str)
+    # 盘前 L 仍在核实或进程中断时，缺少 L 状态不能当作 L 已释放预留。
+    if not extras["on"] or not extras["l_finalized"] or extras["l_unfilled"] > 0:
         return
     total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
     ctx = _m_ace_context(today_str, positions_live, total_asset)
@@ -207,7 +224,8 @@ def _m_upper_limit(quote: Any, ts_code: str, name: str) -> float:
 
 
 def _m_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price: float, signal_date: str,
-                  today_str: str, exit_date: str, source_key: str, channel: str) -> tuple[bool, str, str]:
+                  today_str: str, exit_date: str, source_key: str, channel: str,
+                  submit_deadline: str = "") -> tuple[bool, str, str]:
     from src.broker_adapter import OrderRequest
 
     if st_open_forbidden(ts_code, name):
@@ -215,17 +233,19 @@ def _m_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price:
         _notify("buy_result", "⛔ ST股禁买拦截",
                 f"{ts_code} {name} 为ST/风险警示股，全局铁律禁止开仓，已拦截M开仓。", level="timeSensitive")
         return False, "", "ST禁买"
+    stage = source_key.split("|", 1)[0]
+    deadline = submit_deadline or {"M_AUCTION": "09:24:50", "M_PREFILL": "09:29:50"}[stage]
     request = OrderRequest(
         ts_code=ts_code, broker_code=ts_code, side="BUY", quantity=int(qty), price_type="FIXED_PRICE",
         price=float(price), strategy_name="A_SYSTEM_ABC", remark=f"M{channel}-{today_str}",
         strategy_leg=M_LEG, business_date=today_str, signal_date=signal_date, planned_exit_date=exit_date,
-        purpose="OPEN", source_key=source_key,
+        purpose="OPEN", source_key=source_key, submit_deadline=deadline,
         metadata={"execution_channel": f"M{channel}", "name": name, "exit_n_days": 1,
                   "planned_exit_date": exit_date},
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        result = adapter.place_order(request)
+    result = adapter.place_order(request)
     if not result.accepted:
         return False, "", str(result.message)
     return True, str(result.order_id or ""), ""
@@ -312,18 +332,13 @@ def job_m_premarket_buy() -> None:
         LiveOrderGateway(PROJECT_ROOT / "config" / "config.json").assert_real_order_allowed(confirm, side="BUY")
         broker_cfg = config.get("broker", {})
         codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", []) if str(c.get("ts_code", ""))]
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
-            positions_live = adapter.query_positions()
-            quotes = adapter.get_full_tick(codes)
+        account, positions_live, quotes, extras = _m_sizing_snapshot(broker_cfg, config, today_str, codes)
         if _broker_has_preexisting_strategy_position(positions_live, today_str, family=M_LEG):
             log.warning("[M] 券商仍有M旧仓，今日M不开新仓。")
             return
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
         available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
         ctx = _m_ace_context(today_str, positions_live, total_asset)
-        extras = _m_framework_extras(config, today_str, positions_live)
         if extras["on"] and ctx["active"]:
             log.info("[M] ACE+M+L：ACE今日有开仓计划或持仓，M今日不开仓。")
             return
@@ -371,15 +386,16 @@ def job_m_premarket_buy() -> None:
             state = {"date": today_str, "items": [item], "state_revision": int(state.get("state_revision", 0) or 0)}
             _m_save_state(state)
         _m_register_plan(item, today_str, "M竞价预挂" if ok else "M竞价未受理，转开盘后POV")
-        log.warning("⏳ [M竞价开仓] %s %s %d股 @涨停价-0.01=%.2f 预算%s（以本次开仓前总资产为基数；%s，规则比例上限%.2f%%）",
-                    code, name, qty, price, _entry_amount_text(budget["amount"], total_asset),
-                    "ACE同时开仓/持仓→闲置资金" if ctx["active"] else "ACE空闲",
-                    budget["pct"] * 100)
-        _notify("buy_result", "⏳ M集合竞价预挂",
-                f"策略=M {code} {name} {qty}股 限价{price:.2f}（涨停价-0.01，开盘涨停不成交）；"
-                f"预算{_entry_amount_text(budget['amount'], total_asset)}（以本次开仓前总资产为基数；"
-                f"{'ACE同时占用，M用闲置资金' if ctx['active'] else 'ACE空闲'}，规则比例上限{budget['pct']:.2%}）；"
-                f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
+        if ok:
+            log.warning("⏳ [M竞价开仓] %s %s %d股 @涨停价-0.01=%.2f 预算%s（以本次开仓前总资产为基数；%s，规则比例上限%.2f%%）",
+                        code, name, qty, price, _entry_amount_text(budget["amount"], total_asset),
+                        "ACE同时开仓/持仓→闲置资金" if ctx["active"] else "ACE空闲",
+                        budget["pct"] * 100)
+            _notify("buy_result", "⏳ M集合竞价预挂",
+                    f"策略=M {code} {name} {qty}股 限价{price:.2f}（涨停价-0.01，开盘涨停不成交）；"
+                    f"预算{_entry_amount_text(budget['amount'], total_asset)}（以本次开仓前总资产为基数；"
+                    f"{'ACE同时占用，M用闲置资金' if ctx['active'] else 'ACE空闲'}，规则比例上限{budget['pct']:.2%}）；"
+                    f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
     except Exception as exc:
         log.error("[M] 集合竞价预挂异常（M今日不开仓，不影响ACE）：%s", exc)
 
@@ -549,6 +565,7 @@ def _m_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
 def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """M买入POV执行一片：stage=select 时按开盘规则选股；stage=pov 时补足剩余目标金额。"""
     log = logger()
+    deadline = open_buy_pov_submit_deadline(now_beijing())
     item = state["items"][0]
     lt = config.get("live_trade", {})
     chase = float(lt.get("pov_chase_cap", 0.02))
@@ -559,14 +576,9 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             item["done"], item["done_reason"] = True, "无M信号"
             return
         codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", []) if str(c.get("ts_code", ""))]
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
-            positions_live = adapter.query_positions()
-            quotes = adapter.get_full_tick(codes)
+        account, positions_live, quotes, extras = _m_sizing_snapshot(broker_cfg, config, today_str, codes)
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
         ctx = _m_ace_context(today_str, positions_live, total_asset)
-        extras = _m_framework_extras(config, today_str, positions_live)
         if extras["on"] and ctx["active"]:
             item["done"], item["done_reason"] = True, "ACE今日有开仓计划或持仓，M今日不开仓（ACE+M+L）"
             return
@@ -637,7 +649,7 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     ok, order_id, message = _m_submit_buy(
         broker_cfg, ts_code=code, name=name, qty=qty, price=price, signal_date=str(item.get("signal_date", "")),
         today_str=today_str, exit_date=str(item.get("exit_date", "")),
-        source_key=f"M_POV|{today_str}|{code}|{item['slice_no']}", channel="买入POV")
+        source_key=f"M_POV|{today_str}|{code}|{item['slice_no']}", channel="买入POV", submit_deadline=deadline)
     if not ok:
         log.error("[M POV] %s 第%d片未受理：%s", code, item["slice_no"], message)
         return
@@ -731,15 +743,14 @@ def _m_pov_worker() -> None:
 
 def _m_start_pov_worker() -> None:
     global _m_pov_thread
-    if _m_pov_thread is not None and _m_pov_thread.is_alive():
-        return
-    now = now_beijing().time()
-    if now >= M_POV_END_TIME:
-        with _m_state_lock:
+    with _m_state_lock:
+        if _m_pov_thread is not None and _m_pov_thread.is_alive():
+            return
+        if now_beijing().time() >= M_POV_END_TIME:
             state = _m_load_state()
             if state.get("items") and str(state.get("date", "")) == today_beijing().strftime("%Y%m%d"):
                 _m_pov_finalize(state, "重启时已过10:30，按已成交收口")
                 _m_save_state(state)
-        return
-    _m_pov_thread = threading.Thread(target=_m_pov_worker, name="m-pov", daemon=True)
-    _m_pov_thread.start()
+            return
+        _m_pov_thread = threading.Thread(target=_m_pov_worker, name="m-pov", daemon=True)
+        _m_pov_thread.start()

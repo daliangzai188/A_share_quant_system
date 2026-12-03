@@ -37,6 +37,7 @@ from src.daemon.state import (
     _recover_sell_price_from_fills,
     _reduce_live_position_shares,
     _save_exit_execution_state,
+    _trade_intent_store,
     load_positions,
     save_positions,
 )
@@ -391,7 +392,7 @@ def _abc_submit_sell_chunks(
             else:
                 rejected_chunks += 1
                 log.error(
-                    "❌ [ABC平仓] %s %s 第%d/%d子单%d股提交失败：%s",
+                    "❌ [ABC平仓] %s %s 第%d/%d子单%d股未确认受理：%s",
                     ts_code, name, chunk_no, len(chunks), chunk, result.message,
                 )
     return price, price_label, rejected_chunks
@@ -490,14 +491,14 @@ def _abc_place_sell_order_direct_locked(
         return False
 
     if not submitted:
-        _notify("sell_fail", "❌ ABC平仓提交失败",
-                f"{ts_code} {name} 全部平仓子单均提交失败，请立即回终端处理。",
+        _notify("sell_fail", "⚠️ ABC平仓暂无受理回报",
+                f"{ts_code} {name} 各平仓子单尚无受理确认，系统按券商实际委托核对，请查看终端。",
                 level="critical", call=True)
         return False
 
     submitted_qty = sum(qty for _, qty, _ in submitted)
     log.info(
-        "✅ [ABC平仓] %s %s %d股拆%d张 %s@%.2f 委托号已返回（拒绝%d张，待成交确认）",
+        "✅ [ABC平仓] %s %s %d股拆%d张 %s@%.2f 委托号已返回（另有%d张未确认受理，待对账）",
         ts_code, name, submitted_qty, len(submitted), price_label, price, rejected_chunks,
     )
     confirmation_budget_sec = 60 + max(len(submitted) - 1, 0) * 5 + 10
@@ -825,6 +826,37 @@ def _unified_sell_unresolved(short: str, date_key: str) -> bool:
     return False
 
 
+def _sell_submission_unknown(result: Any) -> bool:
+    return str(getattr(result, "message", "") or "").startswith("SUBMIT_RESULT_UNKNOWN:")
+
+
+def _sell_submission_truth(intent_id: str, ts_code: str, trade_date: str) -> tuple[str, bool]:
+    """只按同账户、当日、同标的卖单读取统一意图，返回(已知单号, 已证实未送达)。"""
+    from src.broker_execution_service import ERROR_NOT_DELIVERED
+    from src.trade_intent_store import STATUS_CANCELLED
+
+    if not intent_id:
+        return "", False
+    try:
+        row = _trade_intent_store().get_intent(intent_id)
+    except Exception as exc:
+        logger().warning("[平仓核算] 统一卖出意图%s未读到，继续保留占用：%s", intent_id, exc)
+        return "", False
+    if not row or (
+        row.get("account_fingerprint") != _exit_account_fingerprint()
+        or row.get("business_date") != trade_date
+        or row.get("side") != "SELL"
+        or str(row.get("ts_code", "")).upper().split(".")[0] != ts_code.upper().split(".")[0]
+    ):
+        return "", False
+    order_id = str(row.get("broker_order_id", "") or "").strip()
+    not_delivered = (
+        not order_id and not int(row.get("filled_qty", 0) or 0)
+        and row.get("status") == STATUS_CANCELLED and row.get("error_code") == ERROR_NOT_DELIVERED
+    )
+    return order_id, not_delivered
+
+
 def _exit_commitments_by_code(
     ts_code: str,
     *,
@@ -875,6 +907,13 @@ def _exit_commitments_by_code(
         if qty <= 0 or str(intent.get("status", "")).upper() == "REJECTED":
             continue
         oid = str(intent.get("broker_order_id", "") or "").strip()
+        execution_id = str(intent.get("execution_intent_id", "") or "")
+        not_delivered = False
+        if not oid and execution_id:
+            oid, not_delivered = _sell_submission_truth(execution_id, short, date_key)
+            if oid:
+                claimed_broker_order_ids.add(oid)
+                _update_exit_order_intent(str(intent["token"]), status="SUBMITTED", broker_order_id=oid)
         data = by_id.get(oid) if oid else None
         if data is None and not oid:
             # 柜台可能已受理，但place_order返回时单号为空或进程在
@@ -921,6 +960,8 @@ def _exit_commitments_by_code(
                     and _order_is_system_exit(candidate)
                 ):
                     recovery_candidates.append(candidate)
+            if len(recovery_candidates) > 1:
+                not_delivered = False
             if len(recovery_candidates) == 1:
                 data = recovery_candidates[0]
                 recovered_oid = str(
@@ -967,7 +1008,10 @@ def _exit_commitments_by_code(
         elif data is not None:
             f, a, u = _order_commitment(data, qty)
             matched_object_ids.add(id(data))
-        elif not oid and _orphan_prepared_exit_intent(intent, short, date_key, unified_unresolved):
+        elif not_delivered:
+            # 在账本确认未送达后允许覆盖剩余量。保留绑定，晚到回报仍能被本分支核对。
+            continue
+        elif not oid and not execution_id and _orphan_prepared_exit_intent(intent, short, date_key, unified_unresolved):
             # 重启留下的PREPARED：超过统一执行通道单笔最长占用，通道里这只股票当天也没有待核实的卖出，
             # 说明它没发出去；改成被拒、不再占用，看门狗按真实余量补挂（2026-12-03）。
             _update_exit_order_intent(str(intent.get("token", "")), status="REJECTED", terminal_known=True)
@@ -1194,6 +1238,7 @@ def _update_exit_order_intent(
     broker_order_id: str = "",
     filled_qty: int | None = None,
     terminal_known: bool | None = None,
+    execution_intent_id: str = "",
 ) -> None:
     account_fingerprint = _exit_account_fingerprint()
     with _exit_execution_state_lock:
@@ -1227,6 +1272,11 @@ def _update_exit_order_intent(
                         f"退出intent单号冲突:{token} {old_oid}!={broker_order_id}"
                     )
                 intent["broker_order_id"] = str(broker_order_id)
+            if execution_intent_id:
+                old_id = str(intent.get("execution_intent_id", "") or "")
+                if old_id and old_id != execution_intent_id:
+                    raise RuntimeError(f"退出intent的统一意图号冲突:{token} {old_id}!={execution_intent_id}")
+                intent["execution_intent_id"] = execution_intent_id
             if filled_qty is not None:
                 intent["filled_qty"] = min(
                     max(old_filled, max(int(filled_qty or 0), 0)),
@@ -1460,6 +1510,9 @@ def _place_exit_order_with_intent(
                 status="SUBMITTED",
                 broker_order_id=str(getattr(result, "order_id", "") or ""),
             )
+        elif _sell_submission_unknown(result):
+            _update_exit_order_intent(token, status="PREPARED",
+                                      execution_intent_id=str(getattr(result, "intent_id", "") or ""))
         else:
             _update_exit_order_intent(token, status="REJECTED", terminal_known=True)
     except Exception as exc:

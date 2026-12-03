@@ -29,6 +29,7 @@ from src.daemon.sell import (
     _prepare_exit_order_intent,
     _resolve_exit_intent_by_broker_order_id,
     _safe_new_exit_order_quantity,
+    _sell_submission_unknown,
     _update_exit_order_intent,
 )
 
@@ -350,6 +351,11 @@ def _takeprofit_handle_position(
                 status="SUBMITTED",
                 broker_order_id=str(result.order_id or ""),
             )
+        elif _sell_submission_unknown(result):
+            _update_exit_order_intent(intent_token, status="PREPARED",
+                                      execution_intent_id=str(getattr(result, "intent_id", "") or ""))
+            log.warning("[盘中止盈] %s 提交结果未知，保留占用等待核实。", ts_code)
+            return
         else:
             _update_exit_order_intent(
                 intent_token,

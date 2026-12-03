@@ -12,14 +12,17 @@ from __future__ import annotations
 import datetime as dt
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from tests.daemon_testing import patch_daemon  # noqa: F401  确保守护进程已加载
+from tests.test_submit_retry import FakeClock, ScriptedBroker, request
 
 from qmt_inner.protocol import mark_not_sent, submission_tag
 from src.broker_adapter import OrderFill
+from src.broker_execution_service import IntentBrokerExecutionService
 from src.daemon import qmt as daemon_qmt
 from src.daemon import sell as daemon_sell
 from src.market_rules import order_cancel_allowed, order_submit_deadline
@@ -359,6 +362,77 @@ class GateAndReconcileNoticeTests(unittest.TestCase):
         self.assertIn("看门狗按同样规则补挂", bodies[1])
         self.assertIn("卖单保留不撤", bodies[2])
         handle.assert_called_once()
+
+    def test_next_day_background_releases_only_expired_buy_after_complete_online_snapshot(self) -> None:
+        config = {"broker_adapter_enabled": True, "qmt_enabled": True, "broker": {"enabled": True}}
+        with tempfile.TemporaryDirectory() as tmp:
+            store = TradeIntentStore(Path(tmp) / "events.sqlite3")
+            clock = FakeClock(9, 15)
+            clock.now = clock.now.replace(day=8)
+            broker = ScriptedBroker(clock, [])
+            service = IntentBrokerExecutionService(
+                intent_store=store, account_fingerprint_provider=lambda: "acct",
+                business_date_provider=lambda: "20261208", default_timeout=5,
+                now_provider=clock, sleep=clock.sleep,
+            )
+            self.addCleanup(service.shutdown)
+
+            old_buy = store.create_intent(make_spec("UNKNOWN-BUY"))
+            old_sell = store.create_intent(make_spec("UNKNOWN-SELL", side="SELL"))
+            for row in (old_buy, old_sell):
+                to_status(store, row["intent_id"], STATUS_RECOVERY_REQUIRED)
+            proxy = service.proxy(lambda: broker)
+            positions = []
+            adapter = SimpleNamespace(
+                reconcile_unknown_intents=proxy.reconcile_unknown_intents,
+                query_positions=lambda: positions,
+                query_orders=broker.query_orders,
+                query_trades=lambda: [],
+            )
+
+            def check():
+                return daemon_qmt._reconcile_unknown_orders_once()
+
+            today = clock().date()
+            with mock.patch.object(daemon_qmt, "load_json_config", return_value=config), \
+                    mock.patch.object(daemon_qmt, "_qmt_get", return_value=adapter), \
+                    mock.patch.object(daemon_qmt, "_trade_intent_store", return_value=store), \
+                    mock.patch.object(daemon_qmt, "_exit_account_fingerprint", return_value="acct"), \
+                    mock.patch.object(daemon_qmt, "today_beijing", return_value=today), \
+                    mock.patch.object(daemon_qmt, "_handle_late_intents"), \
+                    mock.patch.object(daemon_qmt, "_notify"), \
+                    mock.patch.object(daemon_qmt, "_qmt_query_account_positions",
+                                      side_effect=lambda _adapter: (broker.query_account(), positions)) as snapshot:
+                broker.always_down = True
+                self.assertNotIn("expired_cross_day", check())
+                broker.always_down = False
+                positions.append({"stock_code": "920092", "volume": 300})
+                self.assertNotIn("expired_cross_day", check())
+                positions.clear()
+                adapter.query_trades = lambda: None
+                self.assertNotIn("expired_cross_day", check())
+                adapter.query_trades = lambda: [{
+                    "order_id": "other", "stock_code": "920092.BJ", "traded_volume": 300,
+                }]
+                self.assertNotIn("expired_cross_day", check())
+                adapter.query_trades = lambda: []
+                order = {"order_id": "other", "stock_code": "920092.BJ", "order_status": 57}
+                adapter.query_orders = mock.Mock(side_effect=[[order], []])
+                self.assertNotIn("expired_cross_day", check())
+                adapter.query_orders = broker.query_orders
+                report = check()
+                self.assertEqual([r["intent_id"] for r in report["expired_cross_day"]], [old_buy["intent_id"]])
+                self.assertEqual([r["intent_id"] for r in report["pending"]], [old_sell["intent_id"]])
+                self.assertEqual(store.get_intent(old_buy["intent_id"])["status"], STATUS_CANCELLED)
+                self.assertEqual(store.get_intent(old_sell["intent_id"])["status"], STATUS_RECOVERY_REQUIRED)
+                self.assertEqual(snapshot.call_count, 6)
+                self.assertNotIn("expired_cross_day", check())
+                self.assertEqual(snapshot.call_count, 6)
+            clock.now = clock.now.replace(minute=20)
+            new = replace(request(), ts_code="301313.SZ", broker_code="301313.SZ",
+                          business_date="20261208", source_key="L_AUCTION|20261208|301313.SZ")
+            self.assertTrue(proxy.place_order(new).accepted)
+            self.assertEqual(len(broker.placed), 1)
 
 
 if __name__ == "__main__":
