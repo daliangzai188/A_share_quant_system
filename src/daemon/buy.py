@@ -1604,7 +1604,7 @@ def _confirmed_entry_actual_amount(it: dict[str, Any], broker_positions: Any) ->
 
 def _pov_submit_buy_slice(
     it, broker_cfg, today_str, log, lot_size, actual_amount, OrderRequest, qty, last, ts_code, name_s, price,
-    target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline,
+    target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline="",
 ):
     """提交一片买入POV委托，确认成交（未成撤单再确认终态），累计实际成交额并判断是否完成（从 _pov_execute_slice 拆出，语句原样）。"""
     request = OrderRequest(
