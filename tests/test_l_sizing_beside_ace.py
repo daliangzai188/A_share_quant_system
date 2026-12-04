@@ -5,9 +5,9 @@ L 紧接着按“可用资金”定仓、定了不再调大，A/C 开仓的日�
 
 修正：
 - L 的目标按规则算：给 ACE 留它的目标金额，券商多冻的部分（frozen_cash − ACE 剩余目标）算回 L 的规则现金；
-- 竞价单只挂此刻可用资金买得起的股数，差额 09:26 按开盘价预挂（引擎放开 L/M 补差额买单 09:25~09:30）或开盘后补；
-- 竞价一手都挂不了时，09:26 先看开盘价：开盘涨停按回测口径不买，没涨停就开盘前预挂；
-- 开盘前预挂和开盘后每片都不超过此刻可用资金；
+- 竞价单只挂此刻可用资金买得起的股数，差额 09:30:10 起由 POV 补；
+- 竞价一手都挂不了时，09:26 检查开盘是否涨停，开盘涨停则不买；
+- 开盘后每片都不超过此刻可用资金；
 - 只在 09:20 用券商冻结资金；券商没报冻结资金、ACE 今天没计划时与原来完全相同。
 """
 from __future__ import annotations
@@ -47,9 +47,9 @@ class LSizingBesideAceTests(unittest.TestCase):
     def _adapter(self, *, open_price=0.0, last=0.0, **account):
         return AccountAdapter({"300100.SZ": self._quote(open_price=open_price, last=last)}, {}, **account)
 
-    def _at(self, fn, adapter, hh, mm, *, decisions=ACE_PLAN, notes=None):
+    def _at(self, fn, adapter, hh, mm, *, ss=5, decisions=ACE_PLAN, notes=None):
         extra = [patch_daemon("_notify", lambda kind, title, body, *a, **k: notes.append((title, body)))] if notes is not None else []
-        ps = self._patches(adapter, now=datetime.datetime(2026, 9, 21, hh, mm, 5), decisions=decisions) + extra
+        ps = self._patches(adapter, now=datetime.datetime(2026, 9, 21, hh, mm, ss), decisions=decisions) + extra
         for p in ps:
             p.start()
         try:
@@ -76,11 +76,22 @@ class LSizingBesideAceTests(unittest.TestCase):
         adapter.quotes["300100.SZ"] = self._quote(open_price=10.5, last=10.5)
         adapter.account.update(available_cash=11_700.0, frozen_cash=0.0)
         self._at(td.job_l_after_auction, adapter, 9, 26)
-        prefill = adapter.orders[-1]
-        # 按开盘价算应买 16,500 ÷ 10.50 → 1500 股，还差 900 股，限价 开盘价+2%=10.71
-        self.assertEqual((prefill.source_key.split("|")[0], prefill.quantity, prefill.price), ("L_PREFILL", 900, 10.71))
+        self.assertEqual(len(adapter.orders), 1)
+        item = self._item()
+        self.assertEqual((item["auction_filled_qty"], item["auction_cost"]), (600, 6300.0))
+        self.assertNotIn("last_market_amount", item)
+        self._first_pov(adapter)
+        order = adapter.orders[-1]
+        # 同样的累计成交额也可参与第一片，委托价看实时卖一/现价。
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 900, 10.5))
 
-    def test_no_cash_for_auction_then_prefill_at_open(self) -> None:
+    def _first_pov(self, adapter):
+        state = {"date": "20260921", "items": [self._item()]}
+        with patch_daemon("_confirm_fill", lambda *a, **k: SimpleNamespace(filled_qty=a[2], avg_price=10.5,
+                                                                          is_terminal=True)):
+            self._at(lambda: td._l_pov_round(state, {}, self.config, "20260921"), adapter, 9, 30, ss=10)
+
+    def test_no_cash_for_auction_then_pov_at_open(self) -> None:
         notes: list = []
         adapter = self._adapter(available_cash=500.0, frozen_cash=99_500.0)        # 20cm：ACE 冻结约 99%
         self._at(td.job_l_premarket_buy, adapter, 9, 20, notes=notes)
@@ -89,12 +100,15 @@ class LSizingBesideAceTests(unittest.TestCase):
         self.assertEqual((item["stage"], item["auction_cash_limited"]), ("pov", True))
         self.assertAlmostEqual(item["target_amount"], 16_500.0)
         self.assertIn("竞价没挂", notes[0][0])
+        self.assertIn("09:30:10", notes[0][1])
         adapter.quotes["300100.SZ"] = self._quote(open_price=10.5, last=10.5)
         adapter.account.update(available_cash=18_000.0, frozen_cash=0.0)
         self._at(td.job_l_after_auction, adapter, 9, 26)
+        self.assertEqual(adapter.orders, [])
+        self._first_pov(adapter)
         self.assertEqual(len(adapter.orders), 1)
         order = adapter.orders[0]
-        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_PREFILL", 1500, 10.71))
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 1500, 10.5))
 
     def test_no_auction_order_and_open_limit_up_means_no_buy(self) -> None:
         adapter = self._adapter(available_cash=500.0, frozen_cash=99_500.0)

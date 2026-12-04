@@ -30,10 +30,9 @@ def link_down_status(account_row):
                 down.append(text)
     return ', '.join(down)
 
-# 2026-12-02（用户同意）：L/M 竞价没买够的部分按开盘价开盘前预挂。交易所 09:25~09:30 收单、09:30 撮合，
-# 只有这两类买单可以在这段时间发；撤单和其它委托仍按原时段。QMT 里的引擎和 QMT 外的下单入口
-# （算这笔委托的有效截止时间）都用这一份。
-PREOPEN_GAP_FILL_PREFIXES = ('L_PREFILL|', 'M_PREFILL|')
+# 09:25~09:30 的券商开盘前预挂仅用于 M 补差；L 的缺口从 09:30:10 起交给 POV。
+# QMT 内引擎与外部执行入口共用这份时段识别。
+PREOPEN_GAP_FILL_PREFIXES = ('M_PREFILL|',)
 
 
 def preopen_gap_fill(p):

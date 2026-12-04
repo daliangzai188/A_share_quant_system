@@ -153,10 +153,10 @@ class LinkDownSubmitTests(unittest.TestCase):
         """掉线时退回没留标记，同一意图恢复在线后再提交照常下单（不会被当成重复）。"""
 
         broker, engine = self.engine("登录失败")
-        first = self.submit(engine, "L_PREFILL|20261207|300100.SZ", mm=26)
+        first = self.submit(engine, "M_PREFILL|20261207|300100.SZ", mm=26)
         self.assertFalse(first["accepted"])
         broker.status = "登录成功"
-        second = self.submit(engine, "L_PREFILL|20261207|300100.SZ", mm=26)
+        second = self.submit(engine, "M_PREFILL|20261207|300100.SZ", mm=26)
         self.assertTrue(second["accepted"])
         self.assertEqual(len(broker.calls), 1)
 

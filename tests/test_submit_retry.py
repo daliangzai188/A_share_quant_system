@@ -269,7 +269,7 @@ class SubmitRetryTests(unittest.TestCase):
         clock = FakeClock(9, 26, 5)
         broker = ScriptedBroker(clock, [], always_down=True)
         service = self.service(clock)
-        result = service.proxy(lambda: broker).place_order(request("L_PREFILL|20261207|920092.BJ"))
+        result = service.proxy(lambda: broker).place_order(request("M_PREFILL|20261207|920092.BJ", leg="M"))
         self.assertFalse(result.accepted)
         self.assertEqual(self.events[0][1]["deadline"], "09:29:50")
         self.assertGreaterEqual(clock(), dt.datetime(2026, 12, 7, 9, 29, 50, tzinfo=BJ))
@@ -528,15 +528,15 @@ class SubmitRetryTests(unittest.TestCase):
         broker.always_down = False
         order = broker._broker_order(row["intent_id"], request())
         order.update(order_status=56, traded_volume=300, traded_price=12.30)
-        clock.now = dt.datetime(2026, 12, 7, 9, 26, 5, tzinfo=BJ)
+        clock.now = dt.datetime(2026, 12, 7, 9, 30, 10, tzinfo=BJ)
         (late,) = proxy.reconcile_unknown_intents()["late"]
         self.assertEqual(late["filled_qty"], 300)
-        blocked = proxy.place_order(request("L_PREFILL|20261207|920092.BJ"))
+        blocked = proxy.place_order(request("L_POV|20261207|920092.BJ|1"))
         self.assertFalse(blocked.accepted)
         self.assertTrue(blocked.message.startswith("LATE_FILL_EXISTS:"))
-        other_family = proxy.place_order(request("M_PREFILL|20261207|920092.BJ", leg="M"))
+        other_family = proxy.place_order(request("M_POV|20261207|920092.BJ|1", leg="M"))
         self.assertTrue(other_family.accepted)
-        other_stock = proxy.place_order(replace(request("L_PREFILL|20261207|920093.BJ"),
+        other_stock = proxy.place_order(replace(request("L_POV|20261207|920093.BJ|1"),
                                                 ts_code="920093.BJ", broker_code="920093.BJ"))
         self.assertNotIn("LATE_FILL_EXISTS", other_stock.message)
 
@@ -550,9 +550,9 @@ class SubmitRetryTests(unittest.TestCase):
         broker.always_down = False
         order = broker._broker_order(row["intent_id"], request())
         order.update(order_status=54)  # 晚到但已撤、零成交
-        clock.now = dt.datetime(2026, 12, 7, 9, 26, 5, tzinfo=BJ)
+        clock.now = dt.datetime(2026, 12, 7, 9, 30, 10, tzinfo=BJ)
         proxy.reconcile_unknown_intents()
-        self.assertTrue(proxy.place_order(request("L_PREFILL|20261207|920092.BJ")).accepted)
+        self.assertTrue(proxy.place_order(request("L_POV|20261207|920092.BJ|1")).accepted)
 
 
 if __name__ == "__main__":

@@ -1,7 +1,7 @@
 """QMT 引擎：L、M 竞价后补差额的买单可在 09:25~09:30 申报（2026-12-02 用户同意）。
 
 交易所 09:25~09:30 接收申报、09:30 开盘撮合；原来引擎这 5 分钟一律拒单，12-01 凡拓数创的开盘前预挂因此没挂上。
-只放开 source_key 以 L_PREFILL| / M_PREFILL| 开头的买单；撤单、卖单和其它买单的时段不变。
+只放开 source_key 以 M_PREFILL| 开头的买单；撤单、卖单和其它买单的时段不变。
 """
 from __future__ import annotations
 
@@ -62,12 +62,12 @@ class PreopenGapFillTests(unittest.TestCase):
         with clock(hh, mm), patch.object(self.engine, "runtime_gate"), patch.object(self.engine, "verify_intent"):
             return self.engine.submit(params, body)
 
-    def test_only_l_m_prefill_buys_qualify(self) -> None:
-        self.assertTrue(preopen_gap_fill(self.request("L_PREFILL|20261207|300100.SZ")))
+    def test_only_m_prefill_buys_qualify(self) -> None:
+        self.assertFalse(preopen_gap_fill(self.request("L_PREFILL|20261207|300100.SZ")))
         self.assertTrue(preopen_gap_fill(self.request("M_PREFILL|20261207|300100.SZ")))
         for key in ("L_AUCTION|20261207|300100.SZ", "L_POV|20261207|300100.SZ|1", "M_POV|x", "PREMARKET_RETRY|x", ""):
             self.assertFalse(preopen_gap_fill(self.request(key)), key)
-        self.assertFalse(preopen_gap_fill(self.request("L_PREFILL|20261207|300100.SZ", side="SELL")))
+        self.assertFalse(preopen_gap_fill(self.request("M_PREFILL|20261207|300100.SZ", side="SELL")))
 
     def test_session_windows(self) -> None:
         for hh, mm, preopen, expect in [
@@ -84,11 +84,12 @@ class PreopenGapFillTests(unittest.TestCase):
             self.engine.trading_time(cancel=True, preopen_buy=True)          # 撤单 09:25~09:30 仍不允许
 
     def test_submit_at_0927(self) -> None:
-        ok = self.submit(self.request("L_PREFILL|20261207|300100.SZ"), 9, 27)
+        ok = self.submit(self.request("M_PREFILL|20261207|300100.SZ"), 9, 27)
         self.assertTrue(ok["accepted"])
         self.assertEqual(len(self.broker.calls), 1)
-        no = self.submit(self.request("L_POV|20261207|300100.SZ|1"), 9, 27)
-        self.assertEqual((no["accepted"], no["message"]), (False, "NOT_SUBMITTED: Outside permitted order/cancel session"))
+        for key in ("L_PREFILL|20261207|300100.SZ", "L_POV|20261207|300100.SZ|1"):
+            no = self.submit(self.request(key), 9, 27)
+            self.assertEqual((no["accepted"], no["message"]), (False, "NOT_SUBMITTED: Outside permitted order/cancel session"))
         self.assertEqual(len(self.broker.calls), 1)
 
 

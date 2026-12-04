@@ -248,11 +248,9 @@ class MPovCapRoundingTests(_CapRoundingMixin, unittest.TestCase):
     _patches = MP.MExecutionTests._patches
 
 
-class _PrefillMixin:
-    """开盘 10.00、竞价成交 1800 股；预挂限价 10.20（开盘价+2%），按 10.20 定股数（不超过竞价成交额 10%）。
-    L 预算 2.5 万：(2.5 万−1.8 万)÷10.20 → 600 股；M 预算 8.25 万：(8.25 万−1.8 万)÷10.20 → 6300 股。"""
+class _OpeningFlowMixin:
+    """开盘 10.00，竞价成交 1800 股。"""
     leg = ""
-    prefill_qty = 0
 
     def _flow(self, *, prefill_fill=None, reject_prefill=False, after_auction_at=(9, 26, 5), tick_error=False):
         adapter = FakeAdapter({"300100.SZ": LX.LExecutionTests._quote(open_price=10.0, last=10.0),
@@ -299,6 +297,12 @@ class _PrefillMixin:
             for p in reversed(ps):
                 p.stop()
 
+class MPrefillTests(_OpeningFlowMixin, unittest.TestCase):
+    leg = "M"
+    prefill_qty = 6300
+    setUp, tearDown = MP.MExecutionTests.setUp, MP.MExecutionTests.tearDown
+    _patches, _run = MP.MExecutionTests._patches, MP.MExecutionTests._run
+
     def test_prefill_placed_before_open_and_settled(self) -> None:
         n = self.prefill_qty
         adapter = self._flow(prefill_fill=SimpleNamespace(filled_qty=n, avg_price=10.05, is_terminal=True))
@@ -342,28 +346,62 @@ class _PrefillMixin:
         self.assertEqual(int(item["auction_filled_qty"]), 1800)
 
 
-class LPrefillTests(_PrefillMixin, unittest.TestCase):
+class LOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
     leg = "L"
     setUp, tearDown = LX.LExecutionTests.setUp, LX.LExecutionTests.tearDown
     _patches, _run = LX.LExecutionTests._patches, LX.LExecutionTests._run
 
-    prefill_qty = 600
+    def test_auction_remainder_first_buys_at_093010(self) -> None:
+        adapter = self._flow()
+        self.assertEqual(len(adapter.orders), 1)
+        self.assertNotIn("last_market_amount", self._state())
+        now = datetime.datetime(2026, 9, 21, 9, 26, 5, tzinfo=td.BEIJING_TZ)
 
-    def test_close_notice_mentions_prefill(self) -> None:
+        def advance(seconds):
+            nonlocal now
+            now += datetime.timedelta(seconds=seconds)
+
+        actual_place = adapter.place_order
+        order_times = []
+
+        def place(request):
+            order_times.append(now.time())
+            return actual_place(request)
+
+        adapter.place_order = place
+        ps = self._patches(adapter, now=now) + [
+            patch_daemon("now_beijing", lambda: now),
+            patch_daemon("_confirm_fill", lambda *a, **k: SimpleNamespace(filled_qty=a[2], avg_price=10.0,
+                                                                            is_terminal=True)),
+            patch("time.sleep", advance),
+        ]
+        for p in ps:
+            p.start()
+        try:
+            buy_l._l_pov_worker()
+        finally:
+            for p in reversed(ps):
+                p.stop()
+        self.assertEqual(order_times, [datetime.time(9, 30, 10)])
+        self.assertEqual((adapter.orders[1].source_key.split("|")[0], adapter.orders[1].quantity), ("L_POV", 700))
+        self.assertEqual(self._state()["auction_filled_qty"], 1800)
+        self.assertEqual(self._state()["filled_qty"], 700)
+
+    def test_legacy_prefill_fill_is_still_counted(self) -> None:
         adapter = self._flow(prefill_fill=SimpleNamespace(filled_qty=600, avg_price=10.05, is_terminal=True))
+        with patch_daemon("L_EXEC_STATE_PATH", self.l_state):
+            state = td._l_load_state()
+            item = state["items"][0]
+            item.update(prefill_order_id="oid2", prefill_qty=600, prefill_price=10.2, pov_order_ids=["oid2"],
+                        slices=[{"result": "prefill_placed", "t": "09:26", "qty": 600, "price": 10.2}])
+            buy_l._l_save_state(state)
         item = self._slice(adapter)
-        self.assertTrue(item["done"])                           # 剩 970 元买不到一手，收口
-        self.assertEqual(len(adapter.orders), 2)
+        self.assertTrue(item["prefill_settled"])
+        self.assertTrue(item["done"])  # 剩 970 元买不到一手，收口。
+        self.assertEqual(len(adapter.orders), 1)
         text = buy_l._l_fill_summary(item, "剩余目标不足最小申报量")
         self.assertIn("开盘前预挂600股@10.20，开盘成交600股@10.05", text)
         self.assertIn("累计2400股", text)
-
-
-class MPrefillTests(_PrefillMixin, unittest.TestCase):
-    leg = "M"
-    prefill_qty = 6300
-    setUp, tearDown = MP.MExecutionTests.setUp, MP.MExecutionTests.tearDown
-    _patches, _run = MP.MExecutionTests._patches, MP.MExecutionTests._run
 
 
 if __name__ == "__main__":
