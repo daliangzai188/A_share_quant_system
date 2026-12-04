@@ -104,6 +104,41 @@ def _prefer_live_processed_path(live_name: str, fallback_name: str) -> Path:
     return PROJECT_ROOT / "data" / "processed" / fallback_path
 
 
+def _csv_readiness(path: Path, signal_date: str, required_columns: list[str]) -> dict[str, Any]:
+    """轻量检查某个因子文件是否包含信号日数据和必需字段。"""
+    result: dict[str, Any] = {
+        "path": str(path),
+        "exists": path.exists(),
+        "rows": 0,
+        "missing_columns": [],
+        "ok": False,
+        "data_available_false": None,
+    }
+    if not path.exists():
+        result["missing_columns"] = required_columns
+        return result
+    try:
+        import pandas as pd
+
+        header = pd.read_csv(path, nrows=0).columns.tolist()
+        missing = [c for c in required_columns if c not in header]
+        result["missing_columns"] = missing
+        if "trade_date" not in header:
+            return result
+        usecols = sorted(set(["trade_date", "data_available", *required_columns]) & set(header))
+        data = pd.read_csv(path, usecols=usecols, dtype={"trade_date": str}, low_memory=False)
+        day = data[data["trade_date"].astype(str).eq(signal_date)].copy()
+        result["rows"] = int(len(day))
+        if "data_available" in day.columns and len(day) > 0:
+            available = day["data_available"].astype(str).str.lower().isin({"true", "1", "1.0"})
+            result["data_available_false"] = int((~available).sum())
+        result["ok"] = len(day) > 0 and not missing
+        return result
+    except Exception as exc:  # noqa: BLE001
+        result["error"] = str(exc)
+        return result
+
+
 def _date_in_csv(path: Path, target_date: datetime.date, date_column: str = "trade_date") -> bool:
     """流式检查 CSV 是否包含目标交易日，避免为了启动审计读取大文件。"""
     if not path.exists():

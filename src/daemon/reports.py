@@ -58,6 +58,7 @@ from src.daemon.state import (
 )
 from src.daemon.plans import (
     _ace_gate_mode_for,
+    _csv_readiness,
     _date_in_csv,
     _equity_curve_stop_block_reason,
     _has_signal_for_date,
@@ -96,41 +97,6 @@ OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF = datetime.time(9, 35)
 OPEN_PLAN_EXECUTION_CUTOFF_BY_LEG: dict[str, datetime.time] = {
     "E": datetime.time(13, 30),
 }
-
-
-def _csv_readiness(path: Path, signal_date: str, required_columns: list[str]) -> dict[str, Any]:
-    """轻量检查某个因子文件是否包含信号日数据和必需字段。"""
-    result: dict[str, Any] = {
-        "path": str(path),
-        "exists": path.exists(),
-        "rows": 0,
-        "missing_columns": [],
-        "ok": False,
-        "data_available_false": None,
-    }
-    if not path.exists():
-        result["missing_columns"] = required_columns
-        return result
-    try:
-        import pandas as pd
-
-        header = pd.read_csv(path, nrows=0).columns.tolist()
-        missing = [c for c in required_columns if c not in header]
-        result["missing_columns"] = missing
-        if "trade_date" not in header:
-            return result
-        usecols = sorted(set(["trade_date", "data_available", *required_columns]) & set(header))
-        data = pd.read_csv(path, usecols=usecols, dtype={"trade_date": str}, low_memory=False)
-        day = data[data["trade_date"].astype(str).eq(signal_date)].copy()
-        result["rows"] = int(len(day))
-        if "data_available" in day.columns and len(day) > 0:
-            available = day["data_available"].astype(str).str.lower().isin({"true", "1", "1.0"})
-            result["data_available_false"] = int((~available).sum())
-        result["ok"] = len(day) > 0 and not missing
-        return result
-    except Exception as exc:  # noqa: BLE001
-        result["error"] = str(exc)
-        return result
 
 
 def _json_signal_has_date(path: Path, signal_date: str) -> bool:
@@ -239,7 +205,8 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
     except Exception:
         logger().warning("因子就绪检查跳过：signal_date非法=%s", signal_date)
         return False
-    next_date = next_n_trade_days(signal_dt, 1).strftime("%Y%m%d")
+    next_trade_day = next_n_trade_days(signal_dt, 1)
+    next_date = next_trade_day.strftime("%Y%m%d")
     processed = PROJECT_ROOT / "data" / "processed"
     raw = PROJECT_ROOT / "data" / "raw"
     checks = [
@@ -257,12 +224,14 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
         ("龙虎榜增强", processed / "top_list_features.csv", ["trade_date", "ts_code", "top_list_net_buy_score"], False, False),
         # 集合竞价/开盘5分钟属于T+1盘中数据，T日晚只能生成审计占位，不能用未来数据伪造分数。
         ("集合竞价审计", processed / "auction_features.csv", ["trade_date", "ts_code", "auction_strength_score"], False, False),
-        ("开盘5分钟审计", processed / "open_5m_features.csv", ["trade_date", "ts_code", "open_5m_strength_score"], False, False),
+        ("开盘 5 分钟审计", processed / "open_5m_features.csv", ["trade_date", "ts_code", "open_5m_strength_score"], False, False),
     ]
 
     critical_missing: list[str] = []
     retry_missing: list[str] = []
     enhanced_missing: list[str] = []
+    native_skipped: list[str] = []
+    qmt_embedded = globals().get("__qn_embedded__", False)
     logger().info("----- 明日开盘因子就绪检查：signal_date=%s next_trade_date=%s -----", signal_date, next_date)
     for name, path, cols, critical, require_available in checks:
         status = _csv_readiness(path, signal_date, cols)
@@ -281,6 +250,10 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
             else:
                 logger().info("  ✅ %s", detail)
         else:
+            # QMT 原生版的增强因子替代脚本主动跳过这四项，已有文件的读错或缺字段仍需报告。
+            if qmt_embedded and not critical and not require_available and not status["exists"]:
+                native_skipped.append(name)
+                continue
             missing_text = ",".join(status.get("missing_columns") or [])
             err = status.get("error", "")
             logger().warning("  ⚠️ %s 缺失字段=%s 错误=%s", detail, missing_text or "无", err or "无")
@@ -323,6 +296,13 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
         return False
     elif enhanced_missing:
         logger().warning("⚠️ 明日开盘关键因子已齐，增强/备用项缺失：%s", ", ".join(enhanced_missing))
+    elif native_skipped:
+        logger().info("✅ %d月%d日开盘关键因子已就绪", next_trade_day.month, next_trade_day.day)
+        logger().info(
+            "ℹ️ QMT 原生模式已按规则跳过 %d 项可选数据（%s），开仓计划可正常计算。",
+            len(native_skipped),
+            "、".join(native_skipped),
+        )
     else:
         logger().info("✅ 明日开盘因子已齐：A/C/E/D所需关键文件均已准备")
     logger().info("----- 明日开盘因子就绪检查结束 -----")
