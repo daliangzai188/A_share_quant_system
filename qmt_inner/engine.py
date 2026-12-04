@@ -20,7 +20,7 @@ from pathlib import Path
 from qmt_inner.protocol import (
     PROTOCOL, atomic_json, canonical, read_json, remove_file, signature, lock_owner,
     LINK_DOWN_MARKS, link_down_status,  # noqa: F401  掉线判断（2026-12-03），定义在 protocol 供门禁共用
-    PREOPEN_GAP_FILL_PREFIXES, preopen_gap_fill, submission_tag,  # noqa: F401  定义在 protocol，QMT 外下单入口共用
+    submission_tag,
     SUBMIT_EXPIRED_MESSAGE, submit_deadline_timestamp,
 )
 
@@ -416,7 +416,7 @@ class Engine:
                                 rows=[[cell(x) for x in row.tolist()] for _, row in frame.iterrows()])
         return result
 
-    def trading_time(self, cancel=False, preopen_buy=False):
+    def trading_time(self, cancel=False):
         now = dt.datetime.now(dt.timezone(dt.timedelta(hours=8)))
         day = now.strftime('%Y%m%d')
         # Actual exchange calendar, not a weekday approximation.
@@ -427,8 +427,6 @@ class Engine:
             raise RuntimeError('Not a verified trading day')
         t = now.strftime('%H%M%S')
         valid = ('091500' <= t < '092500' or '093000' <= t < '113000' or '130000' <= t < '150000')
-        if preopen_buy and not cancel and '092500' <= t < '093000':
-            valid = True
         if cancel and ('092000' <= t < '092500' or '145700' <= t < '150000'):
             valid = False
         if not valid:
@@ -490,7 +488,7 @@ class Engine:
         if now >= submit_until:
             return dict(accepted=False, order_id='', message=SUBMIT_EXPIRED_MESSAGE)
         self.runtime_gate(p['side'])
-        day = self.trading_time(preopen_buy=preopen_gap_fill(p))
+        day = self.trading_time()
         self.verify_intent(p, day)
         price_types = {'FIXED_PRICE': 11, 'FIX_PRICE': 11, 'LATEST_PRICE': 5}
         if p['side'] not in ('BUY', 'SELL') or p['price_type'] not in price_types:
@@ -506,7 +504,7 @@ class Engine:
         # 2026-12-03 09:20：券商交易服务器掉线（账户状态“登录失败”）时 L 竞价单照常调了 passorder，
         # 单子没到券商，只能等超时按“结果未知”处理，恢复门禁因此阻断全部交易。写提交标记之前先看
         # 刚查到的账户状态：掉线就不下单，submit() 按“确定没发出去”（NOT_SUBMITTED）退回，
-        # 由调用方原有的重试和补仓接着做（平仓看门狗补挂、L/M 开盘前预挂和补仓、盘前买入补挂）。
+        # 由调用方原有的重试和补仓接着做（平仓看门狗补挂、L/M 开盘后补仓、盘前买入补挂）。
         down = link_down_status(account)
         if down:
             raise RuntimeError('券商交易服务器掉线（%s），本单未发出' % down)

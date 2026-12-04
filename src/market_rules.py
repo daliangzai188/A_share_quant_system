@@ -217,28 +217,21 @@ def orderable_buy_quantity(
 # 下单有效时间（2026-12-03，用户定的规则）：一笔委托只在它要参加的那一次撮合之前有效，
 # 发不出去、没有回应时可以重试，但过了截止时间，哪怕还有重试次数也取消。截止时间留10秒余量：
 #   09:15~09:25 集合竞价（09:25撮合）→ 09:24:50
-#   09:25~09:30 只收开盘前预挂的买单（09:30开盘撮合）→ 09:29:50
 #   09:30~11:30 上午连续竞价 → 11:29:50
 #   13:00~15:00 下午连续竞价和收盘集合竞价（15:00撮合）→ 14:59:50
 ORDER_SUBMIT_MARGIN_SECONDS = 10
 _ORDER_SUBMIT_WINDOWS = (
-    (_dt.time(9, 15), _dt.time(9, 25), False),
-    (_dt.time(9, 25), _dt.time(9, 30), True),
-    (_dt.time(9, 30), _dt.time(11, 30), False),
-    (_dt.time(13, 0), _dt.time(15, 0), False),
+    (_dt.time(9, 15), _dt.time(9, 25)),
+    (_dt.time(9, 30), _dt.time(11, 30)),
+    (_dt.time(13, 0), _dt.time(15, 0)),
 )
 
 
-def order_submit_deadline(now: _dt.datetime, *, preopen_buy: bool = False) -> _dt.datetime | None:
-    """当前时刻（北京时间）这笔委托最晚还能发到什么时候；不在可下单时段返回 None。
-
-    preopen_buy：09:25~09:30 只有开盘前预挂的买单可以发，其它委托这段时间返回 None。
-    """
+def order_submit_deadline(now: _dt.datetime) -> _dt.datetime | None:
+    """当前时刻（北京时间）这笔委托最晚还能发到什么时候；不在可下单时段返回 None。"""
     clock = now.time().replace(tzinfo=None)
-    for start, end, preopen_only in _ORDER_SUBMIT_WINDOWS:
+    for start, end in _ORDER_SUBMIT_WINDOWS:
         if start <= clock < end:
-            if preopen_only and not preopen_buy:
-                return None
             deadline = _dt.datetime.combine(now.date(), end, tzinfo=now.tzinfo) - _dt.timedelta(
                 seconds=ORDER_SUBMIT_MARGIN_SECONDS)
             return deadline if now < deadline else None

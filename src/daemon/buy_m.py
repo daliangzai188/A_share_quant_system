@@ -225,7 +225,7 @@ def _m_upper_limit(quote: Any, ts_code: str, name: str) -> float:
 
 def _m_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price: float, signal_date: str,
                   today_str: str, exit_date: str, source_key: str, channel: str,
-                  submit_deadline: str = "") -> tuple[bool, str, str]:
+                  submit_deadline: str) -> tuple[bool, str, str]:
     from src.broker_adapter import OrderRequest
 
     if st_open_forbidden(ts_code, name):
@@ -233,13 +233,11 @@ def _m_submit_buy(broker_cfg: dict, *, ts_code: str, name: str, qty: int, price:
         _notify("buy_result", "⛔ ST股禁买拦截",
                 f"{ts_code} {name} 为ST/风险警示股，全局铁律禁止开仓，已拦截M开仓。", level="timeSensitive")
         return False, "", "ST禁买"
-    stage = source_key.split("|", 1)[0]
-    deadline = submit_deadline or {"M_AUCTION": "09:24:50", "M_PREFILL": "09:29:50"}[stage]
     request = OrderRequest(
         ts_code=ts_code, broker_code=ts_code, side="BUY", quantity=int(qty), price_type="FIXED_PRICE",
         price=float(price), strategy_name="A_SYSTEM_ABC", remark=f"M{channel}-{today_str}",
         strategy_leg=M_LEG, business_date=today_str, signal_date=signal_date, planned_exit_date=exit_date,
-        purpose="OPEN", source_key=source_key, submit_deadline=deadline,
+        purpose="OPEN", source_key=source_key, submit_deadline=submit_deadline,
         metadata={"execution_channel": f"M{channel}", "name": name, "exit_n_days": 1,
                   "planned_exit_date": exit_date},
     )
@@ -374,11 +372,11 @@ def job_m_premarket_buy() -> None:
         ok, order_id, message = _m_submit_buy(broker_cfg, ts_code=code, name=name, qty=qty, price=price,
                                               signal_date=item["signal_date"], today_str=today_str,
                                               exit_date=exit_date, source_key=f"M_AUCTION|{today_str}|{code}",
-                                              channel="竞价开仓")
+                                              channel="竞价开仓", submit_deadline="09:24:50")
         if not ok:
             item["stage"] = "pov"
             item["note"] = f"竞价预挂未受理：{message}"
-            log.error("[M] %s %s 竞价预挂未受理：%s，交09:30 M买入POV。", code, name, message)
+            log.error("[M] %s %s 竞价预挂未受理：%s，交09:30:10 M买入POV。", code, name, message)
         else:
             item["auction_order_id"] = order_id
             item["order_ids"].append(order_id)
@@ -401,7 +399,7 @@ def job_m_premarket_buy() -> None:
 
 
 def job_m_after_auction() -> None:
-    """09:26 竞价结果：记账成交；开盘涨停/未成交则撤单换下一只；余量交M买入POV。"""
+    """09:26 核对竞价成交及残单，待补金额交 09:30:10 起的 M 买入 POV。"""
     log = logger()
     today_str = today_beijing().strftime("%Y%m%d")
     try:
@@ -467,11 +465,6 @@ def job_m_after_auction() -> None:
             item["stage"] = "pov" if filled > 0 else "select"
             if filled <= 0:
                 item["tried"] = []
-            else:
-                try:
-                    _m_prefill_remaining(item, broker_cfg, config, today_str)
-                except Exception as exc:
-                    log.warning("[M] 开盘前预挂剩余股数异常，改为09:30:10起补（不影响已成交部分）：%s", exc)
         with _m_state_lock:
             _m_save_state(state)
         _m_start_pov_worker()
@@ -479,59 +472,8 @@ def job_m_after_auction() -> None:
         log.error("[M] 竞价后处理异常（不影响ACE）：%s", exc)
 
 
-def _m_prefill_remaining(item: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
-    """09:26 竞价成交后、09:30 前：按开盘价算出回测还差的股数先挂，09:30 一开盘就撮合（2026-11-27 用户要求，同 L）。
-
-    限价=开盘价×(1+追价上限)取整、不超过涨停价−0.01；股数不超过竞价成交额×参与率（同原来第一片的参与上限）。
-    没挂上（券商不收单、竞价残单还没撤完等）只记一条，09:30:10 照原来补仓。
-    """
-    log = logger()
-    if item.get("prefill_order_id") or item.get("prefill_tried") or now_beijing().time() >= datetime.time(9, 30):
-        return
-    item["prefill_tried"] = True
-    code, name = str(item.get("ts_code", "")), str(item.get("name", ""))
-    lt = config.get("live_trade", {})
-    chase = float(lt.get("pov_chase_cap", 0.02))
-    part = float(lt.get("pov_participation", 0.10))
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        quote = adapter.get_full_tick([code]).get(code)
-    a_qty, a_amt = int(item.get("auction_filled_qty", 0) or 0), float(item.get("auction_cost", 0.0) or 0.0)
-    open_px = float(getattr(quote, "open_price", 0.0) or 0.0) if quote is not None else 0.0
-    open_px = open_px or (a_amt / a_qty if a_qty > 0 else 0.0)
-    upper = _m_upper_limit(quote, code, name) if quote is not None else 0.0
-    if open_px <= 0 or upper <= 0:
-        log.info("[M] %s 取不到开盘价或涨停价，开盘前不预挂，09:30:10起补。", code)
-        return
-    item["open_price"] = open_px
-    price = _round_stock_price(min(_round_stock_price(open_px * (1 + chase)), upper - 0.01))
-    target = float(item.get("target_amount", 0.0) or 0.0)
-    remaining = target - a_amt - float(item.get("cost_amt", 0.0) or 0.0)
-    gap = max(_m_buy_quantity(code, target, open_px) - a_qty - int(item.get("filled_qty", 0) or 0), 0)
-    auction_amount = float(getattr(quote, "amount", 0.0) or 0.0)
-    qty = min(gap, _m_buy_quantity(code, min(remaining, part * auction_amount), price))
-    if qty <= 0:
-        log.info("[M] %s 开盘前不预挂：%s。", code,
-                 "竞价已买足" if gap <= 0 else "竞价成交额太少，按%.0f%%参与不到一手" % (part * 100))
-        return
-    item["slice_no"] = int(item.get("slice_no", 0)) + 1
-    ok, order_id, message = _m_submit_buy(
-        broker_cfg, ts_code=code, name=name, qty=qty, price=price, signal_date=str(item.get("signal_date", "")),
-        today_str=today_str, exit_date=str(item.get("exit_date", "")),
-        source_key=f"M_PREFILL|{today_str}|{code}", channel="开盘前预挂")
-    if not ok:
-        log.warning("[M] %s 开盘前预挂%d股@%.2f未受理（%s），改为09:30:10起补。", code, qty, price, message)
-        return
-    item.setdefault("order_ids", []).append(order_id)
-    item.setdefault("pov_order_ids", []).append(order_id)
-    item.update({"prefill_order_id": order_id, "prefill_qty": qty, "prefill_price": price,
-                 "last_market_amount": auction_amount})   # 09:30:10 那片只按开盘后新增成交额参与
-    log.warning("⏳ [M] %s %s 开盘前预挂剩余%d股@%.2f（回测还差%d股，开盘价%.2f），09:30开盘撮合。",
-                code, name, qty, price, gap, open_px)
-
-
 def _m_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
-    """09:30:10 第一片前：查开盘前预挂单成交多少，没成交的撤掉，成交计入补仓。"""
+    """结算旧版本已提交的开盘前预挂，成交计入补仓。"""
     log = logger()
     order_id, code = str(item.get("prefill_order_id", "")), str(item.get("ts_code", ""))
     qty, price = int(item.get("prefill_qty", 0) or 0), float(item.get("prefill_price", 0.0) or 0.0)

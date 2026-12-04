@@ -1,8 +1,4 @@
-"""QMT 引擎：L、M 竞价后补差额的买单可在 09:25~09:30 申报（2026-12-02 用户同意）。
-
-交易所 09:25~09:30 接收申报、09:30 开盘撮合；原来引擎这 5 分钟一律拒单，12-01 凡拓数创的开盘前预挂因此没挂上。
-只放开 source_key 以 M_PREFILL| 开头的买单；撤单、卖单和其它买单的时段不变。
-"""
+"""QMT 引擎的申报窗口及旧版 L/M 开盘前预挂单的对账。"""
 from __future__ import annotations
 
 import datetime as real_dt
@@ -13,7 +9,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import qmt_inner.engine as E
-from qmt_inner.engine import Engine, preopen_gap_fill
+from qmt_inner.engine import Engine
 from tests.test_qmt_inner import Broker
 
 BJ = real_dt.timezone(real_dt.timedelta(hours=8))
@@ -32,7 +28,7 @@ def clock(hh: int, mm: int, ss: int = 0):
     return patch.object(E, "dt", fake)
 
 
-class PreopenGapFillTests(unittest.TestCase):
+class EngineOrderSessionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         root = Path(self.tmp.name)
@@ -62,34 +58,36 @@ class PreopenGapFillTests(unittest.TestCase):
         with clock(hh, mm), patch.object(self.engine, "runtime_gate"), patch.object(self.engine, "verify_intent"):
             return self.engine.submit(params, body)
 
-    def test_only_m_prefill_buys_qualify(self) -> None:
-        self.assertFalse(preopen_gap_fill(self.request("L_PREFILL|20261207|300100.SZ")))
-        self.assertTrue(preopen_gap_fill(self.request("M_PREFILL|20261207|300100.SZ")))
-        for key in ("L_AUCTION|20261207|300100.SZ", "L_POV|20261207|300100.SZ|1", "M_POV|x", "PREMARKET_RETRY|x", ""):
-            self.assertFalse(preopen_gap_fill(self.request(key)), key)
-        self.assertFalse(preopen_gap_fill(self.request("M_PREFILL|20261207|300100.SZ", side="SELL")))
-
     def test_session_windows(self) -> None:
-        for hh, mm, preopen, expect in [
-            (9, 27, True, True), (9, 25, True, True), (9, 29, True, True),
-            (9, 27, False, False), (9, 24, False, True), (9, 30, False, True), (9, 14, True, False),
+        for hh, mm, cancel, expect in [
+            (9, 14, False, False), (9, 15, False, True), (9, 24, False, True),
+            (9, 25, False, False), (9, 26, False, False), (9, 29, False, False), (9, 30, False, True),
+            (11, 30, False, False), (13, 0, False, True), (14, 57, False, True), (15, 0, False, False),
+            (9, 16, True, True), (9, 24, True, False), (9, 27, True, False),
+            (9, 30, True, True), (14, 56, True, True), (14, 57, True, False),
         ]:
-            with self.subTest(t="%02d:%02d" % (hh, mm), preopen=preopen), clock(hh, mm):
+            with self.subTest(t="%02d:%02d" % (hh, mm), cancel=cancel), clock(hh, mm):
                 if expect:
-                    self.assertEqual(self.engine.trading_time(preopen_buy=preopen), "20261207")
+                    self.assertEqual(self.engine.trading_time(cancel=cancel), "20261207")
                 else:
                     with self.assertRaisesRegex(RuntimeError, "Outside permitted"):
-                        self.engine.trading_time(preopen_buy=preopen)
-        with clock(9, 27), self.assertRaisesRegex(RuntimeError, "Outside permitted"):
-            self.engine.trading_time(cancel=True, preopen_buy=True)          # 撤单 09:25~09:30 仍不允许
+                        self.engine.trading_time(cancel=cancel)
 
-    def test_submit_at_0927(self) -> None:
-        ok = self.submit(self.request("M_PREFILL|20261207|300100.SZ"), 9, 27)
-        self.assertTrue(ok["accepted"])
-        self.assertEqual(len(self.broker.calls), 1)
-        for key in ("L_PREFILL|20261207|300100.SZ", "L_POV|20261207|300100.SZ|1"):
-            no = self.submit(self.request(key), 9, 27)
-            self.assertEqual((no["accepted"], no["message"]), (False, "NOT_SUBMITTED: Outside permitted order/cancel session"))
+    def test_0926_rejects_new_orders_even_with_legacy_source_keys(self) -> None:
+        for leg in ("L", "M"):
+            with self.subTest(leg=leg):
+                rejected = self.submit(self.request(f"{leg}_PREFILL|20261207|300100.SZ"), 9, 26)
+                self.assertFalse(rejected["accepted"])
+                self.assertEqual(rejected["message"], "NOT_SUBMITTED: Outside permitted order/cancel session")
+        self.assertEqual(self.broker.calls, [])
+
+    def test_0926_can_still_query_previously_accepted_order(self) -> None:
+        params = self.request("M_PREFILL|20261207|300100.SZ")
+        accepted = self.submit(params, 9, 24)  # 模拟留有老版本已提交的委托和标记。
+        self.assertTrue(accepted["accepted"])
+        with clock(9, 26):
+            self.assertEqual(self.engine.orders()[0]["order_id"], accepted["order_id"])
+        self.assertEqual(self.submit(params, 9, 26), accepted)
         self.assertEqual(len(self.broker.calls), 1)
 
 

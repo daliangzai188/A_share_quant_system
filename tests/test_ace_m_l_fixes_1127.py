@@ -4,7 +4,7 @@
 3. L 开盘后补仓（POV）收口时，竞价成交但补仓一股没买的情况不推送，也看不出为什么没补、还差多少（用户要求像 A 一样写清楚）；
 4. L、M 补仓的追价上限：原来拿取整后的委托价（26.39）和没取整的上限（25.87×1.02=26.3874）比，现价 26.38 在上限内也整片跳过；
    改成和 A 一样，上限取整到分当委托价上限，现价超过取整后的上限才跳过；
-5. L、M 竞价成交后 09:26 就按开盘价算出回测还差的股数先挂（09:30 开盘撮合），09:30:10 结算后接着原来的补仓。"""
+5. L、M 的 09:26 竞价确认只对账，09:30:10 启动补仓，并兼容旧版本已提交的预挂单。"""
 from __future__ import annotations
 
 import datetime
@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 from scripts import trading_daemon as td
 from src import portfolio_ace_m as PM
-from src.daemon import buy_l
+from src.daemon import buy_l, buy_m
 from src import strategy_l as SL
 from src import strategy_m as SM
 from src.open_plan_notification import l_plan_notice, m_plan_notice
@@ -252,29 +252,16 @@ class _OpeningFlowMixin:
     """开盘 10.00，竞价成交 1800 股。"""
     leg = ""
 
-    def _flow(self, *, prefill_fill=None, reject_prefill=False, after_auction_at=(9, 26, 5), tick_error=False):
+    def _flow(self, *, prefill_fill=None):
         adapter = FakeAdapter({"300100.SZ": LX.LExecutionTests._quote(open_price=10.0, last=10.0),
                                "300200.SZ": LX.LExecutionTests._quote()},
                               {"oid1": [SimpleNamespace(filled_qty=1800, avg_price=10.0, is_terminal=True)]})
         if prefill_fill is not None:
             adapter.fills["oid2"] = [prefill_fill]
-        if reject_prefill:
-            real = adapter.place_order
-
-            def place(request):
-                if "PREFILL" in str(getattr(request, "source_key", "")):
-                    adapter.orders.append(request)
-                    return SimpleNamespace(accepted=False, order_id="", message="非交易时间不接受委托")
-                return real(request)
-            adapter.place_order = place
         pre = td.job_l_premarket_buy if self.leg == "L" else td.job_m_premarket_buy
         post = td.job_l_after_auction if self.leg == "L" else td.job_m_after_auction
         self._run(pre, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 30))
-        if tick_error:
-            def boom(_codes):
-                raise RuntimeError("行情接口超时")
-            adapter.get_full_tick = boom
-        self._run(post, adapter, now=datetime.datetime(2026, 9, 21, *after_auction_at))
+        self._run(post, adapter, now=datetime.datetime(2026, 9, 21, 9, 26, 5))
         return adapter
 
     def _state(self):
@@ -297,53 +284,97 @@ class _OpeningFlowMixin:
             for p in reversed(ps):
                 p.stop()
 
-class MPrefillTests(_OpeningFlowMixin, unittest.TestCase):
+class MOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
     leg = "M"
-    prefill_qty = 6300
     setUp, tearDown = MP.MExecutionTests.setUp, MP.MExecutionTests.tearDown
     _patches, _run = MP.MExecutionTests._patches, MP.MExecutionTests._run
 
-    def test_prefill_placed_before_open_and_settled(self) -> None:
-        n = self.prefill_qty
-        adapter = self._flow(prefill_fill=SimpleNamespace(filled_qty=n, avg_price=10.05, is_terminal=True))
-        self.assertEqual(len(adapter.orders), 2)
-        order = adapter.orders[1]
-        self.assertEqual((order.price, order.quantity), (10.2, n))
-        self.assertIn("PREFILL", order.source_key)
-        self.assertEqual(self._state()["prefill_qty"], n)
-        item = self._slice(adapter)
-        self.assertTrue(item["prefill_settled"])
-        self.assertNotIn("oid2", adapter.cancelled)            # 全部成交，不用撤
-        pov_fills = sum(o.quantity for o in adapter.orders[2:])
-        self.assertEqual(int(item["filled_qty"]), n + pov_fills)
-        self.assertAlmostEqual(float(item["cost_amt"]), n * 10.05 + pov_fills * 10.1)
-        self.assertLessEqual(1800 * 10.0 + float(item["cost_amt"]), float(item["target_amount"]) + 1e-6)
-
-    def test_prefill_unfilled_is_cancelled_then_normal_slice(self) -> None:
-        adapter = self._flow()                                  # 预挂单开盘没成交
-        item = self._slice(adapter)
-        self.assertIn("oid2", adapter.cancelled)
-        self.assertEqual(len(adapter.orders), 3)                # 撤掉预挂单后，09:30:10 照原来补一片
-        self.assertEqual(adapter.orders[2].price, 10.0)
-        self.assertGreater(int(item["filled_qty"]), 0)
-
-    def test_rejected_prefill_falls_back_to_normal_slice(self) -> None:
-        adapter = self._flow(reject_prefill=True)
-        self.assertNotIn("prefill_order_id", self._state())
-        item = self._slice(adapter, amount=5e7)                 # 预挂没挂上：第一片照原来按累计成交额参与
-        self.assertEqual(len(adapter.orders), 3)
-        self.assertGreater(int(item["filled_qty"]), 0)
-
-    def test_no_prefill_after_open(self) -> None:
-        adapter = self._flow(after_auction_at=(9, 31, 0))
-        self.assertEqual(len(adapter.orders), 1)
-        self.assertNotIn("prefill_order_id", self._state())
-
-    def test_prefill_error_keeps_auction_record_and_pov(self) -> None:
-        self._flow(tick_error=True)
+    def test_auction_confirmation_then_first_pov_uses_cumulative_amount_at_093010(self) -> None:
+        adapter = self._flow()
+        self.assertEqual([order.source_key.split("|")[0] for order in adapter.orders], ["M_AUCTION"])
         item = self._state()
         self.assertEqual(item["stage"], "pov")
-        self.assertEqual(int(item["auction_filled_qty"]), 1800)
+        self.assertEqual(item["auction_filled_qty"], 1800)
+        self.assertEqual(item["auction_cost"], 18000)
+        self.assertNotIn("prefill_order_id", item)
+        self.assertNotIn("last_market_amount", item)
+
+        adapter.quotes["300100.SZ"].amount = 60_000
+        now = datetime.datetime(2026, 9, 21, 9, 30, 0, tzinfo=td.BEIJING_TZ)
+
+        def advance(seconds):
+            nonlocal now
+            now += datetime.timedelta(seconds=seconds)
+
+        actual_place = adapter.place_order
+        order_times = []
+
+        def place(request):
+            order_times.append(now.time())
+            return actual_place(request)
+
+        adapter.place_order = place
+        ps = self._patches(adapter, now=now) + [
+            patch_daemon("now_beijing", lambda: now),
+            patch_daemon("_confirm_fill", lambda *a, **k: SimpleNamespace(filled_qty=a[2], avg_price=10.0,
+                                                                            is_terminal=True)),
+            patch("time.sleep", advance),
+        ]
+        for p in ps:
+            p.start()
+        try:
+            buy_m._m_pov_worker()
+        finally:
+            for p in reversed(ps):
+                p.stop()
+        self.assertEqual(order_times, [datetime.time(9, 30, 10)])
+        order = adapter.orders[1]
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("M_POV", 600, 10.0))
+        self.assertEqual(self._state()["filled_qty"], 600)
+
+    def _seed_legacy_prefill(self, adapter, fills):
+        order_id = "legacy-prefill"
+        adapter.fills[order_id] = fills
+        with patch_daemon("M_EXEC_STATE_PATH", self.state_path):
+            state = td._m_load_state()
+            item = state["items"][0]
+            item["order_ids"].append(order_id)
+            item.update(prefill_order_id=order_id, prefill_qty=6300, prefill_price=10.2,
+                        pov_order_ids=[order_id], last_market_amount=50_000)
+            buy_m._m_save_state(state)
+        return order_id
+
+    def test_legacy_prefill_fill_reduces_remaining_budget(self) -> None:
+        adapter = self._flow()
+        order_id = self._seed_legacy_prefill(
+            adapter, [SimpleNamespace(filled_qty=6300, avg_price=10.05, is_terminal=True)]
+        )
+        item = self._slice(adapter)
+        self.assertTrue(item["prefill_settled"])
+        self.assertNotIn(order_id, adapter.cancelled)
+        self.assertEqual(adapter.orders[1].quantity, 100)
+        self.assertEqual(item["filled_qty"], 6400)
+        self.assertAlmostEqual(item["cost_amt"], 6300 * 10.05 + 100 * 10.1)
+        self.assertLessEqual(item["auction_cost"] + item["cost_amt"], item["target_amount"])
+
+    def test_legacy_prefill_cancelled_without_fill_before_new_slice(self) -> None:
+        adapter = self._flow()
+        order_id = self._seed_legacy_prefill(adapter, [
+            SimpleNamespace(filled_qty=0, avg_price=0.0, is_terminal=False),
+            SimpleNamespace(filled_qty=0, avg_price=0.0, is_terminal=True),
+        ])
+        actual_place = adapter.place_order
+
+        def place(request):
+            self.assertEqual(adapter.cancelled, [order_id])
+            return actual_place(request)
+
+        adapter.place_order = place
+        item = self._slice(adapter, amount=60_000)
+        self.assertTrue(item["prefill_settled"])
+        self.assertEqual(len(adapter.orders), 2)
+        self.assertEqual(adapter.orders[1].quantity, 100)
+        self.assertEqual(item["filled_qty"], 100)
 
 
 class LOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):

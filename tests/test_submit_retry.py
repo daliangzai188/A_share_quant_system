@@ -265,15 +265,20 @@ class SubmitRetryTests(unittest.TestCase):
         self.assertLess(clock(), dt.datetime(2026, 12, 7, 9, 25, 0, tzinfo=BJ))
         self.assertEqual(self.events[0][0], "gave_up")
 
-    def test_preopen_gap_fill_window_until_092950(self) -> None:
+    def test_0926_does_not_submit_or_retry_legacy_prefill_sources(self) -> None:
         clock = FakeClock(9, 26, 5)
-        broker = ScriptedBroker(clock, [], always_down=True)
+        broker = ScriptedBroker(clock, ["ok"])
         service = self.service(clock)
-        result = service.proxy(lambda: broker).place_order(request("M_PREFILL|20261207|920092.BJ", leg="M"))
-        self.assertFalse(result.accepted)
-        self.assertEqual(self.events[0][1]["deadline"], "09:29:50")
-        self.assertGreaterEqual(clock(), dt.datetime(2026, 12, 7, 9, 29, 50, tzinfo=BJ))
-        self.assertLess(clock(), dt.datetime(2026, 12, 7, 9, 30, 0, tzinfo=BJ))
+        proxy = service.proxy(lambda: broker)
+        for leg in ("L", "M"):
+            with self.subTest(leg=leg):
+                order = replace(request(f"{leg}_PREFILL|20261207|920092.BJ", leg=leg), submit_deadline="09:29:50")
+                result = proxy.place_order(order)
+                self.assertFalse(result.accepted)
+                self.assertTrue(result.message.startswith("NOT_SUBMITTED"))
+        self.assertEqual(broker.placed, [])
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(clock(), FakeClock(9, 26, 5)())
 
     def test_request_not_sent_is_rejected_and_resent(self) -> None:
         """请求没写到QMT引擎（桥心跳过期）：确定没下单，不算次数，恢复后重发。"""

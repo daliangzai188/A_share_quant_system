@@ -30,15 +30,6 @@ def link_down_status(account_row):
                 down.append(text)
     return ', '.join(down)
 
-# 09:25~09:30 的券商开盘前预挂仅用于 M 补差；L 的缺口从 09:30:10 起交给 POV。
-# QMT 内引擎与外部执行入口共用这份时段识别。
-PREOPEN_GAP_FILL_PREFIXES = ('M_PREFILL|',)
-
-
-def preopen_gap_fill(p):
-    return p.get('side') == 'BUY' and str(p.get('source_key', '')).startswith(PREOPEN_GAP_FILL_PREFIXES)
-
-
 def submit_deadline_timestamp(params, now):
     """签名请求中的北京时间业务截止；旧请求无该字段，仍用原请求有效期。"""
     cutoff = params.get('submit_deadline')

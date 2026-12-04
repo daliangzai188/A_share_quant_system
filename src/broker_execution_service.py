@@ -14,7 +14,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from qmt_inner.protocol import SUBMIT_EXPIRED_MESSAGE, link_down_status, preopen_gap_fill
+from qmt_inner.protocol import SUBMIT_EXPIRED_MESSAGE, link_down_status
 from src.market_rules import order_submit_deadline
 
 from src.config_check import new_entry_block_reason
@@ -415,7 +415,7 @@ class SubmitResultUnknown(RuntimeError):
 # 2. 发出去没回应（约8~10秒）：先到券商当日委托里核实。查到就按真实委托记账；券商在线、连续两次
 #    都查不到，就认定没送达、这一笔取消，换一笔新的再发；同一笔委托最多真正发出3次。
 # 3. 每次重发前看有效时间（src/market_rules.order_submit_deadline：09:20竞价预挂到09:24:50，
-#    09:26开盘前预挂到09:29:50……），过了就算还有次数也取消；3次都不行或过了时间，这笔今天取消并推送。
+#    连续竞价按各自提交截止时间），过了就算还有次数也取消；3次都不行或过了时间，这笔今天取消并推送。
 # 4. 发单失败不再封锁执行通道、不再重启程序；核实不了的（一直掉线）留给后台每30秒继续核实。
 SUBMIT_MAX_SENDS = 3
 SUBMIT_MAX_LINK_RETRIES = 20          # 掉线退回不算次数，防止反复掉线时无限循环
@@ -607,8 +607,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
 
     def _submit_deadline(self, request: OrderRequest) -> datetime | None:
         now = self._now()
-        params = {"side": str(request.side).upper(), "source_key": str(request.source_key or "")}
-        deadline = order_submit_deadline(now, preopen_buy=preopen_gap_fill(params))
+        deadline = order_submit_deadline(now)
         cap = self._caller_deadline(request, now)
         if deadline is None or cap is None:
             return deadline

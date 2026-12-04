@@ -46,8 +46,11 @@ def at(hh: int, mm: int, ss: int = 0) -> dt.datetime:
 class MarketRuleTests(unittest.TestCase):
     def test_submit_deadline_by_session(self) -> None:
         self.assertEqual(order_submit_deadline(at(9, 20, 2)), at(9, 24, 50))
-        self.assertIsNone(order_submit_deadline(at(9, 26)))  # 09:25~09:30 只给开盘前预挂的买单
-        self.assertEqual(order_submit_deadline(at(9, 26), preopen_buy=True), at(9, 29, 50))
+        self.assertIsNone(order_submit_deadline(at(9, 24, 50)))
+        self.assertIsNone(order_submit_deadline(at(9, 25)))
+        self.assertIsNone(order_submit_deadline(at(9, 26)))
+        self.assertIsNone(order_submit_deadline(at(9, 29, 59)))
+        self.assertEqual(order_submit_deadline(at(9, 30)), at(11, 29, 50))
         self.assertEqual(order_submit_deadline(at(10, 0)), at(11, 29, 50))
         self.assertIsNone(order_submit_deadline(at(12, 0)))
         self.assertEqual(order_submit_deadline(at(14, 55)), at(14, 59, 50))
