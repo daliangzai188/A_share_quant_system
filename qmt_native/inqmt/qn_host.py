@@ -161,6 +161,49 @@ def _qn_parse_l_plan_feed(text):
     return plan, None
 
 
+# 收盘数据核对（2026-12-10）：QMT 外的推送转发程序收盘后从 Tushare 取信号日全市场日线和最近 10 个交易日的涨停池，
+# 写进同一注册表键的 CloseRef（"v1|<信号日>|<sha256(正文)[:16]>|<base64(zlib(JSON))>"，CloseRefAt 是写入时间）。
+# 宿主校验后把 JSON 写进内存文件 data/reference/close_reference.json，守护进程和收盘采集拿它逐只核对
+# （src/close_data_check.py）；格式或校验不对就不写，守护进程按没有核对数据处理（开盘前仍没核对通过就不开新仓）。
+QN_CLOSE_REF_VALUE = 'CloseRef'
+QN_CLOSE_REF_READER = [None]
+QN_CLOSE_REF_PATH = 'data/reference/close_reference.json'
+
+
+def _qn_read_close_ref_feed(name=QN_CLOSE_REF_VALUE):
+    if QN_CLOSE_REF_READER[0] is not None:
+        return QN_CLOSE_REF_READER[0](name)
+    try:
+        import winreg
+    except ImportError:
+        return ''
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, QN_SWITCH_KEY) as key:
+            return str(winreg.QueryValueEx(key, name)[0])
+    except OSError:
+        return ''
+
+
+def _qn_parse_close_ref_feed(text):
+    """(JSON 文本, None) 或 (None, 原因)。"""
+    parts = str(text).strip().split('|')
+    if len(parts) != 4 or parts[0] != 'v1':
+        return None, 'unknown format'
+    sig, digest, body = parts[1], parts[2], parts[3]
+    if not (len(sig) == 8 and sig.isdigit()):
+        return None, 'bad signal date'
+    if _hsha.sha256(body.encode('ascii', 'replace')).hexdigest()[:16] != digest:
+        return None, 'checksum mismatch'
+    try:
+        data = _hzlib.decompress(_hb64.b64decode(body)).decode('utf-8')
+        payload = _hjson.loads(data)
+    except Exception as exc:
+        return None, 'unreadable: %s' % type(exc).__name__
+    if not isinstance(payload, dict) or str(payload.get('signal_date')) != sig:
+        return None, 'signal date does not match'
+    return data, None
+
+
 def _qn_parse_calendar_feed(text):
     """{YYYYMMDD: is_open} from a feed, or (None, reason). Weekends are never open."""
     parts = str(text).strip().split('|')
@@ -1294,6 +1337,7 @@ class QnHost(object):
 
     def _poll_calendar(self):
         self._poll_l_plan()
+        self._poll_close_ref()
         now = _htime.time()
         if now - self.calendar_checked < self.CALENDAR_POLL_SECONDS:
             return
@@ -1346,6 +1390,40 @@ class QnHost(object):
         QN_VFS.put_text(QN_L_PLAN_PATH, _hjson.dumps(payload, ensure_ascii=False, indent=2))
         self._l_plan_note('L plan for %s loaded from the forwarder: %s' % (
             plan['planned_buy_date'], plan.get('ts_code') or 'no candidate'))
+
+    CLOSE_REF_POLL_SECONDS = 60.0
+
+    def _poll_close_ref(self):
+        """每分钟看一次 CloseRefAt（几十字节）；变了才读正文、校验、写进内存文件。"""
+        now = _htime.time()
+        if now - getattr(self, 'close_ref_checked', 0.0) < self.CLOSE_REF_POLL_SECONDS:
+            return
+        self.close_ref_checked = now
+        try:
+            stamp = _qn_read_close_ref_feed(QN_CLOSE_REF_VALUE + 'At')
+            if not stamp or stamp == getattr(self, 'close_ref_stamp', None):
+                return
+            data, problem = _qn_parse_close_ref_feed(_qn_read_close_ref_feed())
+            if problem:
+                return self._close_ref_note('close reference feed rejected: %s' % problem)
+            self.close_ref_stamp = stamp
+            try:
+                current = QN_VFS.get_text(QN_CLOSE_REF_PATH)
+            except Exception:
+                current = None
+            if current == data:
+                return
+            QN_VFS.put_text(QN_CLOSE_REF_PATH, data)
+            payload = _hjson.loads(data)
+            self._close_ref_note('close reference for %s loaded from the forwarder (written %s, %d limit-up lists)' % (
+                payload.get('signal_date'), stamp, len(payload.get('limit_lists') or {})))
+        except Exception as exc:
+            self._close_ref_note('close reference load failed: %s: %s' % (type(exc).__name__, exc))
+
+    def _close_ref_note(self, message):
+        if getattr(self, 'close_ref_problem', None) != message:
+            self.close_ref_problem = message
+            self.log(message)
 
     STATE_CHECK_RETRY_SECONDS = 60.0
 

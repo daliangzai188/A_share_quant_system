@@ -282,11 +282,72 @@ def streak_state_from_lists(lists):
     return state
 
 
-def apply_today_ticks_to_bars(bars_by_code, full_ticks, day):
+def tick_clock(tick):
+    """'HH:MM:SS' of a full tick's timetag ('20261209 15:00:03' or '2026-12-09 15:00:03'), '' if unknown."""
+    stamp = str(tick.get('timetag') or '').replace('-', '').strip()
+    clock = stamp[9:17] if len(stamp) >= 17 and stamp[8] == ' ' else ''
+    return clock if len(clock) == 8 and clock[2] == ':' and clock[5] == ':' else ''
+
+
+def stale_today_ticks(full_ticks, day, min_clock):
+    """Traded full ticks of `day` taken before `min_clock` (2026-12-09: the quote line lagged and the 15:10
+    snapshots stopped near 13:30, so names sealed later were missed). {code: clock}."""
+    out = {}
+    for code, tick in full_ticks.items():
+        stamp_day = str(tick.get('timetag') or tick.get('time') or '').replace('-', '')[:8]
+        if stamp_day != day or not float(tick.get('volume') or 0) > 0:
+            continue
+        clock = tick_clock(tick)
+        if clock and clock < min_clock:
+            out[code] = clock
+    return out
+
+
+def patch_bars_from_reference(bars_by_code, day, ref_rows, price_tolerance, volume_tolerance, is_bj):
+    """Close-data check (2026-12-10): the day's bar of every traded name in the reference (Tushare, the backtest's
+    source) that QMT lacks, or whose prices differ, or (except Beijing names) whose volume/amount differ beyond the
+    tolerance, is replaced by the reference values. Returns the patched codes."""
+    patched = []
+    for row in ref_rows:
+        code = str(row['ts_code'])
+        try:
+            vol = float(row.get('vol') or 0)
+            values = dict((k, float(row[k])) for k in ('open', 'high', 'low', 'close', 'pre_close'))
+            amount = float(row.get('amount') or 0) * 1000.0
+        except (TypeError, ValueError):
+            continue
+        if not vol > 0:
+            continue
+        bars = bars_by_code.setdefault(code, [])
+        idx = [i for i, b in enumerate(bars) if b['date'] == day]
+        if idx:
+            b = bars[idx[0]]
+            same = all(abs(float(b[q] or 0) - values[k]) <= price_tolerance
+                       for q, k in (('open', 'open'), ('high', 'high'), ('low', 'low'), ('close', 'close'),
+                                    ('preClose', 'pre_close')))
+            if same and float(b['volume'] or 0) > 0 and (is_bj(code) or (
+                    abs(float(b['volume']) / vol - 1.0) <= volume_tolerance
+                    and (amount <= 0 or abs(float(b['amount'] or 0) / amount - 1.0) <= volume_tolerance))):
+                continue
+        bar = {'date': day, 'open': values['open'], 'high': values['high'], 'low': values['low'],
+               'close': values['close'], 'preClose': values['pre_close'], 'volume': vol, 'amount': amount}
+        if idx:
+            bars[idx[0]] = bar
+        else:
+            bars.append(bar)
+            bars.sort(key=lambda b: b['date'])
+        patched.append(code)
+    return patched
+
+
+def apply_today_ticks_to_bars(bars_by_code, full_ticks, day, skip=()):
     """A stock missing today's bar after a forced download but with a traded full tick gets
-    today's bar from that tick (the cache, not the market, was stale)."""
+    today's bar from that tick (the cache, not the market, was stale). Codes in `skip` (stale
+    snapshots, 2026-12-10) are left alone."""
     patched = []
     for code, tick in full_ticks.items():
+        if code in skip:
+            continue
         bars = bars_by_code.setdefault(code, [])
         if bars and bars[-1]['date'] >= day:
             continue

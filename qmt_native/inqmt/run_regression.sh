@@ -58,6 +58,8 @@ grep -E "^[0-9]\. |^RESULT" "$O/l_plan_feed.txt"
 if [ "$l_plan_status" -ne 0 ] || ! grep -qx 'RESULT PASS' "$O/l_plan_feed.txt"; then
   echo "RESULT FAIL: L计划接收测试未完成或未通过（exit $l_plan_status）"
 fi
+echo "== close ref feed";  PYTHONIOENCODING=utf-8 $PY inqmt/test_close_ref_feed.py "$S" > "$O/close_ref_feed.txt" 2>&1; grep -E "^[0-9]\. |^RESULT" "$O/close_ref_feed.txt"
+echo "== close ref collect"; (cd inqmt && PYTHONIOENCODING=utf-8 $PY test_close_ref_collect.py > "../$O/close_ref_collect.txt" 2>&1); grep -E "^[0-9]\. |^RESULT" "$O/close_ref_collect.txt"
 echo "== read_csv guard";  PYTHONIOENCODING=utf-8 $PY inqmt/test_read_csv_guard.py "$S" > "$O/read_csv_guard.txt" 2>&1; grep -E "^[0-9]\. |^RESULT" "$O/read_csv_guard.txt"
 echo "== tracebacks";     grep -c Traceback "$O"/*.txt
 [ -n "$SKIP_DRILL" ] && exit 0

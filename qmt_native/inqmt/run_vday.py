@@ -125,6 +125,46 @@ class VMarket(MockMarket):
         return None
 
 
+TUSHARE_RAW = '/Users/eass/Desktop/A_System/data/raw'
+CLOSE_REF_LIMIT_COLUMNS = ['trade_date', 'ts_code', 'name', 'close', 'pct_chg', 'fd_amount', 'first_time', 'last_time',
+                           'open_times', 'limit', 'limit_amount', 'limit_times', 'limit_data_source',
+                           'limit_data_quality', 'strategy_compatible']
+CLOSE_REF_DAILY_COLUMNS = ['ts_code', 'open', 'high', 'low', 'close', 'pre_close', 'vol', 'amount']
+
+
+def close_ref_feeds(start, end):
+    """收盘数据核对（2026-12-10）：演练里替推送转发程序发布 Tushare 参考数据（同步工作区里 Tushare 采的原始文件），
+    每个信号日一份；守护进程照常核对、不一致就自动重算，ACE/M 核对通过才开仓。先在装文件守卫之前读好。"""
+    import base64, csv as _csv, hashlib, json, zlib
+    cal = [r for r in _csv.DictReader(open(os.path.join(os.path.dirname(HERE), 'vm_raw/data/raw/trade_calendar.csv'),
+                                           encoding='utf-8-sig')) if str(r['is_open']).strip() in ('1', '1.0')]
+    days = sorted(r['cal_date'] for r in cal)
+    feeds = {}
+    for sig in [d for d in days if start[:8] <= d <= end[:8]]:
+        def read(rel):
+            p = os.path.join(TUSHARE_RAW, rel)
+            return list(_csv.DictReader(open(p, encoding='utf-8-sig'))) if os.path.exists(p) else None
+        daily = read('daily/%s.csv' % sig)
+        if not daily:
+            continue
+        limits = {}
+        for d in days[max(0, days.index(sig) - 9):days.index(sig) + 1]:
+            rows = read('limit_list/%s.csv' % d)
+            if rows:
+                limits[d] = {'columns': CLOSE_REF_LIMIT_COLUMNS,
+                             'rows': [[r.get(c) for c in CLOSE_REF_LIMIT_COLUMNS] for r in rows]}
+        if sig not in limits:
+            continue
+        payload = {'version': 1, 'source': 'tushare', 'signal_date': sig, 'generated_at': '%s 16:00:00' % sig,
+                   'daily': {sig: {'columns': CLOSE_REF_DAILY_COLUMNS,
+                                   'rows': [[r[c] for c in CLOSE_REF_DAILY_COLUMNS] for r in daily]}},
+                   'limit_lists': limits}
+        text = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
+        body = base64.b64encode(zlib.compress(text.encode('utf-8'), 9)).decode('ascii')
+        feeds[sig] = '|'.join(('v1', sig, hashlib.sha256(body.encode('ascii')).hexdigest()[:16], body))
+    return days, feeds
+
+
 def main():
     path, start, end, speed, out = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
     clock = qn_vclock.QnVirtualClock(bj_epoch(start), speed)
@@ -153,6 +193,18 @@ def main():
         ns['QN_DEPLOY']['state_store'] = 'broker'
     overrides = ns['QN_DEPLOY'].setdefault('config_overrides', {})
     overrides['equity_curve_stop.enabled'] = False  # drill: exercise entries regardless of the stop
+    cal_days, ref_feeds = close_ref_feeds(start, end)
+
+    def close_ref_reader(name):
+        """Tushare 参考数据当天 16:00 起可读（真实转发程序 15:40 起取，两次一样才发布）。"""
+        now = dt.datetime.fromtimestamp(clock.now(), BJ)
+        today, hhmm = now.strftime('%Y%m%d'), now.strftime('%H%M')
+        ready = [d for d in sorted(ref_feeds) if d < today or (d == today and hhmm >= '1600')]
+        if not ready:
+            return ''
+        return ref_feeds[ready[-1]] if name == 'CloseRef' else '%s 16:00:00' % ready[-1]
+    ns['QN_CLOSE_REF_READER'][0] = close_ref_reader
+    print('drill: Tushare close references for %s' % ','.join(sorted(ref_feeds)), flush=True)
     blocked = []
     if os.environ.get('QN_TEST_GUARD_FILES'):
         # QMT 2.1.33 replaces open / io.open / os.open / os.remove with guards (_guard_filefunc). Refuse
