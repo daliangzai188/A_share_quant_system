@@ -391,6 +391,8 @@
     "exit_auction_bypass_enabled": "bool",
     "exit_auction_capacity_pct": "number",
     "exit_auction_bypass_ratio": "number",
+    "exit_stale_quote_bypass_seconds": "number",
+    "exit_stale_quote_bypass_note": "string",
     "max_single_order_amount_note": "string",
     "e_auction_participation_ratio": "number",
     "e_auction_fallback_amount": "number",

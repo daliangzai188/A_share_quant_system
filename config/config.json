@@ -504,6 +504,8 @@
     "exit_auction_bypass_enabled": false,
     "exit_auction_capacity_pct": 0.008,
     "exit_auction_bypass_ratio": 0.2,
+    "exit_stale_quote_bypass_seconds": 30,
+    "exit_stale_quote_bypass_note": "14:55主平仓前，到期持仓的实时行情超过这么多秒没更新，就不按旧盘口在连续竞价挂单，改为14:57:05按跌停限价进收盘集合竞价（成交价=收盘价=规则卖出价），不看exit_auction_bypass_enabled开关；0=关闭。起因：2026-12-09 QMT行情落后，按旧价挂单一只不成交、一只超出价格笼子成废单。",
     "max_single_order_amount_note": "0=取消固定金额上限：仅在无旧策略仓时由max_total_position_pct 82.5%接管，同时受max_position_pct 85%单票硬顶；旧策略仓未实际清空时禁止新开仓 | >0=单笔固定限额(元)",
     "e_auction_participation_ratio": 0.1,
     "e_auction_fallback_amount": 50000,

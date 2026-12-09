@@ -13,7 +13,13 @@ from dataclasses import replace
 from typing import Any
 
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
-from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment
+from src.market_rules import (
+    BOARD_LOT_SHARES,
+    STAR_MIN_ORDER_SHARES,
+    limit_down_price,
+    market_segment,
+    price_limit_pct,
+)
 from src.daemon.common import (
     PROJECT_ROOT,
     SCHED_AFTERNOON_CLOSE,
@@ -117,6 +123,13 @@ def _pick_sell_limit_price(
     lower_limit = float(getattr(quote, "lower_limit", 0.0) or 0.0) if quote else 0.0
     if lower_limit > 0:
         return _round_stock_price(lower_limit), "集合竞价跌停限价"
+    # 2026-12-09：QMT没给跌停价时，先用昨收价按交易所规则算跌停价，不用可能
+    # 已经过时的买盘价（当天行情落后时，买盘价可能高于真实成交价而卖不出）。
+    pre_close = float(getattr(quote, "pre_close", 0.0) or 0.0) if quote else 0.0
+    if pre_close > 0:
+        computed = limit_down_price(pre_close, price_limit_pct(getattr(quote, "ts_code", "") or ""))
+        if computed is not None and computed > 0:
+            return _round_stock_price(computed), "集合竞价跌停限价(按昨收计算)"
     bid_prices = list(getattr(quote, "bid_prices", None) or []) if quote else []
     if len(bid_prices) >= 10 and bid_prices[9] > 0:
         return round(float(bid_prices[9]), 2), "买10"

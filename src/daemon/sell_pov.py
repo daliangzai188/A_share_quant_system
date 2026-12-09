@@ -144,12 +144,71 @@ def _exit_pov_capacity_triggered(
     )
 
 
+EXIT_STALE_QUOTE_DEFAULT_SECONDS = 30.0
+
+
+def _quote_age_seconds(quote: Any, now: datetime.datetime | None = None) -> float | None:
+    """返回实时行情距现在多少秒；拿不到行情时间返回None（不作判断）。
+
+    QMT内置行情的timetag是这只股票最近一笔行情的时间（收盘后为15:00附近），
+    qmt_inner/engine.py把它转成毫秒时间戳time；miniQMT直接给time。行情停住或
+    落后时这个时间也停在旧时刻。
+    """
+    raw = getattr(quote, "raw", None) if quote is not None else None
+    if not isinstance(raw, dict):
+        return None
+    now = now or now_beijing()
+    stamp = raw.get("time")
+    try:
+        value = float(stamp) if stamp not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        value = 0.0
+    if value > 0:
+        seconds = value / 1000.0 if value > 1e11 else value
+        return now.timestamp() - seconds
+    tag = str(raw.get("timetag") or "").strip()
+    for fmt in ("%Y%m%d %H:%M:%S", "%Y%m%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
+        try:
+            at = datetime.datetime.strptime(tag, fmt).replace(tzinfo=BEIJING_TZ)
+        except ValueError:
+            continue
+        return (now - at).total_seconds()
+    return None
+
+
+def _exit_quote_ages(
+    due: list[dict[str, Any]],
+    quote_map: dict[str, Any],
+    now: datetime.datetime | None = None,
+) -> list[tuple[str, str, float | None]]:
+    """到期持仓逐只返回[(代码, 名称, 行情距今秒数或None)]。"""
+    return [
+        (
+            str(pos.get("ts_code", "")),
+            str(pos.get("name", "")),
+            _quote_age_seconds(quote_map.get(str(pos.get("ts_code", ""))), now),
+        )
+        for pos in due
+    ]
+
+
 def _exit_auction_bypass_decision() -> bool:
-    """14:55 决策:今日到期仓位是否小到可全额进收盘集合竞价拿收盘价。"""
+    """14:55 决策:今日到期仓位是否改为全额进收盘集合竞价拿收盘价。
+
+    两种情况走旁路:
+    ① 到期持仓的实时行情超过exit_stale_quote_bypass_seconds秒没更新(2026-12-09起,不看开关)。
+       2026-12-09 QMT行情落后:按旧盘口在连续竞价挂单,华宝股份挂高了不成交、世纪鼎利
+       挂低了超出价格笼子成废单;收盘集合竞价按跌停限价申报不依赖实时盘口,成交价就是收盘价。
+    ② exit_auction_bypass_enabled打开,且到期仓位小到收盘竞价容量以内。
+    """
     try:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         lt = config.get("live_trade", {})
-        if not bool(lt.get("exit_auction_bypass_enabled", True)):
+        bypass_enabled = bool(lt.get("exit_auction_bypass_enabled", True))
+        stale_limit = float(
+            lt.get("exit_stale_quote_bypass_seconds", EXIT_STALE_QUOTE_DEFAULT_SECONDS) or 0
+        )
+        if not bypass_enabled and stale_limit <= 0:
             return False
         if not (config.get("broker_adapter_enabled") and config.get("qmt_enabled")):
             return False
@@ -160,12 +219,43 @@ def _exit_auction_bypass_decision() -> bool:
                and not _position_manual_exit_only(p)]
         if not due:
             return False
-        cap_pct = float(lt.get("exit_auction_capacity_pct", 0.008))
-        ratio = float(lt.get("exit_auction_bypass_ratio", 0.2))
         codes = [str(p.get("ts_code", "")) for p in due]
         with _qmt_lock:
             adapter = _qmt_get(config.get("broker", {}))
             quote_map = adapter.get_full_tick(codes)
+        if stale_limit > 0:
+            ages = _exit_quote_ages(due, quote_map)
+            logger().info(
+                "[收盘竞价旁路] 到期持仓行情时间：%s（超过%.0f秒算过时）",
+                "、".join(
+                    f"{code} {name}" + ("拿不到行情时间" if age is None else f"{age:.0f}秒前")
+                    for code, name, age in ages
+                ),
+                stale_limit,
+            )
+            stale = [(code, name, age) for code, name, age in ages
+                     if age is not None and age > stale_limit]
+            if stale:
+                detail = "、".join(
+                    f"{code} {name}行情{age:.0f}秒没更新" for code, name, age in stale
+                )
+                logger().warning(
+                    "💤 [收盘竞价旁路] %s：14:55不按旧价在连续竞价挂单，"
+                    "推迟至14:57:05按跌停限价申报进收盘集合竞价，成交价=收盘价。",
+                    detail,
+                )
+                _notify(
+                    "sell_result",
+                    "⏳ 行情过时，改收盘集合竞价卖出",
+                    f"{detail}。14:55不按旧价挂单，14:57:05按跌停限价进收盘集合竞价，"
+                    f"成交价就是收盘价（规则卖出价）；请留意成交确认。",
+                    level="timeSensitive",
+                )
+                return True
+        if not bypass_enabled:
+            return False
+        cap_pct = float(lt.get("exit_auction_capacity_pct", 0.008))
+        ratio = float(lt.get("exit_auction_bypass_ratio", 0.2))
         for pos in due:
             q = quote_map.get(str(pos.get("ts_code", "")))
             last = float(getattr(q, "last_price", 0.0) or 0.0) if q else 0.0

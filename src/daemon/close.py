@@ -1137,10 +1137,19 @@ def _watchdog_cover_positions(checkpoints, t, today_str, fired, log):
                         f"已按当前交易阶段的合法限价补挂；成交不作保证，请留意成交确认。",
                         level="critical")
             if len(rescued) < len(missing):
-                _notify("sell_fail", "🛑 收盘平仓补挂失败",
-                        f"{chk.strftime('%H:%M')}：{codes} 部分补挂失败，"
-                        f"请立即人工核对并手动平仓（15:00收盘前最后机会）！",
-                        level="critical", call=True)
+                if chk < checkpoints[1]:
+                    # 2026-12-09：14:56连续竞价补挂失败后，14:57:05看门狗按跌停限价进收盘
+                    # 集合竞价兜底并全部成交；当时“请立即手动平仓”的推送不符合实际进度。
+                    _notify("sell_fail", "⚠️ 14:56连续竞价补挂未成功",
+                            f"{chk.strftime('%H:%M')}：{codes} 连续竞价补挂未成功。"
+                            f"14:57:05看门狗将按QMT真实余仓以跌停限价进收盘集合竞价兜底，"
+                            f"成交价为收盘价；14:57:40核查仍未覆盖会再推送。",
+                            level="critical")
+                else:
+                    _notify("sell_fail", "🛑 收盘平仓补挂失败",
+                            f"{chk.strftime('%H:%M')}：{codes} 部分补挂失败，"
+                            f"请立即人工核对并手动平仓（15:00收盘前最后机会）！",
+                            level="critical", call=True)
         else:
             due_codes = {
                 str(pos.get("ts_code", "")).upper().split(".")[0]
@@ -1607,7 +1616,7 @@ def job_afternoon() -> None:
                     "POV活跃委托未完成撤单，已阻止14:55主平仓重复下单；"
                     "14:56看门狗将按实际未覆盖余量补单"
                 )
-        # 收盘竞价旁路默认关闭；只有配置显式打开才推迟主平仓。
+        # 收盘竞价旁路：到期持仓行情过时（2026-12-09起，不看开关），或配置打开且仓位小，才推迟主平仓。
         if close_plan_exists and _exit_auction_bypass_decision():
             global _exit_bypass_day
             _exit_bypass_day = today_beijing().strftime("%Y%m%d")
