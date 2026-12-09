@@ -110,7 +110,9 @@ def test_changed_gate_never_presents_cached_sizing_as_executable(mode, old_mode,
          patch.object(reports, "_PLAN_PUSH_STATE", tmp_path / "push.json"), \
          patch.object(reports, "_ace_gate_mode_for", return_value=mode), \
          patch.object(reports, "_m_plan_line", return_value=("", "")), \
+         patch.object(reports, "plan_notice", return_value=("", "")), \
          patch.object(reports, "_notify", return_value=False) as notify:
+        # 只测方案甲模式变化；收盘数据核对设为没打开（两者叠加见 test_close_data_check.py）
         reports.push_open_plan_notification("早盘")
     body = notify.call_args.args[2]
     assert "计划实际开仓" not in body

@@ -106,6 +106,7 @@ from src.daemon.pipeline import (
     _start_post_market_pipeline,
     snapshot_realized_strategy_equity,
 )
+from src.daemon.close_check import close_data_check_loop
 from src.daemon.jobs import (
     job_cancel_unfilled_buy_orders,
     job_morning,
@@ -974,6 +975,12 @@ def _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has
         target=_unknown_order_reconciler,
         daemon=True,
         name="unknown-order-reconciler",
+    ).start()
+    # 2026-12-10 收盘数据核对：和Tushare逐只核对涨停池和日线，不一致自动重算（配置没打开时每轮直接返回）。
+    threading.Thread(
+        target=close_data_check_loop,
+        daemon=True,
+        name="close-data-check",
     ).start()
     if startup_has_position:
         log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过D/E盘中补开仓逻辑。")

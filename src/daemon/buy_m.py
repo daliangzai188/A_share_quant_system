@@ -85,6 +85,17 @@ def _m_signal_for_today(today_str: str) -> dict[str, Any] | None:
         return None
     if str(signal.get("status", "")) != "SIGNAL_READY" or not signal.get("candidates"):
         return None
+    # 2026-12-10 收盘数据核对：M的候选来自同一份涨停池和日线，没和Tushare核对通过就不开（ACE因此没计划时M本会顶上82.5%）。
+    try:
+        from src.close_data_check import close_data_gate
+
+        gate = close_data_gate(load_json_config(PROJECT_ROOT / "config" / "config.json"), PROJECT_ROOT, today_str)
+    except Exception as exc:
+        logger().error("读取收盘数据核对结果失败，按fail-closed今日M不开仓：%s", exc)
+        return None
+    if not gate["allowed"]:
+        logger().error("%s", gate["reason"])
+        return None
     return signal
 
 

@@ -60,6 +60,7 @@ from src.daemon.plans import (
     _ace_gate_mode_for,
     _csv_readiness,
     _date_in_csv,
+    _close_data_block_reason,
     _equity_curve_stop_block_reason,
     _has_signal_for_date,
     _latest_planned_orders_signal_date,
@@ -87,6 +88,7 @@ from src.daemon.buy import (
 from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import l_blocks_d_reason, l_plan_line
 from src.daemon.strategy_d import _strategy_d_monitor_running
+from src.close_data_check import is_close_data_reason, plan_notice, stop_label
 from src.open_plan_notification import ace_notice_has_plan, combined_plan_title, m_close_execution_note, m_plan_notice
 
 
@@ -1439,11 +1441,12 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
         # 在预演定仓之前短路，避免停手日仍查券商并显示名义股数/准备下单时间。
         stop_reason = _equity_curve_stop_block_reason(action_date_compact)
         if stop_reason:
+            blocked_by = "收盘数据核对未通过，阻断ACE、M新增买入" if is_close_data_reason(stop_reason) else "方案甲停手门禁阻断新增买入"
             logger().info("\n".join([
                 "======================== 最终结果 ========================",
                 f"操作日({readable})  正式组合：{mode_name}",
                 f"判定：{stop_reason}",
-                "开仓计划：⏸ 无 —— 方案甲停手门禁阻断新增买入；A/C/E候选仅供审计，D不启动",
+                f"开仓计划：⏸ 无 —— {blocked_by}；A/C/E候选仅供审计，D不启动",
                 "已有持仓的退出仍按原规则执行，须通过账户及成交核验。",
                 "=" * 60,
             ]))
@@ -1950,7 +1953,7 @@ def _log_decision_chain_lines(
         )
     elif equity_curve_stop_reason and original_final_buy:
         lines.append(
-            "┃ ★ 不开新仓：方案甲停手，候选"
+            f"┃ ★ 不开新仓：{stop_label(equity_curve_stop_reason)}，候选"
             f"{_format_strategy_candidate(str(original_final_buy.get('strategy', '?')), original_final_buy)}"
             f"不执行，D也不启动｜{equity_curve_stop_reason}"
         )
@@ -2126,7 +2129,7 @@ def _log_decision_chain_summary(signal_date: str) -> None:
             elif execution_block_reason and leg == selected_leg:
                 status_text = "不触发（新增BUY安全门禁）"
             elif equity_curve_stop_reason and leg == selected_leg:
-                status_text = "不触发（方案甲停手）"
+                status_text = f"不触发（{stop_label(equity_curve_stop_reason)}）"
             elif leg == actual_leg:
                 status_text = "成立"
             elif leg in readonly_candidates:
@@ -2274,6 +2277,8 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
         signal = latest_signal_for_buy_date(M_SIGNAL_RECENT_PATH, str(action_date))
         if not signal:
             return "", ""
+        if _close_data_block_reason(load_json_config(PROJECT_ROOT / "config" / "config.json"), str(action_date)):
+            return "M不开新仓（收盘数据核对未通过）。", ""
         now = now_beijing()
         return m_plan_notice(
             signal, action_date=action_date, ace_active=ace_active or has_open_local_position("ACE"),
@@ -2318,13 +2323,14 @@ def _ace_no_open_plan_reason(plan: dict[str, Any]) -> str:
     return "ACE不开新仓：尚无正式计划；已有候选产物，但候选详情或未转计划原因待核。"
 
 
-def push_open_plan_notification(occasion: str) -> None:
+def push_open_plan_notification(occasion: str, *, force: bool = False) -> None:
     """推送开仓计划(2026-07-23 用户要求:收盘流水线完成推明日计划、早盘推今日计划,
     详细到策略名+股票+金额;无候选则明确提示无新开仓计划)。
 
     occasion='收盘'/'早盘'。数据源=_last_final_plan(由 _log_final_decision_summary
     刚算出,与开仓决策链日志同源,保证推送=真实开仓口径)。去重:同一 action_date
     +occasion 只推一次(防 report 被多次调用重复推)。
+    force=True：收盘数据核对自动改正后重推改正后的计划（2026-12-10），不看去重标记。
     """
     try:
         plan = _last_final_plan
@@ -2339,7 +2345,7 @@ def push_open_plan_notification(occasion: str) -> None:
                 state = json.loads(_PLAN_PUSH_STATE.read_text(encoding="utf-8"))
             except Exception:
                 state = {}
-        if state.get("last_pushed") == key:
+        if state.get("last_pushed") == key and not force:
             return   # 已推过,不重复
         label = "明日" if occasion == "收盘" else "今日"
         fb = plan.get("final_buy")
@@ -2359,13 +2365,16 @@ def push_open_plan_notification(occasion: str) -> None:
             phase = "方案甲判定无效"
             phase_line = f"【{phase}】ACE禁止新开仓，D不启动；M按独立规则判断。"
         sizing_mode = (plan.get("live_sizing") or {}).get("ace_gate_mode")
-        if fb and (gate_mode not in (ACE_GATE_FULL, ACE_GATE_REDUCED) or equity_curve_stop_reason):
+        close_line, close_block = plan_notice(load_json_config(PROJECT_ROOT / "config" / "config.json"), PROJECT_ROOT,
+                                              action, ace_gate_ok=gate_mode in (ACE_GATE_FULL, ACE_GATE_REDUCED))
+        plan_stop = "" if is_close_data_reason(str(equity_curve_stop_reason or "")) else equity_curve_stop_reason
+        if fb and (gate_mode not in (ACE_GATE_FULL, ACE_GATE_REDUCED) or plan_stop):
             title = f"⛔ {label}方案甲判定未通过:ACE不开新仓"
             body = (
                 f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行，"
-                f"D也不启动。{equity_curve_stop_reason or '当前无有效的方案甲开仓判定'}。"
+                f"D也不启动。{plan_stop or '当前无有效的方案甲开仓判定'}。"
             )
-        elif fb and sizing_mode and sizing_mode != gate_mode:
+        elif fb and sizing_mode and sizing_mode != gate_mode and not close_block:
             title = f"⚠️ {label}开仓计划待重新定仓:{fb.get('name','')}"
             body = "方案甲状态已变化，原定仓预估已失效；本条不展示旧金额和股数，实际以执行前重新定仓为准。"
         elif fb and execution_expired:
@@ -2382,6 +2391,9 @@ def push_open_plan_notification(occasion: str) -> None:
                 f"但新增BUY安全门禁阻断：{execution_block_reason}。"
                 "系统将保持空仓，不会自动或建议手动绕过认证门禁。"
             )
+        elif fb and close_block:  # 2026-12-10 收盘数据核对：没通过时ACE、M不开新仓
+            title = f"⛔ {label}收盘数据核对未通过:ACE、M不开新仓"
+            body = f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行，D也不启动。{close_block}。"
         elif fb:
             _ls = plan.get("live_sizing")
             if _ls is not None and int(_ls.get("shares", 0) or 0) <= 0:
@@ -2395,10 +2407,12 @@ def push_open_plan_notification(occasion: str) -> None:
             body = _ace_no_open_plan_reason(plan)
         # 2026-11-12 ACE+M：附上M的计划（M与ACE资金分开，独立执行）。
         # 2026-11-26 ACE+M+L：新框架再附上L的计划（同日顺序ACE→L→M），现行框架下这两行与原来相同。
-        l_line, l_first, l_kwargs = l_plan_line(action, plan=plan, gate_mode=gate_mode, occasion=occasion)
-        m_line, m_first = _m_plan_line(action, ace_active=ace_notice_has_plan(plan, gate_mode), plan=plan,
-                                       framework_kwargs=l_kwargs)
-        title = combined_plan_title(title, label, plan, gate_mode, m_first, l_first)
+        # 收盘数据核对没通过时，ACE原计划按“已被门禁拦截”给L/M行和标题计数用（不算一只开仓）
+        notice_plan = dict(plan, equity_curve_stop_reason=close_block) if close_block else plan
+        l_line, l_first, l_kwargs = l_plan_line(action, plan=notice_plan, gate_mode=gate_mode, occasion=occasion)
+        m_line, m_first = _m_plan_line(action, ace_active=ace_notice_has_plan(notice_plan, gate_mode),
+                                       plan=notice_plan, framework_kwargs=l_kwargs)
+        title = combined_plan_title(title, label, notice_plan, gate_mode, m_first, l_first)
         if l_line:
             body += f" {l_line}"
         if m_line:
@@ -2406,7 +2420,7 @@ def push_open_plan_notification(occasion: str) -> None:
         if hold:
             body += f" ⚠{hold}"
         title += f"｜{phase}"
-        body = phase_line + "\n" + body
+        body = phase_line + ("\n" + close_line if close_line else "") + "\n" + body
         sent = _notify("buy_result", title, body, level="timeSensitive")
         if sent:
             mkdir_p(_PLAN_PUSH_STATE.parent)
@@ -2529,7 +2543,8 @@ def job_open_plan_fill_check() -> None:
             log.info("[开仓核查] 今日本来就无开仓计划，无需核查。")
             return
         if str(plan.get("equity_curve_stop_reason", "") or ""):
-            log.info("[开仓核查] 今日方案甲停手，候选按规则不执行，无需核查：%s", plan.get("equity_curve_stop_reason"))
+            log.info("[开仓核查] 今日%s，候选按规则不执行，无需核查：%s",
+                     stop_label(str(plan.get("equity_curve_stop_reason"))), plan.get("equity_curve_stop_reason"))
             return
         # 实际成交优先于播报缓存：认证可能在08:50播报后、09:20执行前完成更新。
         # 若券商成交已登记，绝不能拿旧的execution_block_reason误报成“未执行”。

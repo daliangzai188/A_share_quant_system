@@ -19,9 +19,10 @@
   strategy_d  策略D：盘中监控线程、09:23接力卖出、09:30~10:30资金中性接力、孤儿成交找回。
   reports     播报（只读，不参与下单）：收盘流水线各步摘要、候选与开仓计划推送、决策链、09:35开仓成交核查、因子与信号就绪检查。
   pipeline    收盘流水线：后台运行各步骤、重试到23:00、净值快照与告警、停手判定新鲜度、离线数据维护。
+  close_check 收盘数据核对（2026-12-10）：和Tushare参考数据逐只比涨停池和日线，不一致自动重跑收盘流水线，核对结果给开仓门禁。
   jobs        定时任务（跨模块编排）：08:50推送、09:00计划、09:20预挂、09:26同步、09:30开盘、14:40撤买单、盘中重启补启动D。
   scheduler   调度主循环与启动：日程、任务执行、健康播报、交易日历晨检、QMT定时重启核对、main()。
 """
 
 # 由低到高；tests/test_production_modules.py 按这个顺序检查只许高层导入低层
-LAYERS = ("common", "state", "plans", "qmt", "orders", "sell", "buy", "buy_l", "buy_m", "plan_notice", "sell_pov", "close", "takeprofit", "strategy_d", "reports", "pipeline", "jobs", "scheduler")
+LAYERS = ("common", "state", "plans", "qmt", "orders", "sell", "buy", "buy_l", "buy_m", "plan_notice", "sell_pov", "close", "takeprofit", "strategy_d", "reports", "pipeline", "close_check", "jobs", "scheduler")

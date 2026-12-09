@@ -408,10 +408,22 @@ def _equity_curve_stop_block_reason(action_date: str) -> str:
         # 2026-11-12 ACE+M：判定有效且明确停手时ACE按20%目标仓位照常开仓，不再算阻断；
         # 判定缺失/过期等fail-closed情形仍阻断。
         if check.allowed or ace_gate_mode(check) == ACE_GATE_REDUCED:
-            return ""
+            return _close_data_block_reason(config, str(action_date))
         return check.reason
     except Exception as exc:
         return f"方案甲停手门禁读取失败，按fail-closed不开新仓：{exc}"
+
+
+def _close_data_block_reason(config: dict[str, Any], action_date: str) -> str:
+    """收盘数据核对（2026-12-10，src/close_data_check.py）已判定不通过时的原因；还在等核对或已通过返回空串。
+
+    执行门禁（组合状态机、M）只要没核对通过就不开；播报这里只在结论已定时写“不开新仓”，
+    收盘后到晚上等Tushare数据那几个小时，计划推送另写“待核对”一行，不把计划说成已取消。
+    """
+    from src.close_data_check import close_data_gate
+
+    gate = close_data_gate(config, PROJECT_ROOT, action_date)
+    return gate["reason"] if (not gate["allowed"] and gate["decided"]) else ""
 
 
 def load_combined_decisions():

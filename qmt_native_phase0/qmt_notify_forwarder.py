@@ -24,6 +24,11 @@ QMT's built-in Python cannot see future trading days nor reach Tushare, so every
 program writes the SSE trade calendar (Tushare, TUSHARE_TOKEN from .env) into the registry key of
 the trading switch (value TradeCalendar); the strategy merges the future days.
 
+Close-data check (2026-12-10, when config close_data_check.enabled): from 15:40 on a trading day until 08:40 of
+the next one, scripts/build_close_reference.py fetches the signal day's daily bars and the last 10 days' limit-up
+lists from Tushare and, once two fetches agree, writes them into the same registry key (value CloseRef); QMT checks
+its own limit-up pool against them and repairs it (src/close_data_check.py, docs/close_data_check.md).
+
 QMT 2.1.33 stops every Python strategy while its own process holds a connection outside its
 whitelist; such a stop (in QMT's own log XtClient_YYYYMMDD.log) is pushed at once with what to do.
 
@@ -656,6 +661,81 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
             return
 
 
+# 收盘数据核对（2026-12-10，src/close_data_check.py）：收盘后从 Tushare 取核对用的参考数据写进注册表 CloseRef。
+# 交易日15:40起到下一个交易日08:40，没发布前每10分钟取一次（前后两次一样才发布，所以至少两次）；发布后到当晚23:00
+# 每小时再取一次，Tushare 晚上改了数据也能跟上。只有 config.json 的 close_data_check.enabled 打开才跑。
+CLOSE_REF = ROOT / 'scripts' / 'build_close_reference.py'
+CLOSE_REF_RETRY_SECONDS = 600
+CLOSE_REF_RECHECK_SECONDS = 3600
+
+
+def close_check_on() -> bool:
+    try:
+        config = json.loads((ROOT / 'config' / 'config.json').read_text(encoding='utf-8-sig'))
+    except (OSError, ValueError):
+        return False
+    return bool((config.get('close_data_check') or {}).get('enabled'))
+
+
+def close_ref_window(now: dt.datetime, days: list) -> str:
+    """该取参考数据的信号日；不在时间窗内返回空。信号日=15:40后的当天或之前最近的交易日，取到下一个交易日08:40为止。"""
+    today, hhmm = now.strftime('%Y%m%d'), now.strftime('%H%M')
+    past = [d for d in days if d < today or (d == today and hhmm >= '1540')]
+    if not past:
+        return ''
+    sig = past[-1]
+    later = [d for d in days if d > sig]
+    if later and (today > later[0] or (today == later[0] and hhmm >= '0840')):
+        return ''
+    return sig
+
+
+def maybe_run_close_reference(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
+                              popen=subprocess.Popen) -> None:
+    proc = runner.get('ref_proc')
+    now = now or dt.datetime.now(BJ)
+    if proc is not None:
+        if proc.poll() is None:
+            return
+        code, sig = proc.returncode, runner.pop('ref_proc_date', '')
+        log('close reference for %s finished with exit code %s' % (sig, code))
+        if code == 0 and sig:
+            CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+            (CHECKS_DIR / ('close_ref_done_%s.json' % sig)).write_text(
+                json.dumps({'signal_date': sig, 'at': time.time()}), encoding='utf-8')
+        runner['ref_proc'] = None
+    if mode != 'live' or not CLOSE_REF.is_file() or not close_check_on():
+        return
+    sig = close_ref_window(now, days if days is not None else open_dates())
+    if not sig:
+        return
+    done = (CHECKS_DIR / ('close_ref_done_%s.json' % sig)).is_file()
+    if done and (now.strftime('%Y%m%d') != sig or now.strftime('%H%M') >= '2300'):
+        return
+    wait = CLOSE_REF_RECHECK_SECONDS if done else CLOSE_REF_RETRY_SECONDS
+    if runner.get('ref_signal_date') == sig and time.time() - runner.get('ref_started', 0) < wait:
+        return
+    CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+    with (CHECKS_DIR / ('close_ref_%s.log' % sig)).open('ab') as out:
+        runner['ref_proc'] = popen([sys.executable, str(CLOSE_REF), '--signal-date', sig], cwd=str(ROOT),
+                                   stdout=out, stderr=subprocess.STDOUT)
+    runner['ref_proc_date'], runner['ref_signal_date'], runner['ref_started'] = sig, sig, time.time()
+    log('close reference started for %s' % sig)
+
+
+def run_close_reference_safely(mode: str, runner: dict, **kwargs) -> None:
+    """收盘数据核对的取数调度出任何错只记日志（同一个错误只记一次），不拖垮状态保存、推送转发、日志复制等其他功能。
+    取不到参考数据时 QMT 里按规则 ACE、M 不开新仓并推送，不会悄悄放行。"""
+    try:
+        maybe_run_close_reference(mode, runner, **kwargs)
+        runner.pop('ref_error', None)
+    except Exception as exc:  # noqa: BLE001
+        text = '%s: %s' % (type(exc).__name__, exc)
+        if runner.get('ref_error') != text:
+            runner['ref_error'] = text
+            log('close reference scheduling failed, other forwarder duties continue: %s' % text)
+
+
 def alive_pattern(strategy: str) -> re.Pattern:
     """A status line of the live copy: printed by QMT's strategy thread every 20 s."""
     return re.compile(re.escape(strategy.encode('ascii')) + rb'[^\n]*\[A_SYSTEM\] \d\d:\d\d:\d\d status: ')
@@ -955,6 +1035,7 @@ def main() -> None:
         if not args.once:
             maybe_run_checks(args.mode, runner)
             maybe_run_l_signal(args.mode, runner)
+            run_close_reference_safely(args.mode, runner)
         if time.time() - beat > 600:
             beat = time.time()
             log('alive: %d log files watched%s' % (len(state.get('offsets', {})), (

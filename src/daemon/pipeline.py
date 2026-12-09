@@ -87,8 +87,13 @@ _pipeline_thread_lock = threading.Lock()
 
 
 def _start_post_market_pipeline(end_date: str | None = None, *, reason: str = "",
-                                offline: bool = False, stop_event: threading.Event | None = None) -> bool:
-    """后台启动收盘/补采流水线。主调度继续运行；流水线遇到交易暂停门禁会等待。"""
+                                offline: bool = False, stop_event: threading.Event | None = None,
+                                retry_until: datetime.datetime | None = None) -> bool:
+    """后台启动收盘/补采流水线。主调度继续运行；流水线遇到交易暂停门禁会等待。
+
+    retry_until（2026-12-10 收盘数据核对自动重算用）：给了就重试到这个时刻为止、到时不推“流水线没完成”
+    （由核对模块自己判定和推送）；不给和原来一样重试到23:00。
+    """
     global _pipeline_thread
     with _pipeline_thread_lock:
         if _pipeline_thread is not None and _pipeline_thread.is_alive():
@@ -99,6 +104,8 @@ def _start_post_market_pipeline(end_date: str | None = None, *, reason: str = ""
             try:
                 if offline:
                     _run_post_market_with_retry(end_date, offline=True, stop_event=stop_event)
+                elif retry_until is not None:
+                    _run_post_market_with_retry(end_date, retry_until=retry_until)
                 else:
                     _run_post_market_with_retry(end_date)
             finally:
@@ -699,7 +706,8 @@ def _alert_post_market_not_completed(date_str: str, cutoff_hour: int) -> None:
 
 
 def _run_post_market_with_retry(end_date: str | None = None, *, offline: bool = False,
-                                stop_event: threading.Event | None = None) -> None:
+                                stop_event: threading.Event | None = None,
+                                retry_until: datetime.datetime | None = None) -> None:
     """运行收盘流水线，若收盘数据或明日开盘因子未就绪则每5分钟重试，直到23:00。"""
     cutoff_hour = 23
     retry_seconds = 300
@@ -714,7 +722,12 @@ def _run_post_market_with_retry(end_date: str | None = None, *, offline: bool = 
         if data_ready:
             break
         now = now_beijing()
-        if now.hour >= cutoff_hour:
+        if retry_until is not None:
+            if now >= retry_until:
+                logger().warning("已到 %s，%s 收盘流水线重算不再重试（收盘数据核对会判定并推送）",
+                                 retry_until.strftime("%m-%d %H:%M"), date_str)
+                break
+        elif now.hour >= cutoff_hour:
             logger().warning("已过 %d:00，停止等待 Tushare %s 数据，今日收盘流水线结束", cutoff_hour, date_str)
             _alert_post_market_not_completed(date_str, cutoff_hour)
             break

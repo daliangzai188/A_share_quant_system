@@ -132,8 +132,14 @@ class CombinedLiveEngine:
         mkdir_p(self.output_dir)
 
     def equity_curve_stop_check(self, today: str) -> LiveGateCheck:
-        """方案甲停手门禁；判定定义只在 src.equity_curve_stop，这里不做任何二次计算。"""
-        return live_gate(self.config, self.project_root, today)
+        """方案甲停手门禁；判定定义只在 src.equity_curve_stop，这里不做任何二次计算。
+
+        2026-12-10 起再叠加收盘数据核对（src.close_data_check，配置 close_data_check.enabled 打开才生效）：
+        上一交易日的涨停池、日线没和Tushare核对通过，按判定无效处理，A/C/E/D今日都不开新仓。
+        """
+        from src.close_data_check import live_open_gate
+
+        return live_open_gate(self.config, self.project_root, today, live_gate(self.config, self.project_root, today))
 
     def is_b_new_entry_enabled(self) -> bool:
         """读取退役标记；当前配置必须返回False，阻断全部B新增买入。"""

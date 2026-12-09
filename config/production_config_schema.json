@@ -25,6 +25,17 @@
     "full_sample_gate_risk_accepted": "bool",
     "full_sample_gate_risk_acceptance_note": "string"
   },
+  "close_data_check": {
+    "note": "string",
+    "enabled": "bool",
+    "reference_days": "number",
+    "repair_cutoff": "string",
+    "max_repairs": "number",
+    "fd_amount_tolerance": "number",
+    "volume_tolerance": "number",
+    "snapshot_min_time": "string",
+    "snapshot_stale_tolerance": "number"
+  },
   "equity_curve_stop": {
     "file_role": "string",
     "enabled": "bool",

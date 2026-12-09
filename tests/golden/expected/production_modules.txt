@@ -3,6 +3,7 @@ phase0.qmt_notify_forwarder
 phase0.qn_state_sink
 qmt_inner.engine
 qmt_inner.protocol
+scripts.build_close_reference
 scripts.build_dynamic_features
 scripts.build_live_enhanced_features
 scripts.clean_collected_data
@@ -47,6 +48,7 @@ src.ace_m_replay
 src.adjusted_returns
 src.broker_adapter
 src.broker_execution_service
+src.close_data_check
 src.combined_live_engine
 src.config_check
 src.daemon
@@ -54,6 +56,7 @@ src.daemon.buy
 src.daemon.buy_l
 src.daemon.buy_m
 src.daemon.close
+src.daemon.close_check
 src.daemon.common
 src.daemon.jobs
 src.daemon.orders
