@@ -49,7 +49,6 @@ M_BESIDE_ACE_WEIGHT = M_PCT_BESIDE_ACE
 TOTAL_WEIGHT_CAP = TOTAL_POSITION_CAP_PCT
 M_SLIPPAGE = 0.001
 ACE_LEGS = ACE_STATIC_LEGS  # 只回放收盘计划的三条腿（D不在影子账里）
-M_EXIT_SCAN_DAYS = 60
 
 
 def _truthy(value: Any) -> bool:
@@ -239,8 +238,10 @@ def make_m_outcome(prices: RawPrices, days: Sequence[str], *, slippage: float = 
         adj_buy = prices.adj(buy_date, code)
         if adj_buy is None or position.get(str(buy_date)) is None:
             return None
+        # 卖出日停牌或跌停就一直顺延到第一个能卖的收盘（2026-12-10起不再只找60天：超过60天原来返回None，
+        # 会被回放当成“买不进”跳过）；数据到头还卖不掉才返回None（到这一天还看不到结果）。
         start = position[str(buy_date)] + 1
-        for day in list(days)[start:start + M_EXIT_SCAN_DAYS]:
+        for day in list(days)[start:]:
             later = prices.bar(day, code)
             if not _traded(later):
                 continue
@@ -326,7 +327,7 @@ def make_l_outcome(prices: "RawPrices", days: Sequence[str], *, name_on: Callabl
         adj_buy = prices.adj(buy_date, code)
         if adj_buy is None:
             return None
-        for day in day_list[position[buy_date] + 1:position[buy_date] + 1 + M_EXIT_SCAN_DAYS]:
+        for day in day_list[position[buy_date] + 1:]:   # 同M：一直顺延到第一个能卖的收盘（2026-12-10起不限60天）
             later = prices.bar(day, code)
             if not valid(later):
                 continue

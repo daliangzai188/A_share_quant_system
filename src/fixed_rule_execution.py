@@ -2,6 +2,7 @@
 
 影子账、停手判定、逐笔对账和研究回放都按这里计算每笔计划的成交价与前复权收益。2026-11-14 从
 scripts/build_ac_daily_candidates.py（脚本现移到 research/）原样搬来，代码未改；导入时读取交易日历和股票基本信息，和原来一样。
+2026-12-10（用户同意）：计划卖出日停牌或跌停时一直顺延到第一个能按收盘卖出的交易日，不再只找4天（见trade_return_details）。
 """
 from __future__ import annotations
 
@@ -157,10 +158,16 @@ def trade_return_details(
     name: str = "",
     use_intraday_takeprofit: bool = False,
     takeprofit_offset: float = 0.01,
-    sell_delay_max: int = 4,
+    sell_delay_max: int | None = None,
     cutoff_date: str | None = None,
 ) -> TradeReturnResult:
-    """按固定开盘买/固定收盘卖规则计算可执行的前复权收益。"""
+    """按固定开盘买/固定收盘卖规则计算可执行的前复权收益。
+
+    计划卖出日停牌或跌停就顺延，一直到第一个能按收盘卖出的交易日（2026-12-10起，用户同意；原来只往后找4天，
+    长期停牌时判SELL_UNRESOLVED，影子账把仓位挂到数据截止日、锁住资金，这笔也不计收益；实盘是一直拿着直到能卖）。
+    数据到头（或过了cutoff_date）还卖不掉，才返回SELL_UNRESOLVED（到这一天还看不到结果）。
+    sell_delay_max只给需要限制顺延天数的研究用，缺省不限。
+    """
 
     i = DIDX.get(sig)
     if i is None or i + hold >= len(DATES):
@@ -174,7 +181,8 @@ def trade_return_details(
     resolved_name, list_date = stock_meta(code, name)
 
     buy_price = open_price * 1.001
-    for k in range(hold, hold + max(int(sell_delay_max), 1)):
+    stop = len(DATES) - i if sell_delay_max is None else hold + max(int(sell_delay_max), 1)
+    for k in range(hold, stop):
         if i + k >= len(DATES):
             break
         exit_date = DATES[i + k]

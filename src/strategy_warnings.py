@@ -528,7 +528,11 @@ REFRESH_OPEN_DAYS = 20
 
 def _cached_m_inputs(reference: Callable[[str], Mapping[str, Any]], outcome: Callable[[str, str], Any],
                      open_days: Sequence[str], days: Sequence[str], cache_path: Path | str | None):
-    """成功结果复用缓存；新日、近期日和历史失败日重算，避免补好数据后永久沿用旧错误。"""
+    """成功结果复用缓存；新日、近期日和历史失败日重算，避免补好数据后永久沿用旧错误。
+
+    买卖结果只复用算出来的；没结果的（买不进，或停牌、跌停到今天还没卖掉）每次重算（2026-12-10起：卖出改为一直顺延到
+    能卖为止，长期停牌的那笔复牌后要能算出结果，不能一直当成买不进；没结果的历史上只有几条，重算开销可以忽略）。
+    """
 
     cache: dict[str, Any] = {}
     path = Path(cache_path) if cache_path else None
@@ -561,9 +565,9 @@ def _cached_m_inputs(reference: Callable[[str], Mapping[str, Any]], outcome: Cal
 
     def cached_outcome(code: str, day: str):
         key = "%s|%s" % (code, day)
-        if key in cache["outcomes"] and (cache["outcomes"][key] is not None or str(day) not in recent):
+        if cache["outcomes"].get(key) is not None:
             value = cache["outcomes"][key]
-            return None if value is None else (str(value[0]), float(value[1]), float(value[2]))
+            return (str(value[0]), float(value[1]), float(value[2]))
         value = outcome(code, day)
         cache["outcomes"][key] = None if value is None else [value[0], value[1], value[2]]
         return value

@@ -213,7 +213,9 @@ class CacheTests(unittest.TestCase):
 
         def outcome(code, day):
             outcome_calls.append((code, day))
-            raise AssertionError("已知历史结果不应重算")
+            if (code, day) != ("300009.SZ", days[6]):
+                raise AssertionError("已算出的历史结果不应重算")
+            return None   # 仍然买不进（或仍未卖掉）
 
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "cache.json"
@@ -235,8 +237,11 @@ class CacheTests(unittest.TestCase):
                 else:
                     self.assertEqual(candidates[day], ["300002.SZ"])
             self.assertEqual(cached("300001.SZ", old_success), (days[7], 10.0, 0.05))
-            self.assertIsNone(cached("300009.SZ", days[6]), "历史NULL结果仍沿用既有缓存语义")
             self.assertEqual(outcome_calls, [])
+            self.assertIsNone(cached("300009.SZ", days[6]))
+            self.assertEqual(outcome_calls, [("300009.SZ", days[6])],
+                             "历史没结果的每次重算（2026-12-10起：长期停牌复牌后要能算出结果）")
+            outcome_calls.clear()
             save()
             saved = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved["version"], 1, "不能用版本升级把所有历史成功缓存失效")
@@ -253,6 +258,8 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(set(errors), set(old_errors[3:]))
             self.assertEqual(cached("300001.SZ", old_success), (days[7], 10.0, 0.05))
             self.assertEqual(outcome_calls, [])
+            self.assertIsNone(cached("300009.SZ", days[6]))
+            self.assertEqual(outcome_calls, [("300009.SZ", days[6])])
             save()
             saved_again = json.loads(path.read_text(encoding="utf-8"))
             self.assertEqual(saved_again["errors"], saved["errors"])
