@@ -137,6 +137,13 @@ def is_bj(code):
     return market_segment(code) == 'bj'
 
 
+def read_note(rel):
+    try:
+        return json.loads((PROJECT_ROOT / rel).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return {}
+
+
 def write_note(rel, payload):
     path = PROJECT_ROOT / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -240,15 +247,31 @@ def main():
                 print('QMT原生采集：%s 日线有 %d 只QMT缺或和Tushare不同，改用Tushare的值（%s）' % (
                     day, len(codes), ','.join(codes[:10])))
     unresolved = sorted(c for c in stale_snap if not (bars.get(c) and bars[c][-1]['date'] >= end))
+    stamp = time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))
+    earlier = read_note(STALE_NOTE_PATH)
+    earlier = earlier if str(earlier.get('trade_date', '')) == end else {}
     if unresolved:
         clocks = sorted(stale_snap[c] for c in unresolved)
+        # 12-10: the host's daily cache keeper sees this note and downloads today's bars from QMT's server
+        # (15:35-23:00); every retry of this step then finds fewer stocks without today's bar
         write_note(STALE_NOTE_PATH, {'trade_date': end, 'count': len(unresolved), 'earliest': clocks[0],
                                      'latest': clocks[-1], 'min_clock': str(settings['snapshot_min_time']),
-                                     'sample': unresolved[:10],
-                                     'at': time.strftime('%Y-%m-%d %H:%M:%S', time.gmtime(time.time() + 8 * 3600))})
+                                     'sample': unresolved[:10], 'at': stamp,
+                                     'first_count': earlier.get('first_count', len(unresolved)),
+                                     'first_at': earlier.get('first_at', stamp)})
         raise RuntimeError('%s 有 %d 只股票的行情快照停在 %s 以前（最早 %s，最晚 %s），行情线路可能落后，'
                            '拒绝用过时快照补当天日线；等QMT日线到齐后自动重试' % (
                                end, len(unresolved), settings['snapshot_min_time'], clocks[0], clocks[-1]))
+    if earlier and not earlier.get('resolved'):
+        # an earlier run refused stale snapshots; today's bars now come from QMT's daily data (downloaded
+        # by the cache keeper) or Tushare: record how, for the daemon's "已补齐" notice
+        from_reference, from_snapshot = set(ref_patched.get(end) or []), set(patched)
+        from_qmt = sum(1 for c in universe if bars.get(c) and bars[c][-1]['date'] >= end
+                       and c not in from_snapshot and c not in from_reference)
+        write_note(STALE_NOTE_PATH, dict(earlier, resolved=True, resolved_at=stamp, downloaded=from_qmt,
+                                         from_reference=len(from_reference)))
+        print('QMT原生采集：%s 之前因快照过时拒绝生成，现在当天日线有 %d 只来自QMT服务器、%d 只来自Tushare，照常生成' % (
+            end, from_qmt, len(from_reference)))
 
     # Strategy E reads the raw daily table of the 5 open days before the signal date and strategy M
     # (2026-11-12 ACE+M) the 19 before it (20-day average amount, 5-day return); after a cold start

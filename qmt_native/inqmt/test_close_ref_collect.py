@@ -2,6 +2,7 @@
 """收盘数据核对在 QMT 采集里的两道防线（2026-12-10；12-07~12-09 行情线路落后，15:10 用了停在一两个小时前的快照，
 涨停池少了 2/8/21 只，过去日子的涨停池之后也一直没改）：
   1. 当天日线要靠快照补时，快照早于 15:00:00 的超过 20 只 → 拒绝生成（写 data/state/close_snapshot_stale.json），
+     缓存维护随后从QMT服务器下载当天日线，重试时快照仍过时也用下载的日线照常生成、记录标成已解决（12-10），
      快照都是 15:00 以后的 → 照常生成；只有少数几只过时 → 在容许范围内照常生成；
   2. 有 Tushare 参考数据时：存着的过去日子涨停池和参考不一致 → 重新生成（重新生成后一致就用自己的）；
      重新生成后仍不一致 → 整天改用参考数据；参考日线里 QMT 缺的、价格不同的股票 → 改用参考数据；
@@ -97,6 +98,13 @@ try:
     clocks['*'] = '13:30:00'
     first = run(DAY)
     note = json.loads(vfs.get_text(STALE_NOTE)) if exists(STALE_NOTE) else {}
+    # 12-10: the cache keeper then downloads today's bars from QMT's server; with the snapshots still
+    # stale the next retry uses those bars and marks the note resolved
+    market.bars = dict(full)
+    keeper = run(DAY)
+    done_note = json.loads(vfs.get_text(STALE_NOTE)) if exists(STALE_NOTE) else {}
+    n_keeper = len(rows('data/raw/daily/%s.csv' % DAY) or [])
+    market.bars = dict((c, g[g['date'] != DAY]) for c, g in full.items())
     clocks['*'] = '15:00:03'
     second = run(DAY)
     n_fresh = len(rows('data/raw/daily/%s.csv' % DAY) or [])
@@ -106,9 +114,13 @@ try:
 finally:
     qn_time.time = real_time
 ok1 = ('行情快照停在' in first and note.get('trade_date') == DAY and note.get('count', 0) > 4000
+       and note.get('first_count') == note.get('count') and not note.get('resolved')
+       and keeper == 'ok' and n_keeper > 4000 and done_note.get('resolved') is True
+       and done_note.get('downloaded', 0) > 4000 and done_note.get('first_count') == note.get('count')
        and second == 'ok' and n_fresh > 4000 and third == 'ok')
-print('1. stale snapshots refused (%s, %s stale), fresh accepted (%d rows), 10 stale tolerated (%s): %s' % (
-    first[:60], note.get('count'), n_fresh, third, ok1))
+print('1. stale snapshots refused (%s, %s stale), then QMT daily bars used (%s, %d rows, %s from QMT), '
+      'fresh accepted (%d rows), 10 stale tolerated (%s): %s' % (
+          first[:60], note.get('count'), keeper, n_keeper, done_note.get('downloaded'), n_fresh, third, ok1))
 
 # ── 2. 参考数据：过去日子重建、整天改用参考、日线补齐 ───────────────────────────────────
 market.bars = dict(full)

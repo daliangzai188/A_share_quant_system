@@ -104,7 +104,24 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         gate.set()
         col.join()
         print('3. hours end while waiting: calls %d, done=%r -> %s' % (len(seen), host.cache_done, 'ok' if three else 'FAIL'))
-        ok = one and two and three and not errors
+        # 4. 2026-12-10: today's collection refused stale snapshots and waits for these bars: no waiting
+        host_cls.CACHE_WINDOWS = (('0000', '2400'),)
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 5000}' % today)
+        choice['target'] = today
+        host.cache_done = ''
+        del seen[:]
+        gate, col = collector()
+        th = threading.Thread(target=run_pass, name='keeper-test')
+        th.start()
+        th.join(20)
+        four = (not th.is_alive() and col.is_alive() and host.cache_done == today
+                and seen.count('qmt_download_daily') == 4)
+        gate.set()
+        col.join()
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 5000, "resolved": true}' % today)
+        print('4. today, snapshots refused, step 1 running: done=%s downloads=%d -> %s' % (
+            host.cache_done, seen.count('qmt_download_daily'), 'ok' if four else 'FAIL'))
+        ok = one and two and three and four and not errors
         msgs = [m for m in host.messages if 'collect' in m and 'cache keeper' in m]
         print('   keeper lines:', [m.encode('ascii', 'backslashreplace').decode()[-70:] for m in msgs[-4:]])
         if errors:
@@ -178,11 +195,27 @@ def main():
         before_1535 = host._cache_target(days, '20301028')
         clock['hm'] = '0600'
         morning = host._cache_target(days, '20301029')
+        # 2026-12-10: today's collection refused stale snapshots -> today is cached without its raw table
+        days2 = days + ['20301029']
+        clock['hm'] = '1600'
+        no_note = host._cache_target(days2, '20301029')
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "20301029", "count": 5000}')
+        refused = host._cache_target(days2, '20301029')
+        clock['hm'] = '1520'
+        refused_1520 = host._cache_target(days2, '20301029')
+        clock['hm'] = '1600'
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "20301029", "count": 5000, "resolved": true}')
+        resolved = host._cache_target(days2, '20301029')
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "20301028", "count": 5000}')
+        other_day = host._cache_target(days2, '20301029')
     finally:
         ns['_bj_now'] = real_now
     print('target: before the close table %s, after it %s, at 15:20 %s, next morning %s' % (
         before_file, after_file, before_1535, morning))
+    print('target with stale snapshots refused: none %s, refused %s, refused at 15:20 %s, resolved %s, other day %s' % (
+        no_note, refused, refused_1520, resolved, other_day))
     ok &= (before_file, after_file, before_1535, morning) == ('20301027', '20301028', '20301027', '20301028')
+    ok &= (no_note, refused, refused_1520, resolved, other_day) == ('20301028', '20301029', '20301028', '20301028', '20301028')
     ok &= yields_to_collector(ns, host, host_cls, service, vfs)
     service.call = call
     thread = host.cache_thread

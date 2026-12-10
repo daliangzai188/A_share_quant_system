@@ -1884,6 +1884,7 @@ class QnHost(object):
     CACHE_WINDOWS = (('0500', '0905'), ('1135', '1255'), ('1535', '2300'))
     CACHE_HISTORY_DAYS = 80  # the collector reads ENSURE_DAYS + HISTORY_DAYS open days back
     COLLECTOR_THREAD = 'qn-script-collect_all_data'  # the close pipeline's step 1 (QnProcess thread name)
+    STALE_NOTE = 'data/state/close_snapshot_stale.json'  # written by step 1 when it refuses stale snapshots
 
     def _cache_allowed(self):
         hm = _bj_now().strftime('%H%M')
@@ -1911,16 +1912,29 @@ class QnHost(object):
         self.log('daily cache keeper: collection ended, continuing (waited %.0fs)' % (_htime.time() - t0))
         return True
 
+    def _today_snapshots_refused(self, today):
+        """True while today's close collection refuses stale 15:00 snapshots and waits for QMT's daily bars
+        (data/state/close_snapshot_stale.json for today, not yet marked resolved). 12-10: the quote line
+        lagged (snapshots stuck around 14:30); step 1 refused them and retried every 5 minutes, but this
+        keeper only caches today once step 1 has written today's raw daily table, so the two waited for
+        each other until Tushare's data arrived at 17:50 (on 12-09 the same 5581 downloads took 551 s)."""
+        try:
+            note = _hjson.loads(QN_VFS.get_text(self.STALE_NOTE))
+        except Exception:  # 可以忽略：没有这个文件（或读不了）就是收盘采集没有拒绝快照
+            return False
+        return str(note.get('trade_date', '')) == today and not note.get('resolved')
+
     def _cache_target(self, days, today):
         """The open day whose daily bars the keeper keeps in QMT's cache. 10-28: the keeper only
         cached the previous open day, so day T's bars waited for the 05:00-09:05 window of T+1; QMT
         stopped the strategy at 02:58 (false "illegal IP"), the morning window was lost, and the
         catch-up of T after the 08:53 restart found only 2092 of ~5400 bars of T. Now, once today's
         close pipeline has written today's raw daily table (so the cache cannot change today's
-        result), today's bars are cached the same evening."""
+        result), today's bars are cached the same evening. 12-10: also when today's collection refused
+        stale snapshots, because then it waits for exactly these bars."""
         past = [d for d in days if d < today]
         if (today in days and _bj_now().strftime('%H%M') >= '1535'
-                and QN_VFS.isfile(QN_ROOT + '/data/raw/daily/%s.csv' % today)):
+                and (QN_VFS.isfile(QN_ROOT + '/data/raw/daily/%s.csv' % today) or self._today_snapshots_refused(today))):
             return today
         return past[-1] if past else None
 
@@ -1945,7 +1959,11 @@ class QnHost(object):
         target = self._cache_target(days, today)
         if target is None or self.cache_done == target:
             return
-        yielding = target == today  # only today's bars wait for the close pipeline's collection
+        # only today's bars wait for the close pipeline's collection, and not when that collection
+        # refused stale snapshots: then it retries every 5 minutes waiting for these very bars
+        yielding = target == today and not self._today_snapshots_refused(today)
+        if target == today and not yielding:
+            self.log('daily cache keeper: today\'s close collection refused stale snapshots; downloading %s now' % today)
         if yielding and not self._yield_to_collector():
             return
         start = days[max(0, days.index(target) - self.CACHE_HISTORY_DAYS)]
