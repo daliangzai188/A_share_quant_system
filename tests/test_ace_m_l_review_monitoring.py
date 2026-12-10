@@ -65,7 +65,7 @@ def test_new_frozen_settings_replace_old_blocks_without_mutating_config():
     settings = load_warning_settings(config)
     frozen = config["strategy_warnings"]["ace_m_l"]
     assert settings.framework == FRAMEWORK_ACE_M_L
-    for name in ("middle", "final", "reference", "m_early", "l_early", "signal_gap_days", "relative_days"):
+    for name in ("middle", "final", "reference", "m_early", "l_early", "m_solo_early", "signal_gap_days", "relative_days"):
         assert getattr(settings, name) == frozen[name], name
     assert config == before
 
@@ -79,10 +79,10 @@ def test_new_framework_rejects_missing_or_empty_frozen_block(missing):
 
 
 @pytest.mark.parametrize("path", [
-    "middle", "final", "reference", "m_early", "l_early", "signal_gap_days", "relative_days",
+    "middle", "final", "reference", "m_early", "l_early", "m_solo_early", "signal_gap_days", "relative_days",
     "middle.L", "middle.M", "middle.combo_drawdown", "final.combo_drawdown",
     "reference.middle_L", "reference.relative_history",
-    "m_early.worst_window_return", "l_early.worst_window_return",
+    "m_early.worst_window_return", "l_early.worst_window_return", "m_solo_early.worst_window_return",
 ])
 def test_incomplete_new_frozen_block_cannot_silently_inherit_old_lines(path):
     config = _config()

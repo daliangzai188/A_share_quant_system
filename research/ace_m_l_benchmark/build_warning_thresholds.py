@@ -14,6 +14,8 @@ Tushare 名称变更记录（判断当时是不是 ST），用 --l-cache、--nam
 - A/C/E 各腿单独按规则（每笔扣 0.2%）最近 12 个月收益：以每一笔为终点逐个算，取最差（终极线）和 5% 分位（E 的中级线）；
 - M、L：组合回放里按规则最近 12 个月收益的最低值（中级线固定为 0：转负即中级）；
 - 早期提醒：M、L 按规则最长连亏笔数、最近 10 笔逐笔连乘的最差值；
+- M 单独按规则（2026-12-10 加）：不管 ACE、L 占不占用、按 M 自己的规则单独走（src.strategy_warnings.m_solo_trades），
+  同样取最长连亏笔数和最近 10 笔逐笔连乘的最差值（strategy_warnings.ace_m_l.m_solo_early）；
 - 组合（按成本记账）历史最深回撤（中级线）；影子账（A/C/E，不停手）历史最深回撤（终极线）；
 - 组合最近 12 个月比只用 ACE 落后的最长连续交易日数（参考）；信号断流：2020-04-21 以后最长连续没有任何信号的行动日数；
 - 新框架另核对：生产算出的方案甲停手日与研究回放输入（--research-inputs，可选）逐日对照。
@@ -175,7 +177,7 @@ def compute(args, root: Path, tmp: Path) -> dict:
     from src.equity_curve_stop import allowed_flags, load_settings
     from src.strategy_m import m_sort_for_config
     from src.strategy_m_reference import MReference
-    from src.strategy_warnings import _cached_m_inputs, _l_replay_inputs, leg_trades, load_warning_settings
+    from src.strategy_warnings import _cached_m_inputs, _l_replay_inputs, leg_trades, load_warning_settings, m_solo_trades
     from src.utils.config import load_json_config
 
     config = load_json_config(root / "config" / "config.json")
@@ -226,6 +228,9 @@ def compute(args, root: Path, tmp: Path) -> dict:
                                   "p05_12m": pct(series, 0.05),
                                   "negative_share": (sum(1 for _d, v in series if v < 0) / len(series)) if series else None,
                                   "early": early_stats(rows)}
+    solo = m_solo_trades(days, candidates, outcome, commission_rate=fees["commission_rate"],
+                         transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"])
+    out["m_solo"] = dict(early_stats(solo), last_trade=solo[-1] if solo else None)
     out["combo_drawdown"] = deepest_drawdown(live)
     out["shadow_drawdown"] = deepest_drawdown(nav[[str(d) >= START for d in nav.index]])
     out["longest_behind_ace_only"] = longest_behind(live, ace_only)

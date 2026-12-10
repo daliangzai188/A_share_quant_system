@@ -14,6 +14,9 @@ config/config.json 的 strategy_warnings，由2019-12-02~2026-11-10的回放算�
 也在这里算：不管停不停手，规则连续多少个行动日没有选出一只股票。
 M早期提醒（初级，2026-11-24用户要求，src.review_triggers.m_early_triggers）也在这里算：ACE+M回放里M
 按规则连亏超过上线前最长、或最近10笔连乘低于上线前最差（strategy_warnings.m_early），只推送，不影响交易。
+M单独按规则（初级，2026-12-10用户同意，src.review_triggers.m_solo_early_triggers）：新框架里M只在ACE空闲时开，
+组合回放里的M常常几个月一笔不开，上面的M早期提醒跟着停住、看不到M信号本身变差；这里另按M自己的规则单独走一遍
+（不管ACE、L占不占用），同样两条线（strategy_warnings.ace_m_l.m_solo_early），只推送，不影响交易、不改M规则。
 """
 from __future__ import annotations
 
@@ -40,8 +43,10 @@ from src.review_triggers import (
     ReviewTrigger,
     l_early_triggers,
     m_early_triggers,
+    m_solo_early_triggers,
     signal_drought_triggers,
 )
+from src.trading_fees import stamp_tax_rate_for_date
 
 TIER_MIDDLE = 2
 TIER_FINAL = 3
@@ -51,7 +56,8 @@ SCOPE_NAMES = {"A": "A腿", "C": "C腿", "E": "E腿", "M": "M", "L": "L", "ALL":
 COMBO_NAMES = {FRAMEWORK_ACE_M: "ACE+M", FRAMEWORK_ACE_M_L: "ACE+M+L"}
 # ACE+M+L 新框架（2026-11-26）的阈值放在 strategy_warnings.ace_m_l，按新框架的生产回放算出后冻结（换版时重算）；
 # 这几项覆盖上一层的同名项。新框架打开而这一段没配置时三级警告报“没算成”，不拿现行框架的阈值凑合。
-FRAMEWORK_OVERRIDE_KEYS = ("middle", "final", "reference", "m_early", "l_early", "signal_gap_days", "relative_days",
+FRAMEWORK_OVERRIDE_KEYS = ("middle", "final", "reference", "m_early", "l_early", "m_solo_early", "signal_gap_days",
+                           "relative_days",
                            "replay_start")
 FRAMEWORK_REQUIRED_FIELDS = {
     "middle": ("E", "M", "L", "combo_drawdown"),
@@ -59,6 +65,7 @@ FRAMEWORK_REQUIRED_FIELDS = {
     "reference": ("middle_E", "middle_M", "middle_L", "relative_history"),
     "m_early": ("window_trades", "max_loss_streak", "worst_window_return"),
     "l_early": ("window_trades", "max_loss_streak", "worst_window_return"),
+    "m_solo_early": ("window_trades", "max_loss_streak", "worst_window_return"),
 }
 MIDDLE_CATEGORY = "中级·策略复核"
 FINAL_CATEGORY = "终极·建议停止交易"
@@ -83,6 +90,7 @@ class WarningSettings:
     reference: Mapping[str, Any] = field(default_factory=dict)
     m_early: Mapping[str, Any] = field(default_factory=dict)
     l_early: Mapping[str, Any] = field(default_factory=dict)
+    m_solo_early: Mapping[str, Any] = field(default_factory=dict)
     framework: str = FRAMEWORK_ACE_M
 
 
@@ -127,6 +135,7 @@ def load_warning_settings(config: Mapping[str, Any]) -> WarningSettings:
         reference=dict(section.get("reference", {}) or {}),
         m_early=dict(section.get("m_early", {}) or {}),
         l_early=dict(section.get("l_early", {}) or {}),
+        m_solo_early=dict(section.get("m_solo_early", {}) or {}),
         framework=framework,
     )
 
@@ -210,6 +219,42 @@ def m_recent_stats(trades: Sequence[tuple[str, float]], early: Mapping[str, Any]
     if replay:
         result["replay"] = replay
     return result
+
+
+def m_solo_trades(
+    days: Sequence[str],
+    m_candidates: Mapping[str, Sequence[str]],
+    m_outcome: Callable[[str, str], Any],
+    *,
+    commission_rate: float,
+    transfer_rate: float,
+    stamp_schedule: Sequence[Mapping[str, Any]] | None = None,
+) -> list[tuple[str, float]]:
+    """M单独按规则的逐笔（买入日, 净收益）：不管ACE、L占不占用，同一时间最多1只；有候选的日子按排名取第一只
+    买得进的（与组合回放里M的选法相同），买入后到卖出日（含）不开新仓。
+
+    收益=m_outcome的个股收益（开盘买、第一个收盘没跌停的日子收盘卖，买卖各含滑点）再扣佣金、过户费和卖出日的
+    印花税；按比例扣、不计最低佣金（与本金无关）。
+    """
+
+    rows: list[tuple[str, float]] = []
+    held_until = ""
+    for day in days:
+        day = str(day)
+        if held_until and day <= held_until:
+            continue
+        for code in m_candidates.get(day, []) or []:
+            result = m_outcome(str(code), day)
+            if result is None:
+                continue
+            exit_date, _entry, stock_return = result
+            buy_cost = 1.0 + commission_rate + transfer_rate
+            sell = (1.0 + float(stock_return)) * (
+                1.0 - commission_rate - transfer_rate - stamp_tax_rate_for_date(str(exit_date), stamp_schedule))
+            rows.append((day, sell / buy_cost - 1.0))
+            held_until = str(exit_date)
+            break
+    return rows
 
 
 def drawdown(series: pd.Series) -> dict[str, Any]:
@@ -591,9 +636,16 @@ def run_strategy_warnings(
         live_equity, live_trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_equity, _ace_trades = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False,
                                            ace_halted_weight=0.0, **fees)
+    solo = None
+    if settings.m_solo_early:   # 在save()之前算，单独走M用到的买卖结果也进缓存
+        solo = m_recent_stats(m_solo_trades(days, candidates, outcome, commission_rate=fees["commission_rate"],
+                                            transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"]),
+                              settings.m_solo_early, "M单独")
     save()
     metrics = compute_metrics(shadow, health, live_equity, ace_equity, live_trades, settings)
     metrics["signals"] = dict(signal_activity(shadow["legs"], candidates, days, l_picks), line=settings.signal_gap_days)
+    if solo is not None:
+        metrics["m_solo_recent"] = solo
     metrics["replay"] = {
         "start": days[0] if days else "", "end": days[-1] if days else "",
         "ace_m_multiple": float(live_equity.iloc[-1] / live_equity.iloc[0]) if len(live_equity) else None,
@@ -604,7 +656,8 @@ def run_strategy_warnings(
     if l_picks is not None:
         metrics["replay"]["l_trades"] = int((live_trades["family"] == L_LEG).sum()) if len(live_trades) else 0
     triggers = warning_triggers(metrics, settings) + signal_drought_triggers(
-        metrics["signals"], line=settings.signal_gap_days) + m_early_triggers(metrics.get("m_recent"))
+        metrics["signals"], line=settings.signal_gap_days) + m_early_triggers(metrics.get("m_recent")) + (
+        m_solo_early_triggers(metrics.get("m_solo_recent")))
     if l_picks is not None:
         triggers += l_early_triggers(metrics.get("l_recent"))
     return triggers, metrics

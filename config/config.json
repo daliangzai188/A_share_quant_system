@@ -157,7 +157,7 @@
       "worst_window_return": -0.362
     },
     "ace_m_l": {
-      "note": "ACE+M+L新框架（portfolio_framework=ace_m_l）的冻结阈值，覆盖上一层同名项；现行框架不读这一段。由 research/ace_m_l_benchmark/build_warning_thresholds.py 用 ~/A_System_golden_data/20261110 算出（2019-12-02~2026-11-10，ACE 356笔、L 717笔、M 83笔；同一脚本复算现行框架10项阈值全部一致）。E、A、C、影子账、组合回撤、早期提醒、信号断流按现行方法；M、L中级线和落后天数是新框架重新定的线（现行的线在新框架历史回放里会反复触发），2026-11-26用户让Claude按最合理的定：按建议值。换版时重算。",
+      "note": "ACE+M+L新框架（portfolio_framework=ace_m_l）的冻结阈值，覆盖上一层同名项；现行框架不读这一段。由 research/ace_m_l_benchmark/build_warning_thresholds.py 用 ~/A_System_golden_data/20261110 算出（2019-12-02~2026-11-10，ACE 356笔、L 717笔、M 83笔；同一脚本复算现行框架10项阈值全部一致）。E、A、C、影子账、组合回撤、早期提醒、信号断流按现行方法；M、L中级线和落后天数是新框架重新定的线（现行的线在新框架历史回放里会反复触发），2026-11-26用户让Claude按最合理的定：按建议值。m_solo_early（2026-12-10用户同意加，初级、只推送）：M按自己的规则单独走（不管ACE、L占不占用）的早期提醒，新框架里M只在ACE空闲时开、组合内的M早期提醒常几个月停住；同一脚本同一份冻结数据算出M单独182笔、最长连亏5笔、最近10笔最差-42.18%（2021-05-14），按现行方法取历史极值。换版时重算。",
       "signal_gap_days": 8,
       "relative_days": 43,
       "middle": {
@@ -188,11 +188,16 @@
         "window_trades": 10,
         "max_loss_streak": 8,
         "worst_window_return": -0.585
+      },
+      "m_solo_early": {
+        "window_trades": 10,
+        "max_loss_streak": 5,
+        "worst_window_return": -0.422
       }
     }
   },
   "review_triggers": {
-    "file_role": "临时复核触发检查（src/review_triggers.py，收盘流水线⑬每个交易日一次）：影子账3/6个月失败线、正常行情连续不赚钱、因子健康、实盘账户连续亏损、实盘与正式规则逐笔对账（ace_m_start_date起按ACE+M口径：停手日ACE小仓照常对照，M对照当晚重算的候选单，D在停手日/账户里有M/M当天有候选时不得开仓；之前按停手过滤后的规则）、M实盘滑点（最近m_slippage_trades笔已平仓M的平均双边滑点超过m_slippage_limit_pct%，与逐笔对账同在QMT外检查）、A/C/E实盘滑点（alignment_start_date起最近ace_slippage_trades笔已平仓A/C/E的平均双边滑点超过ace_slippage_limit_pct%；回放里双边1.2%时只用ACE的样本外月均少一半、约2.2%时不再赚钱）、研究池覆盖率（信号日研究池涨停股不到全市场涨停数的pool_coverage_min_ratio，全市场不足pool_coverage_min_limit_up只不判断；2020年封单金额放大1000倍时为0~3%，此后最低32%）、信号断流（在strategy_warnings里算，见signal_gap_days）、M早期提醒（在strategy_warnings里算，见m_early）、检查本身是否算成；命中即单独推送“请发起甲·临时复核”，持续中每remind_every_open_days个交易日重复，全部解除推送一次；推送失败下个交易日重发。阈值沿用equity_curve_stop.weekly_report与factor_health。",
+    "file_role": "临时复核触发检查（src/review_triggers.py，收盘流水线⑬每个交易日一次）：影子账3/6个月失败线、正常行情连续不赚钱、因子健康、实盘账户连续亏损、实盘与正式规则逐笔对账（ace_m_start_date起按ACE+M口径：停手日ACE小仓照常对照，M对照当晚重算的候选单，D在停手日/账户里有M/M当天有候选时不得开仓；之前按停手过滤后的规则）、M实盘滑点（最近m_slippage_trades笔已平仓M的平均双边滑点超过m_slippage_limit_pct%，与逐笔对账同在QMT外检查）、A/C/E实盘滑点（alignment_start_date起最近ace_slippage_trades笔已平仓A/C/E的平均双边滑点超过ace_slippage_limit_pct%；回放里双边1.2%时只用ACE的样本外月均少一半、约2.2%时不再赚钱）、研究池覆盖率（信号日研究池涨停股不到全市场涨停数的pool_coverage_min_ratio，全市场不足pool_coverage_min_limit_up只不判断；2020年封单金额放大1000倍时为0~3%，此后最低32%）、信号断流（在strategy_warnings里算，见signal_gap_days）、M早期提醒（在strategy_warnings里算，见m_early）、M单独按规则早期提醒（同上，见strategy_warnings.ace_m_l.m_solo_early）、检查本身是否算成；命中即单独推送“请发起甲·临时复核”，持续中每remind_every_open_days个交易日重复，全部解除推送一次；推送失败下个交易日重发。阈值沿用equity_curve_stop.weekly_report与factor_health。",
     "enabled": true,
     "alignment_start_date": "20260921",
     "ace_m_start_date": "20261113",

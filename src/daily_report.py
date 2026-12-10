@@ -345,13 +345,15 @@ def value_lines(values: Mapping[str, Any]) -> list[str]:
             parts.append("近12个月比只用ACE%s" % _pct(relative))
         if parts:
             lines.append("组合（按规则）：" + "；".join(parts))
-        for leg, key in (("M", "m_recent"), (L_LEG, "l_recent")):
+        # M单独（2026-12-10）：按M规则单独走，不管ACE、L占不占用；组合里M很少开时也看得到M信号本身
+        for label, key in (("M近况（按规则）", "m_recent"), ("M单独近况（按M规则单独走，不管ACE、L占不占用）", "m_solo_recent"),
+                           ("%s近况（按规则）" % L_LEG, "l_recent")):
             recent = warnings.get(key)
             if recent:
                 window = int(recent.get("window_trades", 10))
                 value = recent.get("window_return")
-                lines.append("%s近况（按规则）：连亏%d笔（上线前最长%d笔，超过就提醒）；最近%d笔%s（上线前最差%s，低于就提醒）" % (
-                    leg, int(recent.get("streak", 0) or 0), int(recent.get("max_loss_streak", 0) or 0), window,
+                lines.append("%s：连亏%d笔（上线前最长%d笔，超过就提醒）；最近%d笔%s（上线前最差%s，低于就提醒）" % (
+                    label, int(recent.get("streak", 0) or 0), int(recent.get("max_loss_streak", 0) or 0), window,
                     "不足%d笔" % window if value is None else _pct(value),
                     _pct(float(recent.get("worst_window_return", -1.0)))))
 

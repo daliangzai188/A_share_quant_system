@@ -157,6 +157,11 @@
         "window_trades": "number",
         "max_loss_streak": "number",
         "worst_window_return": "number"
+      },
+      "m_solo_early": {
+        "window_trades": "number",
+        "max_loss_streak": "number",
+        "worst_window_return": "number"
       }
     }
   },

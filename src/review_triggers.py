@@ -864,34 +864,48 @@ def l_early_triggers(recent: Mapping[str, Any] | None) -> list[ReviewTrigger]:
     return leg_early_triggers(recent, L_LEG)
 
 
-def leg_early_triggers(recent: Mapping[str, Any] | None, leg: str) -> list[ReviewTrigger]:
+def m_solo_early_triggers(recent: Mapping[str, Any] | None) -> list[ReviewTrigger]:
+    """M单独按规则的早期提醒（2026-12-10用户同意，初级，只推送）：新框架里M只在ACE空闲时开，组合回放里的M常常
+    几个月不开、上面的M早期提醒跟着停住；这里按M自己的规则单独走（不管ACE、L占不占用），连亏超过上线前最长、
+    或最近N笔连乘低于上线前最差就提醒。键是m_solo_early:*，和组合内M的m_early:*分开登记复核。"""
+
+    return leg_early_triggers(recent, M_LEG, prefix="m_solo_early",
+                              subject="M单独按规则（不管ACE、L占不占用，候选里第一只买得进的就买）",
+                              tail="组合里M只在ACE空闲时开，这条看的是M信号本身；先查数据和行情，再看M本身；"
+                                   "M规则年中不调，留还是撤在年度复核决定")
+
+
+def leg_early_triggers(recent: Mapping[str, Any] | None, leg: str, *, prefix: str = "", subject: str = "",
+                       tail: str = "") -> list[ReviewTrigger]:
     """M、L早期提醒（M 2026-11-24用户要求；L 2026-11-26随ACE+M+L），初级，只推送：按规则回放走出上线前的历史范围。
 
     M的两条线取2019-12-02~2026-11-10回放里M的历史极值（连亏最长5笔、最近10笔连乘最差-36.16%），
     上线前一次都没触发过；比“最近12个月转负”（中级）早得多。只提醒去查执行、数据、行情和策略本身，
     不改规则、不影响交易，去留仍在年度复核决定。recent["replay"]是回放名称（缺省ACE+M）。
+    prefix、subject、tail给“M单独按规则”用（键名前缀、主语、结尾的处理说明），缺省是组合回放里的写法。
     """
 
     if not recent:
         return []
     found: list[ReviewTrigger] = []
     replay = str(recent.get("replay") or "ACE+M")
-    prefix = "%s_early" % leg.lower()
-    tail = "先查执行、数据和行情，再看%s本身；%s规则年中不调，留还是撤在年度复核决定" % (leg, leg)
+    prefix = prefix or "%s_early" % leg.lower()
+    subject = subject or "%s按规则（%s回放）" % (leg, replay)
+    tail = tail or "先查执行、数据和行情，再看%s本身；%s规则年中不调，留还是撤在年度复核决定" % (leg, leg)
     streak, line = int(recent.get("streak", 0) or 0), int(recent.get("max_loss_streak", 0) or 0)
     if line > 0 and streak > line:
         found.append(ReviewTrigger(
             "%s:streak" % prefix, leg,
-            "%s按规则（%s回放）已连续亏损%d笔（%s起，最近一笔%s），超过上线前历史最长%d笔：%s" % (
-                leg, replay, streak, recent.get("streak_from") or "无", recent.get("as_of") or "无", line, tail),
+            "%s已连续亏损%d笔（%s起，最近一笔%s），超过上线前历史最长%d笔：%s" % (
+                subject, streak, recent.get("streak_from") or "无", recent.get("as_of") or "无", line, tail),
         ))
     value = recent.get("window_return")
     worst = recent.get("worst_window_return")
     if value is not None and worst is not None and float(value) < float(worst):
         found.append(ReviewTrigger(
             "%s:window" % prefix, leg,
-            "%s按规则（%s回放）最近%d笔连乘%+.1f%%（%s~%s买入），低于上线前历史最差%+.1f%%：%s" % (
-                leg, replay, int(recent.get("window_trades", 10)), float(value) * 100,
+            "%s最近%d笔连乘%+.1f%%（%s~%s买入），低于上线前历史最差%+.1f%%：%s" % (
+                subject, int(recent.get("window_trades", 10)), float(value) * 100,
                 recent.get("window_from") or "无", recent.get("as_of") or "无", float(worst) * 100, tail),
         ))
     return found
