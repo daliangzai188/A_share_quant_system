@@ -354,8 +354,50 @@ def test_scheduling_failure_never_stops_other_duties_and_still_alerts(monkeypatc
         assert runner["l_error"] == "OSError: 磁盘满" and len(pushed) == 1   # 还没到 23:00，不提醒
 
 
+def test_external_checks_failure_never_stops_other_duties_and_alerts_once_late(monkeypatch):
+    """启动 QMT 外策略检查出错（2026-12-10起）：不抛出、同一个错误只记一次；22:30 以后当天没完成才补推日报没生成，只推一次。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        monkeypatch.setattr(F, "CHECKS_DIR", Path(tmp))
+        logged, pushed = [], []
+        monkeypatch.setattr(F, "log", logged.append)
+        push = lambda title, body, alert: pushed.append((title, body, alert)) or True
+
+        def broken(mode, runner):
+            raise OSError("磁盘满")
+
+        monkeypatch.setattr(F, "maybe_run_checks", broken)
+        runner = {}
+        at = lambda h, m: dt.datetime(2026, 11, 26, h, m, tzinfo=BJ)
+        for _ in range(3):
+            F.run_checks_safely("live", runner, now=at(19, 0), days=DAYS, push=push)
+        failures = [line for line in logged if "scheduling failed" in line]
+        assert len(failures) == 1 and "磁盘满" in failures[0] and not pushed       # 还没到 22:30，不提醒
+        for _ in range(3):
+            F.run_checks_safely("live", runner, now=at(22, 31), days=DAYS, push=push)
+        assert len(pushed) == 1 and pushed[0][0] == "⚠️ 今天的方案甲策略日报没有生成" and pushed[0][2]
+        assert "OSError: 磁盘满" in pushed[0][1] and (Path(tmp) / "failed_20261126.json").is_file()
+        runner.pop("checks_alert_tried")
+        F.run_checks_safely("live", runner, now=at(22, 50), days=DAYS, push=push)
+        assert len(pushed) == 1                                                  # 有标记，一天只推一次
+
+        runner, pushed[:] = {}, []
+        (Path(tmp) / "failed_20261126.json").unlink()
+        (Path(tmp) / "done_20261126.json").write_text("{}", encoding="utf-8")
+        F.run_checks_safely("live", runner, now=at(22, 40), days=DAYS, push=push)
+        assert not pushed                                                        # 当天检查已完成，不提醒
+        F.run_checks_safely("shadow", {}, now=dt.datetime(2026, 11, 27, 22, 40, tzinfo=BJ), days=DAYS, push=push)
+        assert not pushed                                                        # 影子模式不提醒
+
+        monkeypatch.setattr(F, "maybe_run_checks", lambda mode, runner: None)
+        runner = {"checks_error": "OSError: 磁盘满"}
+        F.run_checks_safely("live", runner, now=at(22, 40), days=DAYS, push=push)
+        assert "checks_error" not in runner                                      # 恢复正常后清掉
+
+
 def test_main_loop_uses_the_guarded_schedulers():
     source = PATH.read_text(encoding="utf-8")
+    assert "run_checks_safely(args.mode, runner)" in source
+    assert "            maybe_run_checks(args.mode, runner)" not in source
     assert "run_l_signal_safely(args.mode, runner)" in source
     assert "run_close_reference_safely(args.mode, runner)" in source
     assert "            maybe_run_l_signal(args.mode, runner)" not in source

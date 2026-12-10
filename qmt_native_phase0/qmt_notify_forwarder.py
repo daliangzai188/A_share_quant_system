@@ -760,6 +760,38 @@ def run_l_signal_safely(mode: str, runner: dict, now: dt.datetime | None = None,
                     push)
 
 
+def alert_checks_not_run(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
+                         push=None) -> None:
+    """启动 QMT 外策略检查这一步出错时补的提醒：交易日 22:30 以后当天检查还没完成，推一次“今天的方案甲策略日报没有生成”。
+    和外部检查自己出错时推的是同一条、同一个标记（failed_日期.json），一天只推一次；推送失败 10 分钟后再试。"""
+    now = now or dt.datetime.now(BJ)
+    day = now.strftime('%Y%m%d')
+    if mode != 'live' or now.strftime('%H%M') < '2230' or day not in (days if days is not None else open_dates()):
+        return
+    flag = CHECKS_DIR / ('failed_%s.json' % day)
+    if (CHECKS_DIR / ('done_%s.json' % day)).is_file() or flag.is_file():
+        return
+    if time.time() - runner.get('checks_alert_tried', 0) < L_PUSH_RETRY_SECONDS:
+        return
+    runner['checks_alert_tried'] = time.time()
+    body = ('推送转发程序启动QMT外的策略检查时出错（%s），今天的检查没有跑。次日停手判定不受影响。'
+            '请在Claude发送：甲·临时复核（先修好这项检查）。' % runner.get('checks_error', '原因见转发程序日志'))
+    if (push or l_push)('⚠️ 今天的方案甲策略日报没有生成', body, True):    # 和 L 提醒同一个分组（A股实盘，时效性提醒）
+        CHECKS_DIR.mkdir(parents=True, exist_ok=True)
+        flag.write_text('{}', encoding='utf-8')
+        log('external checks not-run alert pushed for %s' % day)
+
+
+def run_checks_safely(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
+                      push=None) -> None:
+    """启动 QMT 外策略检查（18:40~23:00）出错不拖垮其他功能（2026-12-10 起，和收盘参考取数、L 计划同样处理）；
+    出错时当天日报生不成，22:30 以后补推“今天的方案甲策略日报没有生成”，不会悄悄没有日报。"""
+    if run_duty_safely(runner, 'checks_error', 'external checks', maybe_run_checks, mode, runner):
+        return
+    run_duty_safely(runner, 'checks_alert_error', 'external checks alert', alert_checks_not_run, mode, runner, now,
+                    days, push)
+
+
 def alive_pattern(strategy: str) -> re.Pattern:
     """A status line of the live copy: printed by QMT's strategy thread every 20 s."""
     return re.compile(re.escape(strategy.encode('ascii')) + rb'[^\n]*\[A_SYSTEM\] \d\d:\d\d:\d\d status: ')
@@ -1057,7 +1089,7 @@ def main() -> None:
                         marker.stat().st_mtime if marker.is_file() else None)
         save_state(state)
         if not args.once:
-            maybe_run_checks(args.mode, runner)
+            run_checks_safely(args.mode, runner)
             run_l_signal_safely(args.mode, runner)
             run_close_reference_safely(args.mode, runner)
         if time.time() - beat > 600:
