@@ -68,8 +68,8 @@
 |---|---|
 | `src/close_data_check.py` | 核对标准、门禁、参考数据编码（QMT 和 QMT 外共用，兼容 Python 3.6） |
 | `src/daemon/close_check.py` | 守护进程的核对线程、自动重算、推送 |
-| `scripts/build_close_reference.py` | 虚拟机上取 Tushare 参考数据并发布（推送转发程序调起；`--no-registry` 只生成文件） |
-| `qmt_native_phase0/qmt_notify_forwarder.py` | 定时调起上面的脚本 |
+| `scripts/build_close_reference.py` | 虚拟机上取 Tushare 参考数据并发布（推送转发程序调起；排查用的 `--no-registry` 只留档到 `reports/close_reference/no_registry/`，不写注册表，也不影响正式发布） |
+| `qmt_native_phase0/qmt_notify_forwarder.py` | 定时调起上面的脚本（调度出错只记日志，不拖垮推送转发等其他功能） |
 | `data/reference/close_reference.json` | QMT 收到的参考数据（不进 git） |
 | `data/state/close_data_check.json` | 每个信号日的核对结果（保留 15 天） |
 | `data/state/close_data_repair.json` | 最近一次重算改了什么 |

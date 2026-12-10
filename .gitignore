@@ -112,6 +112,8 @@ qmt_native_phase0/rollback/
 # （publish_to_a_system.sh 会 git add qmt_native_phase0，phase-0导出的84MB行情tick不能被带进公开仓库）
 qmt_native_phase0/out*/
 reports/qmt_native/
+# 收盘数据核对（2026-12-10）：虚拟机每天从 Tushare 取的参考数据和发布记录，运行产物，只同步不进git
+reports/close_reference/
 
 # 行情数据不进 git（2026-11-14 项目优化第5步）：data/ 下只跟踪随代码发布的参考表和模型表；
 # 行情、加工结果、研究底座、备份清单、运行状态都只在本机（Mac 和虚拟机由 Syncthing 双向同步，换机见

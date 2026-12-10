@@ -6,6 +6,8 @@ QMT 里的 Python 不能联网，QMT 原生版的日线和涨停池全靠 QMT �
 写进注册表 HKCU\\Software\\A_System\\QmtNative 的 CloseRef（QMT 宿主每分钟看一次 CloseRefAt，变了就读进来）。
 
 不碰 data/raw（那是 18:40 以后外部检查采集的事），只写注册表和 reports/close_reference/ 下的留档。
+排查用的 --no-registry 只把取数结果留档到 reports/close_reference/no_registry/，不写注册表，也不碰正式的
+发布记录（2026-12-10 起；以前写同一个目录，手动连跑两次会留下“已发布”记录，之后转发程序以为发过了就不写注册表）。
 
 退出码：0 已发布（或和已发布的完全相同）；3 Tushare 还没出全或前后两次不一样（稍后再试）；1 出错。
 """
@@ -32,6 +34,7 @@ from src.close_data_check import (  # noqa: E402
 from src.utils.time_utils import now_beijing  # noqa: E402
 
 OUTPUT_DIR = PROJECT_ROOT / "reports" / "close_reference"
+NO_REGISTRY_DIR = OUTPUT_DIR / "no_registry"   # --no-registry 的留档，和正式发布记录分开
 REGISTRY_KEY = r"Software\A_System\QmtNative"
 EXIT_DONE, EXIT_ERROR, EXIT_NOT_READY = 0, 1, 3
 MIN_DAILY_ROWS = 4000
@@ -167,7 +170,8 @@ def run(signal_date: str, *, source, settings: dict, limit_fields: str | None, d
 def main() -> int:
     parser = argparse.ArgumentParser(description="收盘后从 Tushare 取核对用的参考数据，写进注册表给 QMT")
     parser.add_argument("--signal-date", required=True)
-    parser.add_argument("--no-registry", action="store_true", help="只取数和留档，不写注册表（排查用）")
+    parser.add_argument("--no-registry", action="store_true",
+                        help="只取数并留档到 reports/close_reference/no_registry/，不写注册表、不影响正式发布（排查用）")
     args = parser.parse_args()
     config_path = PROJECT_ROOT / "config" / "config.json"
     try:
@@ -179,7 +183,7 @@ def main() -> int:
         writer = (lambda value, stamp: None) if args.no_registry else write_registry
         return run(args.signal_date, source=source, settings=settings,
                    limit_fields=(config.get("collection") or {}).get("limit_list_fields"), days=open_days(),
-                   registry_writer=writer)
+                   registry_writer=writer, output_dir=NO_REGISTRY_DIR if args.no_registry else OUTPUT_DIR)
     except Exception as exc:  # noqa: BLE001 - 转发程序按退出码重试，这里把原因打进日志
         print("取参考数据出错：%s: %s" % (type(exc).__name__, exc))
         return EXIT_ERROR

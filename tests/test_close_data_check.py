@@ -407,6 +407,33 @@ def test_reference_script_publishes_after_two_identical_fetches(tmp_path):
     assert run(FakeSource(daily=daily, limits={PREV: [], S: LIMITS[S]})) == B.EXIT_NOT_READY
 
 
+def test_no_registry_run_never_blocks_formal_publish(tmp_path, monkeypatch):
+    """排查用的 --no-registry 连跑两次以后，转发程序正式跑仍要写注册表（以前会被误记成“已发布”而不写）。"""
+    import src.data_source as data_source
+    from scripts import build_close_reference as B
+
+    daily = daily_rows()
+    for i, row in enumerate(daily):
+        if i not in (1, 2, 3):
+            row["close"] = 10.5
+    monkeypatch.setattr(data_source, "TushareDataSource", lambda _path: FakeSource(daily=daily))
+    monkeypatch.setattr(B, "OUTPUT_DIR", tmp_path)
+    monkeypatch.setattr(B, "NO_REGISTRY_DIR", tmp_path / "no_registry")
+    monkeypatch.setattr(B, "open_days", lambda: [PREV, S])
+    monkeypatch.setattr(B, "settings_from_config", lambda _c: dict(C.settings_from_config(ON), reference_days=2))
+    written = []
+    monkeypatch.setattr(B, "write_registry", lambda value, stamp: written.append(value))
+    main = lambda *extra: (monkeypatch.setattr("sys.argv", ["build_close_reference.py", "--signal-date", S, *extra]),
+                           B.main())[1]
+    assert main("--no-registry") == B.EXIT_NOT_READY
+    assert main("--no-registry") == B.EXIT_DONE and not written           # 排查跑只留档
+    assert (tmp_path / "no_registry" / ("published_%s.json" % S)).is_file()
+    assert not list(tmp_path.glob("*.json"))                              # 正式目录没有任何记录
+    assert main() == B.EXIT_NOT_READY and not written                     # 正式跑照常两次相同才发布
+    assert main() == B.EXIT_DONE and len(written) == 1
+    assert (tmp_path / ("published_%s.json" % S)).is_file()
+
+
 FORWARDER = Path(__file__).resolve().parents[1] / "qmt_native_phase0" / "qmt_notify_forwarder.py"
 _spec = importlib.util.spec_from_file_location("qmt_notify_forwarder_close_ref_test", FORWARDER)
 F = importlib.util.module_from_spec(_spec)

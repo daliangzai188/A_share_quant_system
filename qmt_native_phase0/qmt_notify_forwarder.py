@@ -723,17 +723,41 @@ def maybe_run_close_reference(mode: str, runner: dict, now: dt.datetime | None =
     log('close reference started for %s' % sig)
 
 
-def run_close_reference_safely(mode: str, runner: dict, **kwargs) -> None:
-    """收盘数据核对的取数调度出任何错只记日志（同一个错误只记一次），不拖垮状态保存、推送转发、日志复制等其他功能。
-    取不到参考数据时 QMT 里按规则 ACE、M 不开新仓并推送，不会悄悄放行。"""
+def run_duty_safely(runner: dict, error_key: str, label: str, duty, *args, **kwargs) -> bool:
+    """跑一项定时调度；出任何错只记日志（同一个错误只记一次，恢复正常后清掉），不拖垮状态保存、推送转发、
+    日志复制等其他功能。返回这次有没有正常跑完。"""
     try:
-        maybe_run_close_reference(mode, runner, **kwargs)
-        runner.pop('ref_error', None)
+        duty(*args, **kwargs)
+        runner.pop(error_key, None)
+        return True
     except Exception as exc:  # noqa: BLE001
         text = '%s: %s' % (type(exc).__name__, exc)
-        if runner.get('ref_error') != text:
-            runner['ref_error'] = text
-            log('close reference scheduling failed, other forwarder duties continue: %s' % text)
+        if runner.get(error_key) != text:
+            runner[error_key] = text
+            log('%s scheduling failed, other forwarder duties continue: %s' % (label, text))
+        return False
+
+
+def run_close_reference_safely(mode: str, runner: dict, **kwargs) -> None:
+    """收盘数据核对的取数调度出错不拖垮其他功能。取不到参考数据时 QMT 里按规则 ACE、M 不开新仓并推送，不会悄悄放行。"""
+    run_duty_safely(runner, 'ref_error', 'close reference', maybe_run_close_reference, mode, runner, **kwargs)
+
+
+def alert_l_missing_if_on(mode: str, runner: dict, now: dt.datetime | None, days: list | None, push) -> None:
+    if mode == 'live' and L_SIGNAL.is_file() and l_framework_on():
+        maybe_alert_l_missing(runner, now or dt.datetime.now(BJ), days if days is not None else open_dates(), push)
+
+
+def run_l_signal_safely(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
+                        popen=subprocess.Popen, push=None) -> None:
+    """L 计划生成和对账的调度出错不拖垮其他功能（2026-12-10 起，和收盘数据核对取数同样处理）。
+    出错时 L 计划生不成，当天 L 不开仓；“明日L计划还没生成”（23:00）和“今日L不开仓”（次日09:10）两条提醒
+    另外单独再试一次，不会因为调度出错变成悄悄不开 L。每条提醒每个信号日只推一次，不会重复。"""
+    if run_duty_safely(runner, 'l_error', 'L signal', maybe_run_l_signal, mode, runner, now=now, days=days,
+                       popen=popen, push=push):
+        return
+    run_duty_safely(runner, 'l_alert_error', 'L missing-plan alert', alert_l_missing_if_on, mode, runner, now, days,
+                    push)
 
 
 def alive_pattern(strategy: str) -> re.Pattern:
@@ -1034,7 +1058,7 @@ def main() -> None:
         save_state(state)
         if not args.once:
             maybe_run_checks(args.mode, runner)
-            maybe_run_l_signal(args.mode, runner)
+            run_l_signal_safely(args.mode, runner)
             run_close_reference_safely(args.mode, runner)
         if time.time() - beat > 600:
             beat = time.time()

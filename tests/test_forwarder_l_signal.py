@@ -316,3 +316,46 @@ def test_reconciliation_requires_published_fallback_plan(source, published, l_ta
     F.maybe_run_l_signal("live", {}, now=dt.datetime(2026, 11, 27, 10, 0, tzinfo=BJ),
                         days=DAYS, popen=lambda *a, **kw: pytest.fail("此计划无需对账"),
                         push=lambda *a: True)
+
+
+def test_scheduling_failure_never_stops_other_duties_and_still_alerts(monkeypatch):
+    """L 调度出错（2026-12-10起）：不抛出、同一个错误只记一次日志；到点没生成计划的提醒照样推，且只推一次。"""
+    with tempfile.TemporaryDirectory() as tmp:
+        monkeypatch.setattr(F, "CHECKS_DIR", Path(tmp))
+        monkeypatch.setattr(F, "L_SIGNAL", PATH)
+        monkeypatch.setattr(F, "l_framework_on", lambda: True)
+        logged, pushed = [], []
+        monkeypatch.setattr(F, "log", logged.append)
+        push = lambda title, body, alert: pushed.append((title, alert)) or True
+
+        class _Broken:
+            def poll(self):
+                raise OSError("进程句柄坏了")
+
+        runner, late = {"l_proc": _Broken()}, dt.datetime(2026, 11, 26, 23, 5, tzinfo=BJ)
+        for _ in range(3):                                                # 不抛出，主循环照常往下走
+            F.run_l_signal_safely("live", runner, now=late, days=DAYS, popen=None, push=push)
+        failures = [line for line in logged if "scheduling failed" in line]
+        assert len(failures) == 1 and "进程句柄坏了" in failures[0]
+        assert pushed == [("⚠️ 明日L计划还没生成", True)]                  # 出错前没走到的提醒单独补上，只推一次
+
+        runner["l_proc"] = None                                           # 恢复正常：清掉错误记录，照常启动
+        launched = []
+        popen = lambda cmd, **kw: launched.append(cmd) or _Proc(None)
+        F.run_l_signal_safely("live", runner, now=late, days=DAYS, popen=popen, push=push)
+        assert "l_error" not in runner and launched[0][-3:] == ["--signal-date", "20261126", "--write-registry"]
+
+        def boom(cmd, **kw):
+            raise OSError("磁盘满")
+
+        runner = {}
+        F.run_l_signal_safely("live", runner, now=dt.datetime(2026, 11, 26, 17, 0, tzinfo=BJ), days=DAYS,
+                              popen=boom, push=push)
+        assert runner["l_error"] == "OSError: 磁盘满" and len(pushed) == 1   # 还没到 23:00，不提醒
+
+
+def test_main_loop_uses_the_guarded_schedulers():
+    source = PATH.read_text(encoding="utf-8")
+    assert "run_l_signal_safely(args.mode, runner)" in source
+    assert "run_close_reference_safely(args.mode, runner)" in source
+    assert "            maybe_run_l_signal(args.mode, runner)" not in source
