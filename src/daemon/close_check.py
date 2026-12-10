@@ -2,6 +2,9 @@
 
 每2分钟看一次（后台线程，只在配置 close_data_check.enabled 打开时做事）：
 1. 收盘采集因为行情快照过时拒绝补当天日线时（data/state/close_snapshot_stale.json），推一次说明，流水线自己等QMT日线到齐重跑。
+   之后要有结果（2026-12-10用户要求：不能只说“不用处理”，兜底成没成功、最终怎样都要说）：流水线走完推一次“✅已补齐、明日计划
+   已生成”（写明当天日线来自QMT还是Tushare、和Tushare核对到哪一步）；到17:30还没走完推一次“仍在等”，写明卡在哪
+   （QMT日线、Tushare核对数据各到了没有）和接下来怎么办；23:00仍没走完照旧由收盘流水线推“到23:00仍未完成”。
 2. 收盘流水线跑完、QMT宿主收到Tushare参考数据（data/reference/close_reference.json）后，用 src/close_data_check.py 逐日逐只比：
    - 一致 → 记“已核对一致”（只记日志，第二天08:50的计划推送写上这一句）；
    - 不一致 → 推送“正在自动重算”，后台重跑这一天的收盘流水线（QMT采集会重新生成不一致的日子、仍不一致就整天改用Tushare
@@ -37,7 +40,9 @@ from src.daemon.plans import _expected_signal_date
 TICK_SECONDS = 120
 REPAIR_LEAD_MINUTES = 30          # 截止时间前30分钟起不再发起新的重算（重算一趟约10~15分钟）
 TERMINAL = ("failed", "unavailable")
+STALE_WAIT_REMINDER = datetime.time(17, 30)   # 行情落后的日子到这时流水线还没走完，推一次进展（正常日子约15:20走完）
 _STALE_PUSHED: set[str] = set()
+_STALE_FOLLOWUP_PUSHED: set[str] = set()      # "done:日期" / "waiting:日期"
 
 
 def _mmdd(day: str) -> str:
@@ -117,15 +122,87 @@ def _push_stale_note(now: datetime.datetime) -> None:
     day = str(note.get("trade_date", ""))
     if day != now.strftime("%Y%m%d") or day in _STALE_PUSHED:
         return
-    sent = _notify_once_per(
-        "close_snapshot_stale:%s" % day, 24 * 3600,
-        "⚠️ %s行情快照落后，收盘流水线等QMT日线" % _mmdd(day),
-        "15:10收盘采集时有%s只股票的行情快照停在%s以前（最早%s，最晚%s），行情线路可能落后。系统没有用过时快照，"
-        "每5分钟自动重跑，等QMT日线到齐再出明日计划；晚上还会和Tushare逐只核对，核对通过才开仓。不用处理。" % (
-            note.get("count"), note.get("min_clock"), note.get("earliest"), note.get("latest")),
-        level="active")
+    if pipeline.post_market_marker_path(now.date()).exists():
+        return                       # 流水线已经走完（例如换版重启后）：不再推已经解决的警告，结果由下面的“已补齐”说明
+    head = "收盘采集时有%s只股票的行情快照停在%s以前（最早%s，最晚%s），行情线路可能落后。系统没有用过时快照，" % (
+        note.get("first_count", note.get("count")), note.get("min_clock"), note.get("earliest"), note.get("latest"))
+    title = "⚠️ %s行情快照落后，改从QMT服务器下载当天日线" % _mmdd(day)
+    if note.get("resolved"):
+        body = head + ("已从QMT服务器取到当天日线，收盘流水线照常走；晚上还会和Tushare逐只核对，核对通过才开仓。"
+                       "走完会再推送结果。不用处理。")
+    else:
+        body = head + ("15:35起从QMT服务器逐只下载当天日线（正常约10分钟，线路慢时更久），下完收盘流水线自动接着走、"
+                       "出明日计划；晚上还会和Tushare逐只核对，核对通过才开仓。走完会再推送结果，到17:30还没走完也会推送进展。"
+                       "不用处理。")
+    sent = _notify_once_per("close_snapshot_stale:%s" % day, 24 * 3600, title, body, level="active")
     if sent:
         _STALE_PUSHED.add(day)
+
+
+def _stale_note_for(day: str) -> dict[str, Any] | None:
+    try:
+        note = json.loads((PROJECT_ROOT / STALE_NOTE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return note if str(note.get("trade_date", "")) == day else None
+
+
+def _daily_source_text(day: str, stale: dict[str, Any]) -> str:
+    """当天日线最后是怎么补齐的：收盘采集留下的快照落后记录（从QMT服务器下载了多少只）和重算记录（Tushare改了多少只）。"""
+    try:
+        note = json.loads((PROJECT_ROOT / REPAIR_NOTE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        note = {}
+    patched = int((note.get("daily_patched") or {}).get(day, 0) or 0) if str(note.get("signal_date")) == day else 0
+    downloaded = int(stale.get("downloaded", 0) or 0)
+    bits = []
+    if downloaded:
+        bits.append("当天日线有%d只是收盘后从QMT服务器下载的" % downloaded)
+    if patched:
+        bits.append("当天日线有%d只用了Tushare的值" % patched)
+    return "，".join(bits) or "当天日线来自QMT"
+
+
+def _reference_text(day: str) -> str:
+    reference = load_reference(PROJECT_ROOT)
+    status = str((read_status(PROJECT_ROOT).get(day) or {}).get("status") or "")
+    if status in VERIFIED:
+        return "已和Tushare逐只核对一致"
+    if reference and str(reference.get("signal_date")) == day:
+        return "Tushare核对数据已收到，正在逐只核对，核对通过才开仓（ACE、M）"
+    return "Tushare核对数据还没发布，发布后自动逐只核对，核对通过才开仓（ACE、M）"
+
+
+def _push_stale_followup(now: datetime.datetime) -> None:
+    """行情快照落后的日子：流水线走完推“已补齐”，到17:30还没走完推“仍在等”。各推一次。"""
+    day = now.strftime("%Y%m%d")
+    note = _stale_note_for(day)
+    if note is None or "done:" + day in _STALE_FOLLOWUP_PUSHED:
+        return
+    done = pipeline.post_market_marker_path(now.date()).exists() and not _pipeline_running()
+    if done:
+        title = "✅ %s收盘数据已补齐，明日计划已生成" % _mmdd(day)
+        body = ("15:10行情快照落后的问题已经处理完：收盘流水线%s走完，%s；%s。明日开仓计划已另行推送：%s。" % (
+            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day), _plan_brief(
+                next_n_trade_days(now.date(), 1).strftime("%Y%m%d"))))
+        if _notify_once_per("close_snapshot_stale_done:%s" % day, 24 * 3600, title, body, level="active"):
+            _STALE_FOLLOWUP_PUSHED.add("done:" + day)
+        return
+    if now.time() < STALE_WAIT_REMINDER or "waiting:" + day in _STALE_FOLLOWUP_PUSHED:
+        return
+    reference = load_reference(PROJECT_ROOT)
+    has_reference = bool(reference and str(reference.get("signal_date")) == day)
+    title = "⚠️ %s收盘流水线仍在等数据，明日计划还没生成" % _mmdd(day)
+    server = "QMT当天日线还差%s只没取到（正从QMT服务器逐只下载）" % note.get("count", "?")
+    body = ("到%s还没走完：行情快照停在%s，%s；Tushare核对数据%s。%s"
+            "到23:00仍没走完会再推送；到明天%s还没核对通过，明天ACE、M不开新仓，L照常。" % (
+                now.strftime("%H:%M"), note.get("latest", "?"), server,
+                "已收到" if has_reference else "还没发布（Tushare当天的涨停池或日线还没出全）",
+                "系统正在用Tushare数据补当天日线，流水线每5分钟重跑。" if has_reference
+                else "Tushare发布后系统会自动用它补当天日线，不用处理。",
+                settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))["repair_cutoff"]))
+    if _notify_once_per("close_snapshot_stale_waiting:%s" % day, 24 * 3600, title, body, level="active"):
+        _STALE_FOLLOWUP_PUSHED.add("waiting:" + day)
 
 
 def _repush_plan(action_date: str, now: datetime.datetime) -> None:
@@ -168,6 +245,7 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     if not settings["enabled"]:
         return "disabled"
     _push_stale_note(now)
+    _push_stale_followup(now)
     if _pipeline_running():
         return "pipeline_running"
     signal = _expected_signal_date()

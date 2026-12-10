@@ -210,6 +210,9 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(CC, "now_beijing", lambda: bj(S, "1800"))
     monkeypatch.setattr(CC, "_pipeline_running", lambda: env.running)
     monkeypatch.setattr(CC, "_STALE_PUSHED", set())
+    monkeypatch.setattr(CC, "_STALE_FOLLOWUP_PUSHED", set())
+    monkeypatch.setattr(pipeline, "post_market_marker_path",
+                        lambda d: tmp_path / "logs" / ("post_market_done_%s.marker" % d.strftime("%Y%m%d")))
     monkeypatch.setattr(CC, "_plan_brief", lambda _a: "A 计划%d" % len(env.started))
     monkeypatch.setattr(CC, "_notify", lambda _e, title, body, **_k: env.pushes.append((title, body)) or True)
     monkeypatch.setattr(CC, "_notify_once_per",
@@ -315,6 +318,64 @@ def test_daemon_pushes_stale_snapshot_note_once(daemon):
     daemon.tick("1520")
     stale = [p for p in daemon.pushes if "行情快照落后" in p[0]]
     assert len(stale) == 1 and "5300只" in stale[0][1]
+
+
+def _write_stale_note(root):
+    (root / C.STALE_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (root / C.STALE_NOTE_PATH).write_text(json.dumps(
+        {"trade_date": S, "count": 5580, "earliest": "14:25:56", "latest": "14:31:34", "min_clock": "15:00:00"}),
+        encoding="utf-8")
+
+
+def _mark_done(root):
+    (root / "logs").mkdir(parents=True, exist_ok=True)
+    (root / "logs" / ("post_market_done_%s.marker" % S)).write_text("done", encoding="utf-8")
+
+
+def test_stale_day_reports_waiting_at_1730_then_result_when_pipeline_finishes(daemon):
+    """2026-12-10用户：兜底成没成功、最终结果怎样都要说，不能只推一句“不用处理”。"""
+    _write_stale_note(daemon.root)
+    daemon.tick("1515")
+    daemon.tick("1729")
+    titles = [p[0] for p in daemon.pushes]
+    assert sum("行情快照落后" in x for x in titles) == 1 and not any("仍在等" in x for x in titles)
+    assert "走完会再推送结果" in daemon.pushes[0][1]
+    daemon.tick("1730")
+    daemon.tick("1732")
+    waiting = [p for p in daemon.pushes if "仍在等数据" in p[0]]
+    assert len(waiting) == 1, "到17:30推一次进展，不重复"
+    assert "14:31:34" in waiting[0][1] and "还没发布" in waiting[0][1] and "08:30" in waiting[0][1]
+    _mark_done(daemon.root)
+    daemon.running = True
+    daemon.tick("1810")
+    assert not any("已补齐" in p[0] for p in daemon.pushes), "流水线还在跑（例如核对重算）不算走完"
+    daemon.running = False
+    daemon.tick("1812")
+    daemon.tick("1814")
+    done = [p for p in daemon.pushes if "已补齐" in p[0]]
+    assert len(done) == 1 and "18:12" in done[0][1] and "当天日线来自QMT" in done[0][1]
+    assert "Tushare核对数据还没发布" in done[0][1]
+
+
+def test_stale_result_reports_tushare_patch_and_skips_old_warning_after_restart(daemon):
+    _write_stale_note(daemon.root)
+    _mark_done(daemon.root)            # 流水线已经走完后重启（换版）：旧的“快照落后”警告不再推
+    (daemon.root / C.REPAIR_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (daemon.root / C.REPAIR_NOTE_PATH).write_text(json.dumps(
+        {"signal_date": S, "daily_patched": {S: 5580}}), encoding="utf-8")
+    daemon.tick("1820")
+    titles = [p[0] for p in daemon.pushes]
+    assert not any("行情快照落后" in x for x in titles)
+    done = [p for p in daemon.pushes if "已补齐" in p[0]]
+    assert len(done) == 1 and "5580只用了Tushare的值" in done[0][1]
+    assert not any("仍在等" in x for x in titles)
+
+
+def test_no_stale_note_means_no_followup_pushes(daemon):
+    _mark_done(daemon.root)
+    daemon.tick("1530")
+    daemon.tick("1800")
+    assert not any("已补齐" in p[0] or "仍在等" in p[0] for p in daemon.pushes)
 
 
 # ── 计划推送 ─────────────────────────────────────────────────────────────────
@@ -512,3 +573,29 @@ def test_forwarder_reference_failure_never_stops_other_duties(tmp_path, monkeypa
     F.run_close_reference_safely("live", runner, now=dt.datetime(2026, 12, 9, 10, 0, tzinfo=F.BJ), days=DAYS,
                                  popen=popen)
     assert "ref_error" not in runner                                      # 恢复正常后清掉，下次出错再记
+
+
+def test_stale_note_wording_follows_how_the_collector_got_todays_bars(daemon):
+    """采集从QMT服务器下载补齐了：警告和结果都写明；服务器还没有：17:30的进展写明。"""
+    note = {"trade_date": S, "count": 5580, "first_count": 5580, "earliest": "14:25:56", "latest": "14:31:34",
+            "min_clock": "15:00:00", "resolved": True, "downloaded": 5580}
+    (daemon.root / C.STALE_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (daemon.root / C.STALE_NOTE_PATH).write_text(json.dumps(note), encoding="utf-8")
+    daemon.tick("1530")
+    assert "改从QMT服务器下载当天日线" in daemon.pushes[0][0] and "已从QMT服务器取到当天日线" in daemon.pushes[0][1]
+    _mark_done(daemon.root)
+    daemon.tick("1545")
+    done = [p for p in daemon.pushes if "已补齐" in p[0]]
+    assert len(done) == 1 and "5580只是收盘后从QMT服务器下载的" in done[0][1]
+
+
+def test_waiting_note_says_how_many_bars_are_still_missing(daemon):
+    note = {"trade_date": S, "count": 1200, "first_count": 5580, "earliest": "14:25:56", "latest": "14:31:34",
+            "min_clock": "15:00:00"}
+    (daemon.root / C.STALE_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
+    (daemon.root / C.STALE_NOTE_PATH).write_text(json.dumps(note), encoding="utf-8")
+    daemon.tick("1515")
+    assert "5580只股票的行情快照停在15:00:00以前" in daemon.pushes[0][1] and "15:35起从QMT服务器逐只下载" in daemon.pushes[0][1]
+    daemon.tick("1731")
+    waiting = [p for p in daemon.pushes if "仍在等数据" in p[0]]
+    assert len(waiting) == 1 and "还差1200只没取到" in waiting[0][1]

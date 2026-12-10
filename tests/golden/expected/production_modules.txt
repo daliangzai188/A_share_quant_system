@@ -64,6 +64,7 @@ src.daemon.pipeline
 src.daemon.plan_notice
 src.daemon.plans
 src.daemon.qmt
+src.daemon.quote_watch
 src.daemon.reports
 src.daemon.scheduler
 src.daemon.sell

@@ -107,6 +107,7 @@ from src.daemon.pipeline import (
     snapshot_realized_strategy_equity,
 )
 from src.daemon.close_check import close_data_check_loop
+from src.daemon.quote_watch import quote_watch_loop
 from src.daemon.jobs import (
     job_cancel_unfilled_buy_orders,
     job_morning,
@@ -981,6 +982,12 @@ def _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has
         target=close_data_check_loop,
         daemon=True,
         name="close-data-check",
+    ).start()
+    # 2026-12-10 盘中行情落后检查：交易时间每分钟看QMT实时行情时间，落后超过2分钟推送（只读，不下单）。
+    threading.Thread(
+        target=quote_watch_loop,
+        daemon=True,
+        name="quote-watch",
     ).start()
     if startup_has_position:
         log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过D/E盘中补开仓逻辑。")
