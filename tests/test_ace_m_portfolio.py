@@ -329,6 +329,7 @@ class MSignalScriptGuardTests(unittest.TestCase):
 class FakeAdapter:
     def __init__(self, quotes: dict[str, SimpleNamespace], fills: dict[str, list]):
         self.quotes = quotes
+        self.quote_clock = None
         self.fills = fills          # order_id -> [OrderFill-like]
         self.orders: list = []
         self.cancelled: list[str] = []
@@ -340,7 +341,19 @@ class FakeAdapter:
         return []
 
     def get_full_tick(self, codes):
-        return {c: self.quotes[c] for c in codes if c in self.quotes}
+        ticks = {c: self.quotes[c] for c in codes if c in self.quotes}
+        if self.quote_clock is None:
+            return ticks
+        now = self.quote_clock()
+        stamp = now
+        if datetime.time(9, 25) <= now.time() < datetime.time(9, 30):
+            stamp = now.replace(minute=25, second=0, microsecond=0)
+        return {
+            code: snap if hasattr(snap, "raw") else SimpleNamespace(
+                **vars(snap), raw={"time": int(stamp.timestamp() * 1000)}
+            )
+            for code, snap in ticks.items()
+        }
 
     def place_order(self, request):
         self.orders.append(request)
@@ -373,6 +386,7 @@ class MExecutionTests(unittest.TestCase):
 
     def _patches(self, adapter, *, now: datetime.datetime, decisions=None, positions=None):
         tz = td.BEIJING_TZ
+        adapter.quote_clock = lambda: td.now_beijing()
         return [
             patch_daemon("M_EXEC_STATE_PATH", self.state_path),
             patch_daemon("load_json_config", lambda _p: self.config),

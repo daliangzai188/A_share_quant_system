@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from src.quote_freshness import buy_quote_block
 from src.utils.time_utils import now_beijing, today_beijing
 from src.notify import notify
 
@@ -323,6 +324,20 @@ class OrderMixin:
                 record["order_status"] = "REJECTED_FILL_PROBABILITY"
                 record["order_status_text"] = fail_reason
                 record["failure_reason"] = fail_reason
+                self.order_placed = False
+                self.order_locked_ts_code = ""
+                return False
+            quote_block = buy_quote_block(self._order_quotes.get(st.ts_code), now_beijing())
+            if quote_block is not None:
+                fail_reason = f"D候选{st.ts_code} {quote_block.detail}，暂停本轮开仓"
+                self.logger.warning("D下单拦截: %s", fail_reason)
+                st.last_order_fail_reason = fail_reason
+                st.buy_signaled = False
+                record.update(
+                    order_status="SKIPPED_UNVERIFIED_QUOTE",
+                    order_status_text=fail_reason,
+                    failure_reason=fail_reason,
+                )
                 self.order_placed = False
                 self.order_locked_ts_code = ""
                 return False

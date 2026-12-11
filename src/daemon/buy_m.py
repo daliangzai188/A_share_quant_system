@@ -40,7 +40,6 @@ from src.daemon.plans import (
 )
 from src.daemon.qmt import (
     buy_quote_stale_skip,
-    buy_quotes_stale_skip,
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
@@ -284,9 +283,16 @@ def _m_exit_date(today_str: str) -> str:
     return next_n_trade_days(datetime.datetime.strptime(today_str, "%Y%m%d").date(), 1).strftime("%Y%m%d")
 
 
-def _m_pick_candidate(signal: dict[str, Any], quotes: dict[str, Any], skip: set[str], ace_codes: set[str],
-                      *, require_open: bool) -> dict[str, Any] | None:
-    """按信号排名取第一只可买候选；require_open=True 时（竞价后）要求开盘价低于涨停价。"""
+def _m_pick_candidate(
+    signal: dict[str, Any],
+    quotes: dict[str, Any],
+    skip: set[str],
+    ace_codes: set[str],
+    *,
+    require_open: bool,
+    item: dict[str, Any] | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """按排名取首个可买候选；开盘结果尚无法核实则等待该候选。"""
     for cand in sorted(signal.get("candidates", []), key=lambda c: int(c.get("rank", 999))):
         code = str(cand.get("ts_code", ""))
         name = str(cand.get("name", ""))
@@ -299,19 +305,27 @@ def _m_pick_candidate(signal: dict[str, Any], quotes: dict[str, Any], skip: set[
             logger().warning("M候选 %s %s 名称含ST/退，跳过。", code, name)
             continue
         quote = quotes.get(code)
+        if require_open and buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item) is not None:
+            return None, True
         if quote is None or bool(getattr(quote, "suspended", False)):
             logger().info("M候选 %s %s 无行情或停牌，跳过。", code, name)
             continue
         upper = _m_upper_limit(quote, code, name)
         if upper <= 0:
+            if require_open:
+                logger().warning("M候选 %s %s 涨停价尚未确认，等待下一片复核。", code, name)
+                return None, True
             continue
         if require_open:
-            open_px = float(getattr(quote, "open_price", 0.0) or 0.0) or float(getattr(quote, "last_price", 0.0) or 0.0)
-            if open_px <= 0 or open_px >= upper - 1e-6:
-                logger().info("M候选 %s %s 开盘价%.2f已涨停或无开盘价，按回测口径买不进，跳过。", code, name, open_px)
+            open_px = float(getattr(quote, "open_price", 0.0) or 0.0)
+            if open_px <= 0:
+                logger().warning("M候选 %s %s 开盘价尚未确认，等待下一片复核。", code, name)
+                return None, True
+            if open_px >= upper - 1e-6:
+                logger().info("M候选 %s %s 开盘价%.2f已涨停，按回测口径买不进，跳过。", code, name, open_px)
                 continue
-        return dict(cand, upper_limit=upper)
-    return None
+        return dict(cand, upper_limit=upper), False
+    return None, False
 
 
 def job_m_premarket_buy() -> None:
@@ -362,7 +376,7 @@ def job_m_premarket_buy() -> None:
         exit_date = _m_exit_date(today_str)
         skip: set[str] = set()
         while True:
-            cand = _m_pick_candidate(signal, quotes, skip, ctx["codes"], require_open=False)
+            cand, _ = _m_pick_candidate(signal, quotes, skip, ctx["codes"], require_open=False)
             if cand is None:
                 log.info("[M] 今日M候选均不可下单（ACE同票/ST/停牌/资金不足）。")
                 return
@@ -471,6 +485,7 @@ def job_m_after_auction() -> None:
                 )
                 item["auction_filled_qty"] = filled
                 item["auction_cost"] = filled * price
+                item["auction_open_price"] = avg
                 _notify("buy_result", "✅ M竞价成交",
                         f"策略=M {item['ts_code']} {item.get('name', '')} 成交{filled}股 @{price:.2f}，"
                         f"金额{_fmt_wan(filled * price)}；计划{str(item.get('exit_date', ''))[4:]}收盘卖出。")
@@ -547,10 +562,11 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
                           cash_buffer=float(lt.get("cash_buffer_amount", 1000)), **extras["kwargs"])
         if extras["on"]:
             item["l_reserved"] = extras["l_unfilled"]
-        # 行情线路落后时不拿过时行情判断开盘涨停（2026-12-11起），下一片再选。
-        if buy_quotes_stale_skip("M开盘补仓", "M候选", [quotes.get(c) for c in codes], M_STALE_RESUME, item) is not None:
+        cand, pending = _m_pick_candidate(
+            signal, quotes, set(item.get("tried", [])), ctx["codes"], require_open=True, item=item,
+        )
+        if pending:
             return
-        cand = _m_pick_candidate(signal, quotes, set(item.get("tried", [])), ctx["codes"], require_open=True)
         if cand is None:
             item["done"], item["done_reason"] = True, "M候选均开盘涨停/停牌/与ACE同票，今日不买"
             log.info("[M] %s", item["done_reason"])
@@ -560,7 +576,7 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
                      "reference_price": float(cand.get("close", 0.0) or 0.0), "auction_qty": 0,
                      "signal_date": str(signal.get("signal_date", "")), "exit_date": _m_exit_date(today_str),
                      "target_amount": budget["amount"], "budget": budget, "ace_active": ctx["active"],
-                     "open_price": float(getattr(quote, "open_price", 0.0) or getattr(quote, "last_price", 0.0) or 0.0),
+                     "open_price": float(getattr(quote, "open_price", 0.0) or 0.0),
                      "stage": "pov"})
         item.setdefault("tried", []).append(item["ts_code"])
         item.pop("signal", None)
@@ -581,7 +597,7 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
     if buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item) is not None:
         return
-    open_px = float(item.get("open_price", 0.0) or 0.0) or float(getattr(quote, "open_price", 0.0) or 0.0)
+    open_px = float(getattr(quote, "open_price", 0.0) or 0.0) or float(item.get("auction_open_price", 0.0) or 0.0)
     item["open_price"] = open_px
     upper = _m_upper_limit(quote, code, name)
     last = float(getattr(quote, "last_price", 0.0) or 0.0)

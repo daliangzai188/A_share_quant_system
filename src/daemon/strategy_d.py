@@ -824,6 +824,13 @@ def _d_relay_submit_buy(
     is_star_market = market_segment(short_code) == "star"
     buy_step = 1 if is_star_market else lot_size
     min_buy_qty = STAR_MIN_ORDER_SHARES if is_star_market else lot_size
+    blocked_quote = buy_quote_stale_skip(
+        "D接力", ts_code, name, quote, "保留已释放资金，行情可核实时下一片接着检查。",
+        item=state,
+    )
+    if blocked_quote is not None:
+        _d_relay_pair_log(state, event="买入等待", note=blocked_quote.detail)
+        return False
     price, gate_reason = relay_buy_limit_price(quote, chase_cap=chase_cap)
     if price <= 0:
         _d_relay_pair_log(state, event="买入跳过", note=gate_reason)
@@ -1069,12 +1076,15 @@ def _d_relay_execute_pair_slice(state: dict[str, Any], broker_cfg: dict) -> None
         return
     # 行情过时不按旧价接力（2026-12-11起）：卖D、买候选都按实时价挂单，任一边过时本片跳过，不更新成交额基线，
     # 行情恢复后下一片按这段时间的真实成交额接着接力。
-    stale = buy_quote_stale_skip("D接力", next_code, str(candidate.get("name", "")), next_quote,
-                                 D_RELAY_STALE_RESUME, state)
-    if stale is None and d_quote is not None:
-        stale = buy_quote_stale_skip("D接力", d_code, str(d.get("name", "")), d_quote, D_RELAY_STALE_RESUME, state)
-    if stale is not None:
-        _d_relay_pair_log(state, event="本片跳过", note="行情%.0f秒没更新，不按旧价接力" % stale)
+    blocked_quote = buy_quote_stale_skip(
+        "D接力", next_code, str(candidate.get("name", "")), next_quote, D_RELAY_STALE_RESUME, state
+    )
+    if blocked_quote is None and d_quote is not None:
+        blocked_quote = buy_quote_stale_skip(
+            "D接力", d_code, str(d.get("name", "")), d_quote, D_RELAY_STALE_RESUME, state
+        )
+    if blocked_quote is not None:
+        _d_relay_pair_log(state, event="本片跳过", note=f"{blocked_quote.detail}，不按旧价接力")
         return
 
     buy_participation = float(live_cfg.get("d_relay_pair_buy_participation", live_cfg.get("pov_participation", 0.10)))
