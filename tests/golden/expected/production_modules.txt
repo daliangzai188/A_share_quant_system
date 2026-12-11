@@ -110,6 +110,7 @@ src.qmt_inner_adapter
 src.qmt_inner_start_gate
 src.qmt_native_mode
 src.qmt_single_owner
+src.quote_freshness
 src.release_oos_monitor
 src.release_oos_robustness
 src.review_triggers

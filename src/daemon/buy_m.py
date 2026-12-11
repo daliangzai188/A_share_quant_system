@@ -39,6 +39,9 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    buy_quote_stale_skip,
+    buy_quotes_stale_skip,
+    stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
     _qmt_lock,
@@ -515,6 +518,9 @@ def _m_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
     item["prefill_settled"] = True
 
 
+M_STALE_RESUME = "行情恢复后下一片接着补，仍到10:30收口"
+
+
 def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """M买入POV执行一片：stage=select 时按开盘规则选股；stage=pov 时补足剩余目标金额。"""
     log = logger()
@@ -541,6 +547,9 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
                           cash_buffer=float(lt.get("cash_buffer_amount", 1000)), **extras["kwargs"])
         if extras["on"]:
             item["l_reserved"] = extras["l_unfilled"]
+        # 行情线路落后时不拿过时行情判断开盘涨停（2026-12-11起），下一片再选。
+        if buy_quotes_stale_skip("M开盘补仓", "M候选", [quotes.get(c) for c in codes], M_STALE_RESUME, item) is not None:
+            return
         cand = _m_pick_candidate(signal, quotes, set(item.get("tried", [])), ctx["codes"], require_open=True)
         if cand is None:
             item["done"], item["done_reason"] = True, "M候选均开盘涨停/停牌/与ACE同票，今日不买"
@@ -568,6 +577,9 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         adapter = _qmt_get(broker_cfg)
         quote = adapter.get_full_tick([code]).get(code)
     if quote is None:
+        return
+    # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
+    if buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item) is not None:
         return
     open_px = float(item.get("open_price", 0.0) or 0.0) or float(getattr(quote, "open_price", 0.0) or 0.0)
     item["open_price"] = open_px
@@ -633,6 +645,8 @@ def _m_pov_finalize(state: dict[str, Any], reason: str) -> None:
     if item.get("finalized"):
         return
     item["done"], item["finalized"], item["done_reason"] = True, True, reason
+    if stale_skip_text(item):
+        reason = "%s；%s" % (reason, stale_skip_text(item))
     fq = int(item.get("filled_qty", 0) or 0)
     if fq > 0:
         today_str = today_beijing().strftime("%Y%m%d")

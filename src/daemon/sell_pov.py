@@ -11,6 +11,7 @@ from typing import Any
 from src.portfolio_ace_m import ACE_STATIC_LEGS, ALL_LEGS
 from src.utils.config import load_json_config
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
+from src.quote_freshness import quote_age_seconds
 from src.daemon.common import (
     PROJECT_ROOT,
     SCHED_EXIT_LARGE_FORCE_START,
@@ -147,33 +148,8 @@ def _exit_pov_capacity_triggered(
 EXIT_STALE_QUOTE_DEFAULT_SECONDS = 30.0
 
 
-def _quote_age_seconds(quote: Any, now: datetime.datetime | None = None) -> float | None:
-    """返回实时行情距现在多少秒；拿不到行情时间返回None（不作判断）。
-
-    QMT内置行情的timetag是这只股票最近一笔行情的时间（收盘后为15:00附近），
-    qmt_inner/engine.py把它转成毫秒时间戳time；miniQMT直接给time。行情停住或
-    落后时这个时间也停在旧时刻。
-    """
-    raw = getattr(quote, "raw", None) if quote is not None else None
-    if not isinstance(raw, dict):
-        return None
-    now = now or now_beijing()
-    stamp = raw.get("time")
-    try:
-        value = float(stamp) if stamp not in (None, "") else 0.0
-    except (TypeError, ValueError):
-        value = 0.0
-    if value > 0:
-        seconds = value / 1000.0 if value > 1e11 else value
-        return now.timestamp() - seconds
-    tag = str(raw.get("timetag") or "").strip()
-    for fmt in ("%Y%m%d %H:%M:%S", "%Y%m%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S"):
-        try:
-            at = datetime.datetime.strptime(tag, fmt).replace(tzinfo=BEIJING_TZ)
-        except ValueError:
-            continue
-        return (now - at).total_seconds()
-    return None
+# 行情时间的判断搬到 src/quote_freshness.py（2026-12-11，买入也要用），这里保留原名字给卖出旁路、盘中行情检查和测试用。
+_quote_age_seconds = quote_age_seconds
 
 
 def _exit_quote_ages(
@@ -186,7 +162,7 @@ def _exit_quote_ages(
         (
             str(pos.get("ts_code", "")),
             str(pos.get("name", "")),
-            _quote_age_seconds(quote_map.get(str(pos.get("ts_code", ""))), now),
+            _quote_age_seconds(quote_map.get(str(pos.get("ts_code", ""))), now or now_beijing()),
         )
         for pos in due
     ]

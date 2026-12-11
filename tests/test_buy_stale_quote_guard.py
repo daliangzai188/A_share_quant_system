@@ -1,0 +1,356 @@
+"""买入的行情过时兜底（2026-12-11起，用户要求：行情落后时买入要有真正的兜底，不能只推送）。
+
+12-07~12-10 QMT行情线路连续几天落后。卖出已在14:55行情过时时改走收盘集合竞价（12-09起），买入原来不看行情时间：
+ACE/M/L开盘补仓、E延迟开仓、D接力和D盘中监控都直接按实时价挂单或判断。现在按实时价挂买单前先看行情时间，
+连续竞价时段内超过30秒没更新就不按旧价挂单，等行情恢复再补（补仓仍到10:30收口，E仍到13:30截止）；
+D盘中监控看本轮全市场最新的一只，也过时就本轮不判断买入。当天每个(路径, 股票)第一次推送，收口推送写跳过了几次。
+"""
+from __future__ import annotations
+
+import datetime
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+import pytest
+
+from tests.daemon_testing import patch_daemon
+from src import quote_freshness as qf
+from src.daemon import buy, buy_l, buy_m, common, strategy_d
+from scripts import monitor_strategy_d_intraday as d_monitor
+from scripts.monitor_strategy_d_intraday import StrategyDMonitor
+
+BJ = ZoneInfo("Asia/Shanghai")
+DAY = datetime.date(2026, 12, 11)
+PAUSE_TITLE = "⏸️ 行情过时，暂停买入"
+
+
+def at(h: int, m: int, s: int = 0) -> datetime.datetime:
+    return datetime.datetime(2026, 12, 11, h, m, s, tzinfo=BJ)
+
+
+def ms(h: int, m: int, s: int = 0) -> int:
+    return int(at(h, m, s).timestamp() * 1000)
+
+
+def quote(tick: int | None, **fields) -> SimpleNamespace:
+    return SimpleNamespace(raw={"time": tick} if tick else {}, **fields)
+
+
+@pytest.fixture(autouse=True)
+def _fresh_push_state():
+    common._ONCE_PER_STATE.clear()
+    common._ONCE_PER_ATTEMPT.clear()
+    yield
+    common._ONCE_PER_STATE.clear()
+    common._ONCE_PER_ATTEMPT.clear()
+
+
+def _pauses(notify: Mock) -> list[str]:
+    return [c.args[2] for c in notify.call_args_list if c.args[1] == PAUSE_TITLE]
+
+
+# ---------- 判断函数 ----------
+
+@pytest.mark.parametrize("now, tick, expected", [
+    (at(10, 0), ms(9, 59, 15), 45.0),          # 盘中45秒没更新：过时
+    (at(10, 0), ms(9, 59, 30), None),          # 刚好30秒不算
+    (at(10, 0), ms(9, 59, 45), None),
+    (at(9, 30, 10), ms(9, 25), None),          # 刚开盘还没成交，行情时间停在集合竞价：按09:30算，不误判
+    (at(9, 30, 45), ms(9, 25), 45.0),          # 开盘45秒还没更新：过时
+    (at(13, 0, 20), ms(11, 30), None),         # 午后刚开盘
+    (at(13, 1), ms(11, 30), 60.0),
+    (at(9, 26), ms(9, 25), None),              # 集合竞价、午休、收盘竞价、收盘后不判断
+    (at(11, 45), ms(11, 30), None),
+    (at(14, 58), ms(14, 57), None),
+    (at(15, 30), ms(15, 0), None),
+    (at(10, 0), None, None),                   # 拿不到行情时间不判断
+])
+def test_buy_quote_stale_seconds(now, tick, expected):
+    age = qf.buy_quote_stale_seconds(quote(tick), now)
+    assert age == (pytest.approx(expected) if expected is not None else None)
+
+
+def test_timetag_text_and_missing_raw():
+    assert qf.buy_quote_stale_seconds(SimpleNamespace(raw={"timetag": "20261211 09:59:00"}), at(10, 0)) == 60.0
+    assert qf.buy_quote_stale_seconds(SimpleNamespace(last_price=10.0), at(10, 0)) is None
+    assert qf.buy_quote_stale_seconds(None, at(10, 0)) is None
+
+
+def test_market_stale_uses_the_freshest_quote():
+    now = at(14, 10)
+    assert qf.market_stale_seconds([quote(ms(14, 8)), quote(ms(14, 9))], now) == 60.0
+    # 有一只是新的就说明线路在走（另一只只是封板不动）
+    assert qf.market_stale_seconds([quote(ms(14, 8)), quote(ms(14, 9, 58))], now) is None
+    assert qf.market_stale_seconds([], now) is None
+    assert qf.market_stale_seconds([quote(None)], now) is None
+
+
+# ---------- ACE开盘补仓 ----------
+
+ACE_ITEM = dict(ts_code="002173.SZ", name="创新医疗", strategy_leg="C", signal_date="20261210",
+                target_actual_amount=19741.0, min_acceptable_amount=19143.0, hard_cap_amount=22209.0,
+                equity_snapshot=98705.0, exit_n=3, filled_qty=0, cost_amt=0.0, slice_no=1, prev_cum_amount=3.0e7)
+
+
+def _ace_slice(item: dict, tick: int, *, submit: Mock | None = None) -> tuple[Mock, Mock, Mock]:
+    adapter = Mock()
+    adapter.query_account.return_value = SimpleNamespace(total_asset=98705.0, available_cash=79000.0)
+    adapter.query_positions.return_value = []
+    adapter.get_full_tick.return_value = {"002173.SZ": quote(
+        tick, last_price=14.70, open_price=14.66, upper_limit=15.84, amount=5.0e7)}
+    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True) as notify, \
+         patch.object(buy, "_has_pending_buy_for_code", return_value=False), \
+         patch.object(buy, "_qmt_get", return_value=adapter), \
+         patch.object(buy, "_confirmed_entry_actual_amount", return_value=0.0), \
+         patch.object(buy, "_pov_submit_buy_slice", submit or Mock()), \
+         patch.object(buy, "_pov_log_slice") as slice_log:
+        buy._pov_execute_slice(item, {}, 0.10, 0.18, 0.02, "20261211", Mock(),
+                               cash_buffer=1000.0, max_position_pct=0.85, lot_size=100)
+    return adapter, notify, slice_log
+
+
+def test_ace_pov_skips_stale_slice_and_catches_up_later():
+    item = dict(ACE_ITEM)
+    for _ in range(2):
+        adapter, notify, slice_log = _ace_slice(item, ms(9, 59, 15))
+        adapter.place_order.assert_not_called()
+        notes = [c.args[0]["note"] for c in slice_log.call_args_list]
+        assert notes == ["行情45秒没更新,不按旧价挂单,本片跳过"]
+    # 不计片数、不动成交额基线：行情恢复后下一片按这段时间的真实成交额补回
+    assert item["slice_no"] == 1 and item["prev_cum_amount"] == 3.0e7
+    assert item["stale_skips"] == 2 and item["stale_worst"] == 45.0
+    submit = Mock()
+    _adapter, notify, _log = _ace_slice(item, ms(9, 59, 58), submit=submit)
+    submit.assert_called_once()
+    assert item["slice_no"] == 2 and item["prev_cum_amount"] == 5.0e7
+    assert _pauses(notify) == []
+
+
+def test_ace_pause_is_pushed_once_per_day_per_stock():
+    item = dict(ACE_ITEM)
+    pushes = []
+    for _ in range(3):
+        _adapter, notify, _log = _ace_slice(item, ms(9, 59, 15))
+        pushes += _pauses(notify)
+    assert len(pushes) == 1
+    assert pushes[0].startswith("ACE开盘补仓 002173.SZ 创新医疗：QMT行情45秒没更新，不按旧价挂买单；"
+                                "行情恢复后下一片按累计成交额补回，仍到10:30收口。")
+
+
+def test_ace_close_push_says_how_many_slices_were_skipped():
+    item = {**ACE_ITEM, "stale_skips": 2, "stale_worst": 95.0}
+    with patch.object(buy, "_today_local_entry_cost", return_value=0.0), \
+         patch.object(buy, "_track_execution"), patch.object(buy, "_record_live_buy"), \
+         patch.object(buy, "now_beijing", return_value=at(10, 30)), \
+         patch.object(buy, "_notify", return_value=False) as notify:
+        buy._pov_finalize_item(item, Mock(), "10:30收口")
+    bodies = " ".join(c.args[2] for c in notify.call_args_list)
+    assert "10:30收口；其中2次因行情过时（最长95秒没更新）没挂单" in bodies
+    assert item["done_reason"] == "10:30收口"
+
+
+# ---------- M ----------
+
+def _m_round(item: dict, quotes: dict, now: datetime.datetime = at(9, 40), **patches) -> tuple[Mock, Mock]:
+    adapter = Mock()
+    adapter.get_full_tick.side_effect = lambda codes: {c: quotes[c] for c in codes if c in quotes}
+    with patch_daemon("now_beijing", return_value=now), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True) as notify, \
+         patch.object(buy_m, "_qmt_get", return_value=adapter), \
+         patch.object(buy_m, "_m_signal_for_today", return_value=None):
+        with patch.multiple(buy_m, **patches) if patches else patch.object(buy_m, "M_STALE_RESUME", buy_m.M_STALE_RESUME):
+            buy_m._m_pov_round({"items": [item]}, {}, {"live_trade": {}}, "20261211")
+    return adapter, notify
+
+
+def test_m_pov_skips_stale_quote():
+    item = {"stage": "pov", "ts_code": "301288.SZ", "name": "清研环境", "target_amount": 1.0e5,
+            "auction_cost": 0.0, "cost_amt": 0.0, "last_market_amount": 1.0e7, "open_price": 20.0}
+    adapter, notify = _m_round(item, {"301288.SZ": quote(ms(9, 39), last_price=20.1, open_price=20.0,
+                                                          upper_limit=24.0, amount=2.0e7)})
+    adapter.place_order.assert_not_called()
+    assert item["last_market_amount"] == 1.0e7 and item["stale_skips"] == 1
+    assert len(_pauses(notify)) == 1 and "M开盘补仓 301288.SZ 清研环境" in _pauses(notify)[0]
+
+
+def _m_select_patches(pick: Mock, quotes: dict) -> dict:
+    account = SimpleNamespace(total_asset=1.0e6, available_cash=5.0e5)
+    extras = {"on": False, "kwargs": {}, "codes": set(), "l_unfilled": 0.0}
+    return dict(
+        _m_sizing_snapshot=Mock(return_value=(account, [], quotes, extras)),
+        _m_ace_context=Mock(return_value={"active": False, "codes": set(), "ace_value": 0.0, "reserve": 0.0, "frozen": 0.0}),
+        m_budget=Mock(return_value={"amount": 1.0e5}),
+        _m_pick_candidate=pick,
+    )
+
+
+def test_m_does_not_judge_open_limit_up_with_stale_quotes():
+    item = {"stage": "select", "signal": {"signal_date": "20261210",
+                                          "candidates": [{"ts_code": "300001.SZ"}, {"ts_code": "300002.SZ"}]}}
+    stale = {"300001.SZ": quote(ms(9, 39)), "300002.SZ": quote(ms(9, 39, 10))}
+    pick = Mock(return_value=None)
+    _m_round(item, stale, **_m_select_patches(pick, stale))
+    pick.assert_not_called()
+    assert item["stage"] == "select" and not item.get("done") and item["stale_skips"] == 1
+
+
+def test_m_select_goes_on_when_one_candidate_is_fresh():
+    item = {"stage": "select", "signal": {"signal_date": "20261210",
+                                          "candidates": [{"ts_code": "300001.SZ"}, {"ts_code": "300002.SZ"}]}}
+    quotes = {"300001.SZ": quote(ms(9, 39)), "300002.SZ": quote(ms(9, 39, 58))}
+    pick = Mock(return_value=None)
+    _m_round(item, quotes, **_m_select_patches(pick, quotes))
+    pick.assert_called_once()
+    assert item["done"] and "stale_skips" not in item
+
+
+def test_m_close_push_says_how_many_slices_were_skipped():
+    item = {"ts_code": "301288.SZ", "name": "清研环境", "filled_qty": 0, "cost_amt": 0.0, "auction_cost": 0.0,
+            "stale_skips": 3, "stale_worst": 120.0}
+    with patch.object(buy_m, "_notify") as notify:
+        buy_m._m_pov_finalize({"items": [item]}, "10:30收口")
+    assert notify.call_args.args[2] == "M今日未成交：10:30收口；其中3次因行情过时（最长120秒没更新）没挂单。"
+
+
+# ---------- L ----------
+
+def _l_round(item: dict, quotes: dict, **patches) -> tuple[Mock, Mock]:
+    adapter = Mock()
+    adapter.query_account.return_value = SimpleNamespace(total_asset=1.0e6, available_cash=5.0e5)
+    adapter.query_positions.return_value = []
+    adapter.get_full_tick.side_effect = lambda codes: {c: quotes[c] for c in codes if c in quotes}
+    with patch_daemon("now_beijing", return_value=at(9, 45)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True) as notify, \
+         patch.object(buy_l, "_qmt_get", return_value=adapter), \
+         patch.multiple(buy_l, **patches) if patches else patch.object(buy_l, "L_STALE_RESUME", buy_l.L_STALE_RESUME):
+        buy_l._l_pov_round({"items": [item]}, {}, {"live_trade": {}}, "20261211")
+    return adapter, notify
+
+
+def test_l_pov_skips_stale_quote_and_close_summary_lists_it():
+    item = {"stage": "pov", "ts_code": "688203.SH", "name": "海正生材", "target_amount": 1.0e5, "auction_cost": 0.0,
+            "cost_amt": 0.0, "last_market_amount": 1.0e7, "open_price": 10.0, "open_checked": True}
+    adapter, notify = _l_round(item, {"688203.SH": quote(ms(9, 44), last_price=10.1, open_price=10.0,
+                                                          upper_limit=12.0, amount=2.0e7)})
+    adapter.place_order.assert_not_called()
+    assert item["last_market_amount"] == 1.0e7
+    assert [x["result"] for x in item["slices"]] == ["stale_quote"]
+    assert len(_pauses(notify)) == 1 and "L开盘补仓 688203.SH 海正生材" in _pauses(notify)[0]
+    text = buy_l._l_fill_summary(item, "10:30收口")
+    assert "09:45行情过时（超过30秒没更新），不按旧价挂单" in text
+
+
+def test_l_does_not_judge_open_limit_up_with_stale_quote():
+    item = {"stage": "select", "signal": {"ts_code": "688203.SH", "name": "海正生材", "signal_date": "20261210"}}
+    check = Mock(return_value=(None, "开盘涨停"))
+    _l_round(item, {"688203.SH": quote(ms(9, 44))},
+             loss_streak_multiplier_for=Mock(return_value=1.0), _l_context=Mock(return_value={"avoid": set()}),
+             _l_budget=Mock(return_value={"amount": 1.0e5}), _l_check=check)
+    check.assert_not_called()
+    assert item["stage"] == "select" and not item.get("done")
+
+
+# ---------- E延迟开仓 ----------
+
+def test_e_delayed_loop_waits_for_fresh_quotes_instead_of_giving_up():
+    decisions = pd.DataFrame([{"action": "ALLOW_E_BUY", "ts_code": "600000.SH", "name": "浦发银行",
+                               "quantity": 1000, "signal_date": "20261210", "strategy_leg": "E"}])
+    adapter = Mock()
+    adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59))}
+    loop_times = iter([at(10, 0), at(13, 31)])
+    price_ok, resolved = Mock(return_value=False), Mock()
+    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True) as notify, \
+         patch.object(buy, "now_beijing", side_effect=lambda: next(loop_times)), \
+         patch.object(buy.time, "sleep"), \
+         patch.object(buy, "_qmt_get", return_value=adapter), \
+         patch.object(buy, "load_json_config", return_value={"broker_adapter_enabled": True, "qmt_enabled": True}), \
+         patch.object(buy, "_get_e_buy_ts_codes", return_value=["600000.SH"]), \
+         patch.object(buy, "has_position_bought_today", return_value=False), \
+         patch.object(buy, "market_is_open", return_value=True), \
+         patch.object(buy, "_e_open_price_ok", price_ok), \
+         patch.object(buy, "_mark_e_retry_resolved", resolved):
+        buy._e_delayed_buy_loop(None, decisions)
+    # 行情过时那一轮不查价格（查价格不通过会当成涨幅超限、当天放弃E），等到13:30截止才结束
+    price_ok.assert_not_called()
+    resolved.assert_called_once()
+    assert "13:30" in resolved.call_args.args[0]
+    assert len(_pauses(notify)) == 1 and "E延迟开仓 600000.SH 浦发银行" in _pauses(notify)[0]
+
+
+def test_e_quotes_stale_helper():
+    adapter = Mock()
+    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True), patch.object(buy, "_qmt_get", return_value=adapter):
+        adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59, 50))}
+        assert buy._e_quotes_stale(["600000.SH"], {}, {}) is False
+        adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59))}
+        assert buy._e_quotes_stale(["600000.SH"], {}, {}) is True
+
+
+# ---------- D接力 ----------
+
+@pytest.mark.parametrize("d_tick, next_tick", [(ms(9, 59, 58), ms(9, 59)), (ms(9, 59), ms(9, 59, 58))])
+def test_d_relay_skips_pair_slice_when_either_side_is_stale(d_tick, next_tick):
+    state = {"status": "ACTIVE", "account_fingerprint": "fp",
+             "d": {"ts_code": "300050.SZ", "name": "世纪鼎利", "remaining_shares": 1000},
+             "candidate": {"ts_code": "300741.SZ", "name": "华宝股份"}}
+    adapter = Mock()
+    adapter.get_full_tick.return_value = {"300050.SZ": quote(d_tick, last_price=5.3),
+                                          "300741.SZ": quote(next_tick, last_price=20.3)}
+    budget = Mock()
+    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True), \
+         patch.object(strategy_d, "_exit_account_fingerprint", return_value="fp"), \
+         patch.object(strategy_d, "_d_relay_reconcile_pending_sell", return_value=True), \
+         patch.object(strategy_d, "_d_relay_reconcile_pending_buy", return_value=True), \
+         patch.object(strategy_d, "_d_relay_pair_save_state"), \
+         patch.object(strategy_d, "load_json_config", return_value={"live_trade": {}}), \
+         patch.object(strategy_d, "_qmt_get", return_value=adapter), \
+         patch.object(strategy_d, "_d_relay_flow_budget", budget), \
+         patch.object(strategy_d, "_d_relay_pair_log") as pair_log:
+        strategy_d._d_relay_execute_pair_slice(state, {})
+    budget.assert_not_called()
+    adapter.place_order.assert_not_called()
+    assert pair_log.call_args.kwargs == {"event": "本片跳过", "note": "行情60秒没更新，不按旧价接力"}
+    assert state["stale_skips"] == 1
+
+
+# ---------- D盘中监控 ----------
+
+def _bare_monitor() -> StrategyDMonitor:
+    mon = StrategyDMonitor.__new__(StrategyDMonitor)
+    mon.logger = Mock()
+    mon.order_placed = False
+    mon.live_order = True
+    mon.quote_stale_age = None
+    mon._quote_stale_notified = False
+    return mon
+
+
+def test_d_monitor_does_not_fire_while_market_quotes_are_stale():
+    mon = _bare_monitor()
+    mon.quote_stale_age = 60.0
+    with patch.object(StrategyDMonitor, "_entry_alignment_allows_new_buy") as alignment, \
+         patch.object(StrategyDMonitor, "_entry_gate_allows_buy") as gate:
+        mon._check_and_fire()
+    alignment.assert_not_called()
+    gate.assert_not_called()
+
+
+def test_d_monitor_tracks_line_lag_and_pushes_once():
+    mon = _bare_monitor()
+    with patch.object(d_monitor, "now_beijing", return_value=at(14, 10)), patch.object(d_monitor, "notify") as notify:
+        mon._update_quote_freshness([quote(ms(14, 9)), quote(ms(14, 8))])
+        assert mon.quote_stale_age == 60.0
+        mon._update_quote_freshness([quote(ms(14, 9))])
+        mon._update_quote_freshness([quote(ms(14, 9, 58)), quote(ms(14, 8))])
+        assert mon.quote_stale_age is None
+        mon._update_quote_freshness([quote(ms(14, 9))])
+    assert notify.call_count == 1
+    assert notify.call_args.args[1] == "⏸️ 行情过时，D暂停开仓判断"
+    warnings = [c.args[0] for c in mon.logger.warning.call_args_list]
+    assert sum("已恢复" in w for w in warnings) == 1

@@ -63,6 +63,8 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    buy_quote_stale_skip,
+    stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
     _qmt_lock,
@@ -1725,6 +1727,12 @@ def _pov_execute_slice(
         if quote is None:
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
+        # 行情过时不按旧价挂单（2026-12-11起）：不计片数、不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回。
+        stale = buy_quote_stale_skip("ACE开盘补仓", ts_code, name_s, quote,
+                                     "行情恢复后下一片按累计成交额补回，仍到10:30收口", it)
+        if stale is not None:
+            _pov_log_slice(_pov_slice_row(it, note=f"行情{stale:.0f}秒没更新,不按旧价挂单,本片跳过"))
+            return
         it["slice_no"] = slice_no + 1
 
         target_amount = float(
@@ -1871,6 +1879,8 @@ def _pov_finalize_item(it: dict[str, Any], log: Any, reason: str) -> None:
     it["done"] = True
     it["finalized"] = True
     it["done_reason"] = reason
+    if stale_skip_text(it):
+        reason = f"{reason}；{stale_skip_text(it)}"
     today_str = today_beijing().strftime("%Y%m%d")
     fq = int(it.get("filled_qty", 0))
     ts_code = str(it["ts_code"])
@@ -2625,6 +2635,25 @@ def _get_e_buy_ts_codes(decisions) -> list[str]:
     return [c for c in codes if c and c.lower() != "nan"]
 
 
+E_STALE_RESUME = "行情恢复后每分钟重新检查，仍到13:30截止"
+
+
+def _e_quotes_stale(ts_codes: list[str], broker_cfg: dict, names: dict[str, str]) -> bool:
+    """E延迟开仓查价格前先看行情新不新（2026-12-11起）：任一只过时，本轮不查价格、不挂单，下一分钟再查。
+
+    不能交给_e_open_price_ok：它返回不通过会被当成涨幅超过开盘价2%，当天直接放弃E。
+    """
+    try:
+        with _qmt_lock:
+            quote_map = _qmt_get(broker_cfg).get_full_tick(list(ts_codes))
+    except Exception as exc:
+        logger().warning("E延迟开仓：查行情时间失败（%s），按原流程查价格。", exc)
+        return False
+    stale = [code for code in ts_codes if buy_quote_stale_skip(
+        "E延迟开仓", code, names.get(code, ""), quote_map.get(code), E_STALE_RESUME) is not None]
+    return bool(stale)
+
+
 def _e_open_price_ok(ts_code: str, tolerance: float = 0.02) -> bool:
     """当前价相比今日开盘价的涨幅是否在 tolerance 以内。"""
     try:
@@ -2688,6 +2717,8 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
         return False
 
     quote = quote_map.get(ts_code)
+    if buy_quote_stale_skip("E延迟开仓", ts_code, name, quote, E_STALE_RESUME) is not None:
+        return False
     ask_prices = getattr(quote, "ask_prices", None) if quote else None
 
     if ask_prices and len(ask_prices) >= 5 and ask_prices[4] > 0:
@@ -2835,6 +2866,7 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
     confirm = config.get("live_trade", {}).get("real_order_confirm_text", "A_SYSTEM_REAL_ORDER_CONFIRMED")
     qmt_enabled = bool(config.get("broker_adapter_enabled")) and bool(config.get("qmt_enabled"))
 
+    e_names = {str(c): str(n) for c, n in zip(rows.get("ts_code", []), rows.get("name", []))}
     log.info("E延迟开仓线程启动：标的 %s，每60秒检查一次，截止13:30。", ts_codes)
     RETRY_INTERVAL_S = 60
     CUTOFF = datetime.time(13, 30)
@@ -2855,6 +2887,10 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
 
         if not market_is_open():
             log.info("E延迟开仓：当前不在连续竞价时段，等待下一轮检查，不提交委托。")
+            continue
+
+        if _e_quotes_stale(ts_codes, broker_cfg, e_names):
+            log.warning("E延迟开仓：行情过时，本轮不查价格、不挂单，%d秒后再查。", RETRY_INTERVAL_S)
             continue
 
         if not all(_e_open_price_ok(code, TOLERANCE) for code in ts_codes):

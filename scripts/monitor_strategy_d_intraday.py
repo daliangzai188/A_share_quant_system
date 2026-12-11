@@ -83,6 +83,7 @@ from src.strategy_d_minute_alignment import (
     replay_completed_minute_path,
 )
 from src.market_rules import market_segment, price_limit_pct
+from src.quote_freshness import market_stale_seconds
 from src.qmt_adapter import MAX_SINGLE_QUOTE_SUBSCRIPTIONS
 from src.strategy_d_spec import (
     D_CHECKPOINT_MAX_AGE_SECONDS,
@@ -246,6 +247,9 @@ class StrategyDMonitor(CheckpointMixin, MarketContextMixin, SignalMixin, OrderMi
         self.path_integrity_failed = False
         self.path_integrity_reason = ""
         self._path_failure_notified = False
+        # 行情线路落后（本轮全市场最新的一只也超过30秒没更新）时的落后秒数；None=行情正常（2026-12-11起）
+        self.quote_stale_age: float | None = None
+        self._quote_stale_notified = False
         # 检查点 I/O 降级与行情路径缺失分开管理。前者可在后续完整扫描并成功写入
         # 新 READY 后恢复；后者涉及真实封板/炸板证据缺口，必须全天 fail-closed。
         self.checkpoint_io_degraded = False
@@ -733,6 +737,7 @@ class StrategyDMonitor(CheckpointMixin, MarketContextMixin, SignalMixin, OrderMi
             )
         updated_count = 0
         failures: list[str] = []
+        round_quotes: list[Any] = []
         for batch in batches:
             try:
                 quotes = self.broker.get_full_tick(batch)
@@ -756,6 +761,8 @@ class StrategyDMonitor(CheckpointMixin, MarketContextMixin, SignalMixin, OrderMi
                 continue
             updated_count += len(quotes)
             self._update_states(quotes)
+            round_quotes.extend(quotes.values())
+        self._update_quote_freshness(round_quotes)
         if failures:
             self.path_integrity_failed = True
             self.path_integrity_reason = (
@@ -841,6 +848,30 @@ class StrategyDMonitor(CheckpointMixin, MarketContextMixin, SignalMixin, OrderMi
                     else ""
                 )
             )
+
+    def _update_quote_freshness(self, quotes: list[Any]) -> None:
+        """本轮全市场最新的行情也过时=行情线路落后：记下落后秒数，_check_and_fire据此不判断买入（2026-12-11起，用户要求）。
+
+        行情更新和检查点照常；开始落后、恢复各记一条警告，当天第一次落后推送一次。
+        """
+        age = market_stale_seconds(quotes, now_beijing())
+        if age is not None and self.quote_stale_age is None:
+            self.logger.warning("⏸️ D：本轮全市场最新的行情也%.0f秒没更新（行情线路落后），不按过时行情判断买入，恢复后再判断。", age)
+            if not self._quote_stale_notified:
+                self._quote_stale_notified = True
+                try:
+                    notify(
+                        "buy_result",
+                        "⏸️ 行情过时，D暂停开仓判断",
+                        f"全市场最新的行情也{age:.0f}秒没更新（QMT行情线路落后），D不按过时行情判断、不开新仓；"
+                        "行情恢复后自动接着判断。今天再遇到不重复推送。",
+                        level="timeSensitive",
+                    )
+                except Exception as exc:
+                    self.logger.warning("D行情过时推送失败（不影响下单流程）：%s", exc)
+        elif age is None and self.quote_stale_age is not None:
+            self.logger.warning("✅ D：行情已恢复（之前落后%.0f秒），接着判断买入。", self.quote_stale_age)
+        self.quote_stale_age = age
 
     def status_line(self) -> str:
         hhmm = now_hhmm()

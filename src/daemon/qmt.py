@@ -17,6 +17,7 @@ from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
+from src.quote_freshness import buy_quote_stale_seconds, market_stale_seconds
 from src.broker_execution_service import IntentBrokerExecutionService
 from src.qmt_adapter import ACTIVE_ORDER_STATUSES, BrokerPositionsUnknownError
 from src.trade_recovery import RecoveryOutcome, TradeRecoveryCoordinator, normalize_broker_positions
@@ -2550,3 +2551,69 @@ def wait_for_trade_recovery_gate() -> None:
                 call=True,
             )
         time.sleep(30)
+
+
+
+def buy_quote_stale_skip(
+    path: str,
+    ts_code: str,
+    name: str,
+    quote: Any,
+    resume: str,
+    item: dict[str, Any] | None = None,
+) -> float | None:
+    """按实时价挂买单前查这只票的行情新不新（2026-12-11起，用户要求：行情落后时买入要有真正的兜底）。
+
+    连续竞价时段内行情超过30秒没更新（src/quote_freshness.py）返回落后秒数，调用方本次不挂单、等行情恢复再补；
+    没过时返回None，照常挂单。
+    """
+    return _record_buy_stale(path, ts_code, name, buy_quote_stale_seconds(quote, now_beijing()), resume, item)
+
+
+def buy_quotes_stale_skip(
+    path: str,
+    label: str,
+    quotes: list[Any],
+    resume: str,
+    item: dict[str, Any] | None = None,
+) -> float | None:
+    """一组候选的行情里最新的一只也过时（行情线路落后）时返回落后秒数，否则None。
+
+    选股时用：某一只封板不动不算落后，全部都不动才算，不拿过时行情判断开盘涨停而放弃当天开仓。
+    """
+    age = market_stale_seconds([q for q in quotes if q is not None], now_beijing())
+    return _record_buy_stale(path, label, "", age, resume, item)
+
+
+def _record_buy_stale(
+    path: str,
+    ts_code: str,
+    name: str,
+    age: float | None,
+    resume: str,
+    item: dict[str, Any] | None,
+) -> float | None:
+    """行情过时：记一条警告，当天每个(买入路径, 股票)第一次推送，item不为空时累计跳过次数和最长落后秒数（收口推送用）。"""
+    if age is None:
+        return None
+    if item is not None:
+        item["stale_skips"] = int(item.get("stale_skips", 0) or 0) + 1
+        item["stale_worst"] = round(max(float(item.get("stale_worst", 0.0) or 0.0), float(age)), 1)
+    who = ("%s %s" % (ts_code, name)).strip()
+    logger().warning("⏸️ [%s] %s 行情%.0f秒没更新，不按旧价挂买单；%s。", path, who, age, resume)
+    _notify_once_per(
+        "buy_stale_quote:%s:%s:%s" % (today_beijing().strftime("%Y%m%d"), path, ts_code),
+        24 * 3600,
+        "⏸️ 行情过时，暂停买入",
+        "%s %s：QMT行情%.0f秒没更新，不按旧价挂买单；%s。今天再遇到行情过时不重复推送，"
+        "收口推送里写跳过了几次。" % (path, who, age, resume),
+        level="timeSensitive",
+    )
+    return age
+
+def stale_skip_text(item: dict[str, Any]) -> str:
+    """收口推送里的一句：因行情过时跳过了几次；没跳过返回空串。"""
+    count = int(item.get("stale_skips", 0) or 0)
+    if count <= 0:
+        return ""
+    return "其中%d次因行情过时（最长%.0f秒没更新）没挂单" % (count, float(item.get("stale_worst", 0.0) or 0.0))

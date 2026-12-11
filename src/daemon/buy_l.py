@@ -56,6 +56,8 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    buy_quote_stale_skip,
+    stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
     _qmt_lock,
@@ -558,6 +560,9 @@ def _l_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
     item["prefill_settled"] = True
 
 
+L_STALE_RESUME = "行情恢复后下一片接着补，仍到10:30收口"
+
+
 def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """L买入POV执行一片：stage=select 时按开盘规则检查首选；stage=pov 时补足剩余目标金额。"""
     log = logger()
@@ -580,6 +585,11 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         streak = float(item.get("streak_mult", 0.0) or 0.0) or loss_streak_multiplier_for(today_str, config)
         ctx = _l_context(today_str, positions_live, float(getattr(account, "total_asset", 0.0) or 0.0), streak)
         budget = _l_budget(config, account, ctx, signal, today_str, streak)
+        # 行情过时不拿旧行情判断开盘涨停（判成涨停就当天放弃L），下一片再查（2026-12-11起）。
+        if buy_quote_stale_skip("L开盘补仓", code, str(signal.get("name", "")), quotes.get(code), L_STALE_RESUME,
+                                item) is not None:
+            _l_note_slice(item, "stale_quote")
+            return
         cand, why = _l_check(signal, quotes, ctx["avoid"], require_open=True)
         if cand is None:
             item["done"], item["done_reason"] = True, "L首选今日买不进（%s），不递补" % why
@@ -604,6 +614,10 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         account = adapter.query_account()
     if quote is None:
         _l_note_slice(item, "no_quote")
+        return
+    # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
+    if buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item) is not None:
+        _l_note_slice(item, "stale_quote")
         return
     if not item.get("open_checked") and not int(item.get("auction_filled_qty", 0) or 0):
         # 竞价没成交的 L 09:26 没确认过开盘价（重启、取不到行情）时在这里补查：开盘涨停按回测口径今天不买（2026-12-02）
@@ -712,6 +726,7 @@ def _l_prefill_text(slices: list[dict[str, Any]]) -> str:
 
 _L_SLICE_WHY = {
     "no_quote": "取不到行情",
+    "stale_quote": "行情过时（超过30秒没更新），不按旧价挂单",
     "small_flow": "这5分钟成交太少，按成交额%.0f%%参与买不到一手",
     "no_cash": "可用资金暂时不够（ACE的买单还冻结着资金）",
     "rejected": "委托未受理",
@@ -780,6 +795,8 @@ def _l_pov_finalize(state: dict[str, Any], reason: str) -> None:
     if item.get("finalized"):
         return
     item["done"], item["finalized"], item["done_reason"] = True, True, reason
+    if stale_skip_text(item):
+        reason = "%s；%s" % (reason, stale_skip_text(item))
     fq = int(item.get("filled_qty", 0) or 0)
     if fq > 0:
         today_str = today_beijing().strftime("%Y%m%d")

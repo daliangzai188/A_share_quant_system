@@ -3,7 +3,7 @@
   "status": "PASS",
   "scenario": "acde_plan_jia_stop_gate_20260919",
   "release_id": "ACDE_PLAN_JIA_STOP_GATE_20260919",
-  "generated_at": "2026-12-10T10:27:08.022098+00:00",
+  "generated_at": "2026-12-11T01:48:57.303908+00:00",
   "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
   "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓）、D历史0笔，回测逐笔对齐与两次独立构建一致",
   "not_covered": [
@@ -178,6 +178,7 @@
     "src/qmt_client_probe.py",
     "src/qmt_inner_adapter.py",
     "src/qmt_single_owner.py",
+    "src/quote_freshness.py",
     "src/release_oos_monitor.py",
     "src/release_oos_robustness.py",
     "src/review_triggers.py",
@@ -218,7 +219,7 @@
     "src/utils/logger.py",
     "src/utils/time_utils.py"
   ],
-  "code_sha256": "5430437a5f92cb922b0ee3a82ec191a50fb9a099e044857f8ab4746414f1716e",
+  "code_sha256": "284930f6b5472c24250c37a9f7bdf6072f97f9537cb64bf2785b48fabf36f171",
   "input_files": [
     "data/research/monthly_acde/20260831/strict_feature_pool.csv",
     "data/research/monthly_acde/20260831/market_sentiment.csv",

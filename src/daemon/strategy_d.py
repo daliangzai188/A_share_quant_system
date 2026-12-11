@@ -74,7 +74,7 @@ from src.daemon.plans import (
     read_cached_combined_decisions,
     st_open_forbidden,
 )
-from src.daemon.qmt import SharedQMTBrokerProxy, _qmt_get, _qmt_lock
+from src.daemon.qmt import SharedQMTBrokerProxy, _qmt_get, _qmt_lock, buy_quote_stale_skip, stale_skip_text
 from src.daemon.orders import _confirm_fill, _try_cancel_order
 from src.daemon.sell import (
     _assert_exit_live_allowed,
@@ -1033,6 +1033,9 @@ def _d_relay_submit_sell(
     return True
 
 
+D_RELAY_STALE_RESUME = "行情恢复后下一片接着接力，仍到10:30收口"
+
+
 def _d_relay_execute_pair_slice(state: dict[str, Any], broker_cfg: dict) -> None:
     """执行一轮：先消化已释放资金，再安全卖D一片并立即买候选一片。"""
     status = str(state.get("status", "")).upper()
@@ -1063,6 +1066,15 @@ def _d_relay_execute_pair_slice(state: dict[str, Any], broker_cfg: dict) -> None
     next_quote = quote_map.get(next_code)
     if next_quote is None:
         _d_relay_pair_log(state, event="本片跳过", note="候选行情为空")
+        return
+    # 行情过时不按旧价接力（2026-12-11起）：卖D、买候选都按实时价挂单，任一边过时本片跳过，不更新成交额基线，
+    # 行情恢复后下一片按这段时间的真实成交额接着接力。
+    stale = buy_quote_stale_skip("D接力", next_code, str(candidate.get("name", "")), next_quote,
+                                 D_RELAY_STALE_RESUME, state)
+    if stale is None and d_quote is not None:
+        stale = buy_quote_stale_skip("D接力", d_code, str(d.get("name", "")), d_quote, D_RELAY_STALE_RESUME, state)
+    if stale is not None:
+        _d_relay_pair_log(state, event="本片跳过", note="行情%.0f秒没更新，不按旧价接力" % stale)
         return
 
     buy_participation = float(live_cfg.get("d_relay_pair_buy_participation", live_cfg.get("pov_participation", 0.10)))
@@ -1177,6 +1189,8 @@ def _d_relay_finalize(state: dict[str, Any], reason: str) -> None:
         return
     state["status"] = "DONE"
     state["done_reason"] = reason
+    if stale_skip_text(state):
+        reason = "%s；%s" % (reason, stale_skip_text(state))
     state["completed_at"] = now_beijing().isoformat()
     _d_relay_pair_save_state(state)
     d = state.get("d", {})
