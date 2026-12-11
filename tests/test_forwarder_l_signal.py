@@ -394,6 +394,30 @@ def test_external_checks_failure_never_stops_other_duties_and_alerts_once_late(m
         assert "checks_error" not in runner                                      # 恢复正常后清掉
 
 
+def test_external_checks_missing_input_reports_late_without_scheduler_exception(tmp_path, monkeypatch):
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path / "checks")
+    monkeypatch.setattr(F, "CHECKS", PATH)
+    monkeypatch.setattr(F, "EXPORT_DIR", tmp_path)
+    pushed = []
+    push = lambda title, body, alert: pushed.append((title, body, alert)) or True
+    runner = {}
+    F.run_checks_safely("live", runner, now=dt.datetime(2026, 11, 26, 22, 29, tzinfo=BJ), days=DAYS, push=push)
+    assert not pushed
+    F.run_checks_safely("live", runner, now=dt.datetime(2026, 11, 26, 22, 30, tzinfo=BJ), days=DAYS, push=push)
+    assert "checks_error" not in runner
+    assert len(pushed) == 1 and "未收到QMT成交汇总导出" in pushed[0][1]
+    assert (F.CHECKS_DIR / "failed_20261126.json").is_file()
+
+
+def test_external_checks_do_not_warn_after_the_daily_report_was_delivered(tmp_path, monkeypatch):
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    (tmp_path / "daily_20261126.json").write_text("{}", encoding="utf-8")
+    pushed = []
+    F.alert_checks_not_run("live", {}, now=dt.datetime(2026, 11, 26, 22, 30, tzinfo=BJ), days=DAYS,
+                           push=lambda *args: pushed.append(args) or True)
+    assert not pushed
+
+
 def test_main_loop_uses_the_guarded_schedulers():
     source = PATH.read_text(encoding="utf-8")
     assert "run_checks_safely(args.mode, runner)" in source

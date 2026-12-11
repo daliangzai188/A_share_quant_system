@@ -495,13 +495,15 @@ def main() -> int:
         traceback.print_exc()
         late = dt.datetime.now(BJ).strftime('%H%M') >= '2230'
         flag = WORK / ('failed_%s.json' % args.signal_date)
-        if late and not args.no_push and not flag.exists():
+        daily_flag = WORK / ('daily_%s.json' % args.signal_date)
+        if late and not args.no_push and not flag.exists() and not daily_flag.exists():
             import scripts.update_equity_curve_stop as prod
-            prod.notify('⚠️ 今天的方案甲策略日报没有生成',
-                        '%s: %s。QMT外的策略检查今天没有完成，次日停手判定不受影响。'
-                        '请在Claude发送：甲·临时复核（先修好这项检查）。' % (type(exc).__name__, exc),
-                        level='timeSensitive')
-            flag.write_text('{}', encoding='utf-8')
+            sent = prod.notify('⚠️ 今天的方案甲策略日报没有生成',
+                               '%s: %s。QMT外的策略检查今天没有完成，次日停手判定不受影响。'
+                               '请在Claude发送：甲·临时复核（先修好这项检查）。' % (type(exc).__name__, exc),
+                               level='timeSensitive')
+            if sent:
+                flag.write_text('{}', encoding='utf-8')
         return 1
 
 
