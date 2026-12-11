@@ -180,6 +180,27 @@ class StaleQuoteCloseFlowTest(unittest.TestCase):
         with patch_daemon("now_beijing", return_value=NOW_1455.replace(minute=59)):
             self.assertEqual(sell._close_sell_price(quote, quote.ts_code, _config(), MagicMock())[0], 4.5)
 
+    def test_卖出POV不消耗旧行情及上一个有效样本(self) -> None:
+        position = _positions()[1]
+        quote = _quotes_1209({}, {"time": _ms(13, 56)})[position["ts_code"]]
+        adapter = MagicMock()
+        adapter.get_full_tick.return_value = {position["ts_code"]: quote}
+        last_valid = NOW_1455.replace(minute=40)
+        plan = {"pos": position, "prev_cum": 100_000, "last_sample_at": last_valid, "own_fill_since_sample": 10}
+        with patch_daemon("now_beijing", return_value=NOW_1455.replace(minute=45)), \
+             patch_daemon("today_beijing", return_value=TODAY), \
+             patch_daemon("load_json_config", return_value=_config()), \
+             patch_daemon("_assert_exit_live_allowed"), \
+             patch_daemon("_broker_position_quantities", return_value=(4800, 4800)), \
+             patch_daemon("_qmt_get", return_value=adapter), \
+             patch_daemon("_record_exit_pov_slice") as record, \
+             patch_daemon("_place_exit_order_with_intent") as place:
+            sell_pov._exit_pov_slice(plan, {}, 0.25, MagicMock())
+        self.assertEqual(plan["prev_cum"], 100_000)
+        self.assertEqual(plan["last_sample_at"], last_valid)
+        self.assertEqual(plan["own_fill_since_sample"], 10)
+        self.assertIn("没更新", record.call_args.kwargs["note"])
+        place.assert_not_called()
 
     def test_收盘集合竞价按跌停限价_不用落后的盘口(self) -> None:
         quotes = _quotes_1209({"time": _ms(14, 41, 0)}, {"timetag": "20261209 13:56:00"})

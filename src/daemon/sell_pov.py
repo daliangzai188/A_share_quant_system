@@ -486,13 +486,15 @@ def _exit_pov_slice(
                 quote = adapter.get_full_tick([ts_code]).get(ts_code)
                 broker_total, broker_can_use = _broker_position_quantities(adapter, ts_code)
                 orders = adapter.query_orders()
-            if quote is None:
-                _record_exit_pov_slice(plan, status="跳过", note="行情为空")
+            sampled_at = now_beijing()
+            problem = _exit_quote_problem(quote, sampled_at, lt)
+            if problem:
+                log.warning("[卖出POV] %s %s，跳过本片。", ts_code, problem)
+                _record_exit_pov_slice(plan, status="跳过", note=problem)
                 return
             last = float(getattr(quote, "last_price", 0.0) or 0.0)
             cum = float(getattr(quote, "amount", 0.0) or 0.0)
             prev = float(plan.get("prev_cum", 0.0) or 0.0)
-            sampled_at = now_beijing()
             last_sample_at = plan.get("last_sample_at")
             own_fill = float(plan.pop("own_fill_since_sample", 0.0) or 0.0)
             plan["prev_cum"] = cum
