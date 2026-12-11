@@ -1919,6 +1919,8 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
 
     def test_existing_pov_executes_recalculated_actual_amount_gap(self) -> None:
         """即使盘前原计划不需拆分，开盘后也能用现有POV补真实金额缺口。"""
+        now = datetime.datetime(2026, 8, 3, 9, 35, 10, tzinfo=trading_daemon.BEIJING_TZ)
+
         class FakeAdapter:
             def __init__(self) -> None:
                 self.requests: list[OrderRequest] = []
@@ -1938,6 +1940,7 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
                         open_price=10.0,
                         upper_limit=11.0,
                         amount=100_000_000.0,
+                        raw={"time": now.timestamp()},
                     )
                 }
 
@@ -1978,7 +1981,7 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
             is_terminal=True,
             is_filled=True,
         )
-        with patch_daemon("_qmt_get", return_value=adapter), patch_daemon(
+        with patch_daemon("now_beijing", return_value=now), patch_daemon("_qmt_get", return_value=adapter), patch_daemon(
             "_has_pending_buy_for_code", return_value=False
         ), patch_daemon(
             "_today_local_entry_cost", return_value=770_000.0

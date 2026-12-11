@@ -102,13 +102,19 @@ ACE_ITEM = dict(ts_code="002173.SZ", name="创新医疗", strategy_leg="C", sign
                 equity_snapshot=98705.0, exit_n=3, filled_qty=0, cost_amt=0.0, slice_no=1, prev_cum_amount=3.0e7)
 
 
-def _ace_slice(item: dict, tick: int, *, submit: Mock | None = None) -> tuple[Mock, Mock, Mock]:
+def _ace_slice(
+    item: dict,
+    tick: int | None,
+    *,
+    submit: Mock | None = None,
+    now: datetime.datetime = at(10, 0),
+) -> tuple[Mock, Mock, Mock]:
     adapter = Mock()
     adapter.query_account.return_value = SimpleNamespace(total_asset=98705.0, available_cash=79000.0)
     adapter.query_positions.return_value = []
     adapter.get_full_tick.return_value = {"002173.SZ": quote(
         tick, last_price=14.70, open_price=14.66, upper_limit=15.84, amount=5.0e7)}
-    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+    with patch_daemon("now_beijing", return_value=now), patch_daemon("today_beijing", return_value=DAY), \
          patch_daemon("_notify", return_value=True) as notify, \
          patch.object(buy, "_has_pending_buy_for_code", return_value=False), \
          patch.object(buy, "_qmt_get", return_value=adapter), \
@@ -146,6 +152,16 @@ def test_ace_pause_is_pushed_once_per_day_per_stock():
     assert len(pushes) == 1
     assert pushes[0].startswith("ACE开盘补仓 002173.SZ 创新医疗：QMT行情45秒没更新，不按旧价挂买单；"
                                 "行情恢复后下一片按累计成交额补回，仍到10:30收口。")
+
+
+@pytest.mark.parametrize("tick", [None, ms(14, 55) - 86_400_000])
+def test_ace_first_slice_never_places_from_missing_or_yesterday_timestamp(tick):
+    item = dict(ACE_ITEM, slice_no=0)
+    submit = Mock()
+    _ace_slice(item, tick, now=at(9, 30, 10), submit=submit)
+    submit.assert_not_called()
+    assert item["slice_no"] == 0 and item["prev_cum_amount"] == ACE_ITEM["prev_cum_amount"]
+    assert item["stale_skips"] == 1
 
 
 def test_ace_close_push_says_how_many_slices_were_skipped():
@@ -338,14 +354,78 @@ def test_e_delayed_loop_waits_for_fresh_quotes_instead_of_giving_up():
     assert len(_pauses(notify)) == 1 and "E延迟开仓 600000.SH 浦发银行" in _pauses(notify)[0]
 
 
-def test_e_quotes_stale_helper():
+def test_e_fresh_quotes_returns_the_snapshot_that_was_checked():
     adapter = Mock()
     with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
          patch_daemon("_notify", return_value=True), patch.object(buy, "_qmt_get", return_value=adapter):
-        adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59, 50))}
-        assert buy._e_quotes_stale(["600000.SH"], {}, {}) is False
+        fresh = {"600000.SH": quote(ms(9, 59, 50), last_price=10.15, open_price=10.0)}
+        adapter.get_full_tick.return_value = fresh
+        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is fresh
+        assert buy._e_open_price_ok("600000.SH", fresh["600000.SH"]) is True
         adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59))}
-        assert buy._e_quotes_stale(["600000.SH"], {}, {}) is True
+        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is None
+        adapter.get_full_tick.side_effect = RuntimeError("行情未返回")
+        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is None
+
+
+def test_e_fresh_but_unusable_open_is_not_a_terminal_chase_rejection():
+    assert buy._e_open_price_ok("600000.SH", quote(ms(9, 59, 50), last_price=10.15)) is None
+    assert buy._e_open_price_ok("600000.SH", quote(ms(9, 59, 50), last_price=10.5, open_price=10.0)) is False
+
+
+@pytest.mark.parametrize("last, expected_price", [(10.15, 10.20), (10.25, None)])
+def test_e_delayed_submit_checks_the_new_snapshot_and_caps_the_limit(last, expected_price):
+    from src.portfolio_ace_m import GATE_FULL
+
+    adapter = Mock()
+    adapter.query_account.return_value = SimpleNamespace(total_asset=100_000, available_cash=100_000)
+    adapter.query_positions.return_value = []
+    adapter.get_full_tick.return_value = {
+        "600000.SH": quote(ms(9, 59, 58), last_price=last, open_price=10.0,
+                           ask_prices=[10.31, 10.32, 10.33, 10.34, 10.35])
+    }
+    adapter.place_order.return_value = SimpleNamespace(accepted=False, message="模拟停止")
+    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
+         patch("src.live_order_gateway.LiveOrderGateway", autospec=True), \
+         patch.object(buy, "_qmt_get", return_value=adapter), \
+         patch.object(buy, "st_open_forbidden", return_value=False), \
+         patch.object(buy, "_ace_gate_mode_for", return_value=GATE_FULL), \
+         patch.object(buy, "loss_streak_multiplier_for", return_value=1.0):
+        buy._e_place_order_direct("600000.SH", "浦发银行", 1000, "20261210", "E", 1, {"live_trade": {}}, {}, "")
+    if expected_price is None:
+        adapter.place_order.assert_not_called()
+    else:
+        adapter.place_order.assert_called_once()
+        request = adapter.place_order.call_args.args[0]
+        assert request.price == expected_price
+        assert request.submit_deadline == "13:30:00"
+
+
+@pytest.mark.parametrize("tick, expected_source, expected_cap", [
+    (ms(14, 55) - 86_400_000, "fallback", 5_000),
+    (None, "fallback", 5_000),
+    (ms(9, 23), "fallback", 5_000),
+    (ms(9, 24), "auction", 15_000),
+])
+def test_e_auction_sizes_only_from_current_indicative_data(tick, expected_source, expected_cap):
+    market_quote = quote(tick, amount=150_000, volume=1_500, last_price=10.0, upper_limit=11.0)
+    adapter = Mock()
+    adapter.get_full_tick.return_value = {"600000.SH": market_quote}
+    row = {"ts_code": "600000.SH", "name": "浦发银行", "round_lot_shares": 2000,
+           "reference_price": 10.0, "live_hard_cap_amount": 22_000,
+           "signal_date": "20261210", "planned_exit_date": "20261214"}
+    capacity = []
+    with patch_daemon("now_beijing", return_value=at(9, 24, 10)), \
+         patch.object(buy, "_qmt_get", return_value=adapter), \
+         patch.object(buy, "_premarket_buy_price", return_value=(11.0, "涨停价")) as order_price, \
+         patch.object(buy, "_track_execution"), \
+         patch.object(buy, "st_open_forbidden", return_value=False), \
+         patch.object(buy, "_e_auction_submit") as submit:
+        buy._e_auction_buy_one({}, "20261211", False, False, None, row, 5_000,
+                               capacity, Mock(), [], 0.10, [], [])
+    assert capacity[0]["source"] == expected_source and capacity[0]["cap"] == expected_cap
+    assert order_price.call_args.args[0] is (market_quote if expected_source == "auction" else None)
+    submit.assert_called_once()
 
 
 # ---------- D接力 ----------
