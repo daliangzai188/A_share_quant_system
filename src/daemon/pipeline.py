@@ -42,6 +42,7 @@ from src.daemon.qmt import _qmt_get, _qmt_lock
 from src.close_data_check import (
     close_plan_input_signature,
     invalidate_close_plan_generation,
+    load_stale_snapshot_note,
     mark_close_plan_generation,
     settings_from_config,
 )
@@ -494,7 +495,8 @@ def _post_market_finish(offline, target_str, failed_steps, target_date, live_fil
     # 原顺序 push 在前、summary 在后，push 会读到上一次旧计划；必须先生成本次
     # 串行单仓结论，再推送“82.5%开仓”或“旧仓未清空不买”的准确结果。
     _log_decision_chain_summary(target_str)
-    push_open_plan_notification("收盘")   # 收盘流水线完成→推明日开仓计划(有则详细/无则明示)
+    if not (verified_run and load_stale_snapshot_note(PROJECT_ROOT, target_str)):
+        push_open_plan_notification("收盘")  # 快照落后的批次由数据核对完成通知附正式计划。
     report_signal_readiness_summary(target_str)
     if not verified_run and not report_next_trade_factor_readiness(target_str):
         logger().warning("⚠️ 明日开盘因子尚未完全就绪，本次不标记收盘完成；5分钟后自动重试")

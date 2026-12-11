@@ -2,11 +2,10 @@
 
 每2分钟看一次（后台线程，只在配置 close_data_check.enabled 打开时做事）：
 1. 收盘采集因为行情快照过时拒绝补当天日线时（data/state/close_snapshot_stale.json），推一次说明，流水线自己等QMT日线到齐重跑。
-   之后要有结果（2026-12-10用户要求：不能只说“不用处理”，兜底成没成功、最终怎样都要说）：流水线走完推一次“✅已补齐、明日计划
-   已生成”（写明当天日线来自QMT还是Tushare、和Tushare核对到哪一步）；到17:30还没走完推一次“仍在等”，写明卡在哪
+   之后要有结果（2026-12-10用户要求：不能只说“不用处理”，兜底成没成功、最终怎样都要说）：数据和本批收盘计划核对通过后推最终结果（附数据来源及正式开仓结论）；到17:30还没走完推一次“仍在等”，写明卡在哪
    （QMT日线、Tushare核对数据各到了没有）和接下来怎么办；23:00仍没走完照旧由收盘流水线推“到23:00仍未完成”。
 2. 收盘流水线跑完、QMT宿主收到Tushare参考数据（data/reference/close_reference.json）后，用 src/close_data_check.py 逐日逐只比：
-   - 一致 → 记“已核对一致”（只记日志，第二天08:50的计划推送写上这一句）；
+   - 一致 → 记“已核对一致”；行情快照落后的批次另发补齐结果和计划；
    - 不一致 → 推送“正在自动重算”，后台重跑这一天的收盘流水线（QMT采集会重新生成不一致的日子、仍不一致就整天改用Tushare
      数据），跑完再比；一致了推送改正前后的计划并重推开仓计划，最多重算 max_repairs 次；
    - 重算后仍不一致、或到执行日 repair_cutoff 还没核对通过 → 推送“ACE、M不开新仓”（L不受影响）。
@@ -23,10 +22,10 @@ from typing import Any
 
 from src.close_data_check import (
     REPAIR_NOTE_PATH,
-    STALE_NOTE_PATH,
     VERIFIED,
     check_against_reference,
     load_reference,
+    load_stale_snapshot_note,
     read_status,
     reference_digest,
     settings_from_config,
@@ -44,7 +43,7 @@ REPAIR_LEAD_MINUTES = 30          # 截止时间前30分钟起不再发起新的
 TERMINAL = ("failed", "unavailable")
 STALE_WAIT_REMINDER = datetime.time(17, 30)   # 行情落后的日子到这时流水线还没走完，推一次进展（正常日子约15:20走完）
 _STALE_PUSHED: set[str] = set()
-_STALE_FOLLOWUP_PUSHED: set[str] = set()      # "done:日期" / "waiting:日期"
+_STALE_FOLLOWUP_PUSHED: set[str] = set()      # "done:日期:批次" / "waiting:日期"
 
 
 def _mmdd(day: str) -> str:
@@ -118,15 +117,12 @@ def _repair_note_text(signal_date: str) -> str:
 
 
 def _push_stale_note(now: datetime.datetime, settings: dict[str, Any]) -> None:
-    try:
-        note = json.loads((PROJECT_ROOT / STALE_NOTE_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    day = now.strftime("%Y%m%d")
+    note = load_stale_snapshot_note(PROJECT_ROOT, day)
+    if note is None or day in _STALE_PUSHED:
         return
-    day = str(note.get("trade_date", ""))
-    if day != now.strftime("%Y%m%d") or day in _STALE_PUSHED:
+    if _stale_pipeline_generation(day, settings):
         return
-    if _stale_pipeline_generation(now, settings):
-        return                       # 流水线已经走完（例如换版重启后），由下方补齐结果说明
     head = "收盘采集时有%s只股票的行情快照停在%s以前（最早%s，最晚%s），行情线路可能落后。系统没有用过时快照，" % (
         note.get("first_count", note.get("count")), note.get("min_clock"), note.get("earliest"), note.get("latest"))
     title = "⚠️ %s行情快照落后，改从QMT服务器下载当天日线" % _mmdd(day)
@@ -140,14 +136,6 @@ def _push_stale_note(now: datetime.datetime, settings: dict[str, Any]) -> None:
     sent = _notify_once_per("close_snapshot_stale:%s" % day, 24 * 3600, title, body, level="active")
     if sent:
         _STALE_PUSHED.add(day)
-
-
-def _stale_note_for(day: str) -> dict[str, Any] | None:
-    try:
-        note = json.loads((PROJECT_ROOT / STALE_NOTE_PATH).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    return note if str(note.get("trade_date", "")) == day else None
 
 
 def _daily_source_text(day: str, stale: dict[str, Any]) -> str:
@@ -166,39 +154,49 @@ def _daily_source_text(day: str, stale: dict[str, Any]) -> str:
     return "，".join(bits) or "当天日线来自QMT"
 
 
-def _reference_text(day: str, generation: str) -> str:
-    reference = load_reference(PROJECT_ROOT)
-    entry = read_status(PROJECT_ROOT).get(day) or {}
-    if entry.get("status") in VERIFIED and entry.get("plan_generation") == generation:
-        return "已和Tushare逐只核对一致"
-    if reference and str(reference.get("signal_date")) == day:
-        return "Tushare核对数据已收到，正在逐只核对，核对通过才开仓（ACE、M）"
-    return "Tushare核对数据还没发布，发布后自动逐只核对，核对通过才开仓（ACE、M）"
-
-
-def _stale_pipeline_generation(now: datetime.datetime, settings: dict[str, Any]) -> str | None:
-    if _pipeline_running() or not pipeline.post_market_marker_path(now.date()).exists():
+def _stale_pipeline_generation(day: str, settings: dict[str, Any]) -> str | None:
+    signal = datetime.datetime.strptime(day, "%Y%m%d").date()
+    if _pipeline_running() or not pipeline.post_market_marker_path(signal).exists():
         return None
-    action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
-    return verified_plan_generation(PROJECT_ROOT, now.strftime("%Y%m%d"), action_date, settings)
+    action_date = next_n_trade_days(signal, 1).strftime("%Y%m%d")
+    return verified_plan_generation(PROJECT_ROOT, day, action_date, settings)
 
 
-def _push_stale_followup(now: datetime.datetime, settings: dict[str, Any]) -> None:
-    """行情快照落后的日子：流水线走完推“已补齐”，到17:30还没走完推“仍在等”。各推一次。"""
-    day = now.strftime("%Y%m%d")
-    note = _stale_note_for(day)
-    if note is None or "done:" + day in _STALE_FOLLOWUP_PUSHED:
+def _before_open_notice(now: datetime.datetime, action_date: str) -> bool:
+    """执行日的08:50起由既有早盘推送接手。"""
+    today = now.strftime("%Y%m%d")
+    return today < action_date or (today == action_date and now.time() < datetime.time(8, 50))
+
+
+def _push_stale_followup(now: datetime.datetime, settings: dict[str, Any], signal: datetime.date, result: str) -> None:
+    """到17:30提示进展，本批数据与计划核对通过后再发最终通知。"""
+    day = signal.strftime("%Y%m%d")
+    note = load_stale_snapshot_note(PROJECT_ROOT, day)
+    if note is None:
         return
-    generation = _stale_pipeline_generation(now, settings)
-    if generation:
-        action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
-        title = "✅ %s收盘数据已补齐，明日计划已生成" % _mmdd(day)
-        body = ("15:10行情快照落后的问题已经处理完：收盘流水线%s走完，%s；%s。明日开仓计划已另行推送：%s。" % (
-            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day, generation), _plan_brief(action_date)))
-        if _notify_once_per("close_snapshot_stale_done:%s" % day, 24 * 3600, title, body, level="active"):
-            _STALE_FOLLOWUP_PUSHED.add("done:" + day)
+    action_date = next_n_trade_days(signal, 1).strftime("%Y%m%d")
+    if result in VERIFIED:
+        entry = read_status(PROJECT_ROOT).get(day) or {}
+        generation = entry.get("plan_generation")
+        key = f"done:{day}:{generation}"
+        if (generation and key not in _STALE_FOLLOWUP_PUSHED and _before_open_notice(now, action_date)
+                and not _pipeline_running() and pipeline.post_market_marker_path(signal).exists()):
+            if reports.push_recovered_close_plan(day, action_date, generation, _daily_source_text(day, note)):
+                _STALE_FOLLOWUP_PUSHED.add(key)
+                _STALE_PUSHED.add(day)
+        return
+    if result in TERMINAL or day != now.strftime("%Y%m%d"):
         return
     if now.time() < STALE_WAIT_REMINDER or "waiting:" + day in _STALE_FOLLOWUP_PUSHED:
+        return
+    if _stale_pipeline_generation(day, settings):
+        ref = load_reference(PROJECT_ROOT)
+        verifying = ("Tushare核对数据已收到，正在逐只核对" if ref and str(ref.get("signal_date")) == day
+                     else "正在等待Tushare核对数据")
+        title = f"⏳ {_mmdd(day)} 收盘日线已补齐，待核对"
+        body = f"{_daily_source_text(day, note)}。{verifying}。核对通过后显示{_mmdd(action_date)}的最终开仓计划。"
+        if _notify_once_per("close_snapshot_stale_waiting:%s" % day, 24 * 3600, title, body, level="active"):
+            _STALE_FOLLOWUP_PUSHED.add("waiting:" + day)
         return
     reference = load_reference(PROJECT_ROOT)
     has_reference = bool(reference and str(reference.get("signal_date")) == day)
@@ -259,10 +257,15 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     if not settings["enabled"]:
         return "disabled"
     _push_stale_note(now, settings)
-    _push_stale_followup(now, settings)
+    signal = _expected_signal_date()
+    result = _check_close_data(now, settings, signal)
+    _push_stale_followup(now, settings, signal, result)
+    return result
+
+
+def _check_close_data(now: datetime.datetime, settings: dict[str, Any], signal: datetime.date) -> str:
     if _pipeline_running():
         return "pipeline_running"
-    signal = _expected_signal_date()
     signal_date = signal.strftime("%Y%m%d")
     action_date = next_n_trade_days(signal, 1).strftime("%Y%m%d")
     entry = dict(read_status(PROJECT_ROOT).get(signal_date) or {})
@@ -310,7 +313,10 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
             entry["plan_after"] = _plan_brief(action_date)
             entry["repair_note"] = _repair_note_text(signal_date)
         _write(signal_date, entry, now)
-        if corrected and status != "corrected":
+        use_recovery_notice = (corrected and _before_open_notice(now, action_date)
+                               and bool(load_stale_snapshot_note(PROJECT_ROOT, signal_date))
+                               and pipeline.post_market_marker_path(signal).exists())
+        if corrected and status != "corrected" and not use_recovery_notice:
             title = ("✅ %s收盘计划已重算" if only_plan
                      else "✅ %s收盘数据已改正，计划已重算") % _mmdd(signal_date)
             body = "%s。%s，数据与Tushare逐只核对一致。计划：%s → %s。" % (

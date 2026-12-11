@@ -322,3 +322,81 @@ def test_new_framework_nov27_a_and_l_plan_includes_reduced_targets_and_excludes_
         assert "ACE今天有开仓计划或持仓，M不开仓" in body
     else:
         assert "M：无候选" in body
+
+
+def test_recovered_plan_uses_existing_notice_and_close_budget_without_broker(notice, monkeypatch, tmp_path):
+    env = notice
+    env.plan.update({"final_buy": None, "live_sizing": None, "d_notice": "D不启动｜L计划占用",
+                     "candidate_artifacts": {leg: {"calculated": True, "candidate_count": 0} for leg in "ACE"}})
+    env.config["portfolio_framework"] = "ace_m_l"
+    env.l_signal = {"l_version": L_VERSION, "status": "SIGNAL_READY", "planned_buy_date": "20261118",
+                    "ts_code": "301311.SZ", "name": "昆船智能", "l_allowed": True}
+    snapshot = tmp_path / "account_daily.csv"
+    snapshot.write_text(
+        "date,total_asset,available_cash,ace_market_value,m_market_value,l_market_value\n"
+        "20261116,10000,9000,0,0,0\n20261117,68126,68126,0,0,0\n", encoding="utf-8")
+    monkeypatch.setattr(reports, "ACCOUNT_DAILY_PATH", snapshot)
+    monkeypatch.setattr(reports, "_log_decision_chain_summary", lambda _signal: env.plan)
+    assert not reports.push_recovered_close_plan("20261117", "20261118", "verified", "QMT补采100只")
+    _, title, body = env.notify.call_args.args
+    assert title == "✅ 11-17 收盘数据已补齐并核对通过"
+    assert "Tushare 逐只核对一致" in body and "11-18 开仓计划" in body
+    assert "L计划：昆船智能(301311.SZ)" in body and "预估开仓约4.09万" in body
+    assert "无新开仓" not in body and "ACE计划未知" not in body
+
+
+def test_recovered_plan_records_delivery_compares_and_respects_morning_receipt(tmp_path, monkeypatch):
+    import json
+
+    from src.daemon import plan_notice as notification
+
+    path = tmp_path / "notify.json"
+    monkeypatch.setattr(notification, "now_beijing", lambda: datetime(2026, 12, 11, 17, 58))
+    sections = {"开仓计划": "📋 明日无新开仓计划", "ACE": "ACE无候选", "D": "D不启动",
+                "M": "M无候选", "L": "L已有持仓", "持仓安排": "L 海正生材 541股，计划12-14 14:55平仓"}
+    notify = Mock(return_value=True)
+
+    def send(parts=sections, generation=None, occasion="收盘"):
+        recovery = ("20261211", generation, "QMT补采5551只，Tushare补齐28只") if generation else None
+        return notification.deliver_open_plan_notice(
+            path, "20261214", occasion, "开仓计划", "模板", parts, notify, recovery=recovery
+        )
+
+    assert send()
+    assert send(generation="a")
+    _, title, body = notify.call_args.args
+    assert title == "✅ 12-11 收盘数据已补齐并核对通过"
+    assert "📋 12-14 开仓计划｜无新开仓" in body and "541股，计划12-14 14:55平仓" in body
+    assert "与 17:58 已推送的计划一致" in body
+    assert send(generation="a") and send(generation="b") and notify.call_count == 2
+
+    changed = dict(sections, M="M计划：清研环境(301288.SZ)｜目标17.5%，预计1.19万")
+    notify.return_value = False
+    assert not send(changed, "c")
+    assert json.loads(path.read_text())["recovered_plan"] == ["20261214", "a"]
+    notify.return_value = True
+    assert send(changed, "c")
+    _, title, body = notify.call_args.args
+    assert title == "📋 12-14 开仓计划更新" and "M原为「M无候选」，现为「M计划：清研环境" in body
+
+    assert send(occasion="早盘")
+    notify.reset_mock()
+    assert send(sections, "d")
+    notify.assert_not_called()
+    assert json.loads(path.read_text())["last_pushed"] == "20261214-早盘"
+
+
+@pytest.mark.parametrize("old_record", [{}, {"close_plan": "invalid"},
+                                       {"close_plan": {"action_date": "20261214", "sections": {}}}])
+def test_recovery_does_not_claim_matching_contents_from_legacy_marker(tmp_path, old_record):
+    import json
+
+    path = tmp_path / "notify.json"
+    path.write_text(json.dumps({"last_pushed": "20261214-收盘", **old_record}), encoding="utf-8")
+    notify = Mock(return_value=True)
+    assert plan_notice.deliver_open_plan_notice(
+        path, "20261214", "收盘", "", "", {"开仓计划": "📋 明日无新开仓计划"}, notify,
+        recovery=("20261211", "new", "日线已补齐"),
+    )
+    assert "无新开仓" in notify.call_args.args[2]
+    assert "已推送的计划一致" not in notify.call_args.args[2]

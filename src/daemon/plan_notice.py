@@ -1,18 +1,20 @@
-"""开仓计划推送里L那一行的摘要，和“L持仓或L计划占用时D不启动”的说明（ACE+M+L新框架，2026-11-26；只读，不参与下单）。
-
-从 reports.py 拆出（reports 到了生产代码单文件3000行的上限）；现行框架下两个函数都返回空，推送和决策链与原来相同。
-"""
+"""开仓计划通知的展示、持仓说明和发送记录。"""
 from __future__ import annotations
 
+import csv
+import json
+import math
+import threading
+from pathlib import Path
 from typing import Any
 
-from src.utils.config import load_json_config
+from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing
 from src.open_plan_notification import ace_notice_has_plan, l_plan_notice
-from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, L_LEG, l_target_pct, position_in_family
+from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, l_target_pct, position_in_family
 from src.rolling_signal_store import SIGNAL_READY
-from src.daemon.common import PROJECT_ROOT, logger
-from src.daemon.state import load_positions
+from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, logger
+from src.daemon.state import _position_manual_exit_only, load_positions
 from src.daemon.plans import framework_from_config, has_open_local_position, loss_streak_multiplier_for
 from src.daemon.buy_l import L_POV_END_TIME, L_SIGNAL_RECENT_PATH
 
@@ -60,3 +62,166 @@ def l_blocks_d_reason(action_date: str, positions: list[dict[str, Any]], day_lab
             position_in_family(position, L_LEG) for position in positions):
         return f"L持仓或L开仓计划占用资金，D{day_label}不启动（D只在账户含M、L完全空仓时运行）"
     return ""
+
+
+def _format_candidate_stock(candidate: dict[str, Any]) -> str:
+    """把单腿第一名格式化为统一的“代码+名称”，只用于播报。"""
+
+    code = str(candidate.get("ts_code", "") or "").strip()
+    name = str(candidate.get("name", "") or "").strip()
+    return " ".join(part for part in (code, name) if part) or "候选信息缺失"
+
+
+def _format_strategy_candidate(strategy: str, candidate: dict[str, Any]) -> str:
+    """把单腿第一名格式化为统一的“策略+代码+名称”，只用于播报。"""
+
+    return f"{strategy}策略 {_format_candidate_stock(candidate)}"
+
+
+def _ace_no_open_plan_reason(plan: dict[str, Any]) -> str:
+    """无正式计划时区分持仓阻断、只读候选、零候选与产物未知。"""
+    candidates = plan.get("broadcast_candidates") or {}
+    reasons = plan.get("readonly_candidate_reasons") or {}
+    candidate_lines = [
+        _format_strategy_candidate(leg, candidates[leg])
+        + (f"（{reasons[leg]}）" if reasons.get(leg) else "")
+        for leg in ACE_STATIC_LEGS if leg in candidates
+    ]
+    if plan.get("ace_blocked_by_holdings"):
+        body = "ACE不开新仓：当前ACE仍有未平仓旧仓，确认实际清仓前不新增ACE持仓。"
+        if candidate_lines:
+            body += "只读候选：" + "；".join(candidate_lines) + "；有候选不代表可开新仓。"
+        return body
+    if candidate_lines:
+        return "ACE不开新仓：有候选但未形成正式开仓计划。只读候选：" + "；".join(candidate_lines) + "。"
+    artifacts = plan.get("candidate_artifacts") or {}
+    if all(
+        artifacts.get(leg, {}).get("calculated")
+        and artifacts[leg].get("candidate_count") == 0
+        for leg in ACE_STATIC_LEGS
+    ):
+        return "ACE不开新仓：A/C/E当日候选产物均已计算，候选0只。"
+    unknown = [leg for leg in ACE_STATIC_LEGS if not artifacts.get(leg, {}).get("calculated")]
+    if unknown:
+        return "ACE不开新仓：尚无正式计划；" + "/".join(unknown) + "候选产物缺失或未能读取，候选状态未知。"
+    return "ACE不开新仓：尚无正式计划；已有候选产物，但候选详情或未转计划原因待核。"
+
+
+_PLAN_NOTICE_LOCK = threading.Lock()
+
+
+def plan_holding_line(positions: list[dict[str, Any]]) -> str:
+    """汇总同一持仓的分片，按已登记的退出日和时点显示。"""
+    grouped: dict[tuple[str, str, str, str], int] = {}
+    for row in positions:
+        code = str(row.get("ts_code") or "")
+        if not code:
+            continue
+        day = str(row.get("planned_exit_date") or "")
+        recorded = str(row.get("planned_exit_time") or "")
+        if _position_manual_exit_only(row):
+            exit_text = "仅人工退出"
+        elif len(recorded) >= 16 and recorded[4] == "-":
+            exit_text = f"计划{recorded[5:10]} {recorded[11:16]}平仓"
+        else:
+            label = f"{day[4:6]}-{day[6:8]}" if len(day) == 8 and day.isdigit() else day
+            exit_text = f"计划{label}平仓" if label else "平仓时间待核对"
+        key = (str(row.get("strategy_leg") or ""), code, str(row.get("name") or ""), exit_text)
+        grouped[key] = grouped.get(key, 0) + int(float(row.get("shares") or 0))
+    return "、".join(f"{leg} {name or code} {shares}股，{exit_text}"
+                    for (leg, code, name, exit_text), shares in sorted(grouped.items()))
+
+
+def closing_budget_inputs(path: Path, signal_date: str) -> dict[str, float]:
+    """仅用同日已经记录的收盘账户估算 M/L，缺数据时保留待定提示。"""
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row.get("date") != signal_date:
+                    continue
+                values = {key: float(row[key]) for key in
+                          ("total_asset", "available_cash", "ace_market_value", "m_market_value")}
+                values["m_market_value"] += float(row.get("l_market_value") or 0.0)
+                if values["total_asset"] > 0 and all(math.isfinite(v) and v >= 0 for v in values.values()):
+                    return values
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        logger().warning("收盘账户预算预估不可用：%s", exc)
+    return {}
+
+
+def read_open_plan_push(path: Path) -> dict[str, Any]:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as exc:
+        logger().warning("开仓计划推送记录读取失败：%s", exc)
+        return {}
+    return state if isinstance(state, dict) else {}
+
+
+def _close_recovery_message(action: str, signal_date: str, data_summary: str,
+                            sections: dict[str, str], previous: dict[str, Any]) -> tuple[str, str, str]:
+    action_label = f"{action[4:6]}-{action[6:8]}"
+    signal_label = f"{signal_date[4:6]}-{signal_date[6:8]}"
+    title = f"✅ {signal_label} 收盘数据已补齐并核对通过"
+    heading = sections["开仓计划"].replace("明日", action_label + " ", 1)
+    if heading == f"📋 {action_label} 无新开仓计划":
+        heading = f"📋 {action_label} 开仓计划｜无新开仓"
+    lines = [data_summary + "。收盘数据已与 Tushare 逐只核对一致。", "", heading]
+    lines.extend(sections[key] for key in ("方案甲状态", "ACE", "D", "M", "L") if sections.get(key))
+    lines.append("持仓安排　" + (sections.get("持仓安排") or "无持仓"))
+    old_sections = previous.get("sections")
+    level = "active"
+    if isinstance(old_sections, dict):
+        changed = [key for key, value in sections.items() if value != old_sections.get(key, "")]
+        if not changed:
+            lines.append(f"本次计划与 {previous['sent_at']} 已推送的计划一致。")
+        else:
+            title = f"📋 {action_label} 开仓计划更新"
+            level = "timeSensitive"
+            lines.append(f"与 {previous['sent_at']} 已推送的计划相比：")
+            for key in changed:
+                lines.append(f"{key}原为「{old_sections.get(key) or '无'}」，现为「{sections[key] or '无'}」。")
+    return title, "\n".join(lines), level
+
+
+def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str, body: str,
+                             sections: dict[str, str], notify, *, force: bool = False,
+                             recovery: tuple[str, str, str] | None = None) -> bool:
+    """只在推送渠道接受后落标，兼容仅有 last_pushed 的旧记录。"""
+    key = f"{action}-{occasion}"
+    with _PLAN_NOTICE_LOCK:
+        state = read_open_plan_push(path)
+        event, level = "buy_result", "timeSensitive"
+        previous = state.get("close_plan")
+        if not isinstance(previous, dict) or previous.get("action_date") != action or not previous.get("sent_at"):
+            previous = {}
+        if recovery is not None:
+            signal_date, generation, summary = recovery
+            if state.get("recovered_plan") == [action, generation] or state.get("last_pushed") == f"{action}-早盘":
+                return True
+            recovered = state.get("recovered_plan")
+            if isinstance(recovered, list) and recovered[:1] == [action] and previous.get("sections") == sections:
+                return True
+            title, body, level = _close_recovery_message(action, signal_date, summary, sections, previous)
+            event = "system_error"
+        elif state.get("last_pushed") == key and not force:
+            return True
+        if not notify(event, title, body, level=level):
+            logger().error("[开仓计划推送] %s通知未获渠道确认，保留重试资格：%s", occasion, title)
+            return False
+        state["last_pushed"] = key
+        if occasion == "收盘":
+            state["close_plan"] = {"action_date": action, "sent_at": now_beijing().strftime("%H:%M"),
+                                   "sections": sections}
+        if recovery is not None:
+            state["recovered_plan"] = [action, recovery[1]]
+        mkdir_p(path.parent)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        _replace_runtime_file_with_retry(temporary, path)
+        logger().info("[开仓计划推送] 已推送 %s:%s", occasion, title)
+        return True

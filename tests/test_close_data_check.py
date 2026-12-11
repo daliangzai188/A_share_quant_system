@@ -278,8 +278,8 @@ def daemon(tmp_path, monkeypatch):
     from src.daemon import close_check as CC
     from src.daemon import pipeline, reports
 
-    env = SimpleNamespace(root=tmp_path, config=dict(ON), started=[], pushes=[], repushed=[], start_ok=True,
-                          running=False)
+    env = SimpleNamespace(root=tmp_path, config=dict(ON), started=[], pushes=[], repushed=[], recovered=[],
+                          start_ok=True, recovery_ok=True, running=False)
     monkeypatch.setattr(CC, "PROJECT_ROOT", tmp_path)
     monkeypatch.setattr(CC, "load_json_config", lambda _p: env.config)
     monkeypatch.setattr(CC, "_expected_signal_date", lambda: dt.date(2026, 12, 9))
@@ -297,6 +297,17 @@ def daemon(tmp_path, monkeypatch):
     monkeypatch.setattr(reports, "push_open_plan_notification",
                         lambda occasion, force=False: env.repushed.append((occasion, force)))
     monkeypatch.setattr(reports, "report_next_day_candidates", lambda: env.repushed.append(("重算", None)))
+
+    def push_recovered_plan(signal_date, action_date, generation, data_summary):
+        status = C.read_status(tmp_path)[signal_date]
+        assert status["status"] in C.VERIFIED
+        assert status["plan_generation"] == generation
+        env.recovered.append((signal_date, action_date, generation, data_summary))
+        if env.recovery_ok:
+            env.pushes.append(("收盘数据已补齐", data_summary))
+        return env.recovery_ok
+
+    monkeypatch.setattr(reports, "push_recovered_close_plan", push_recovered_plan)
 
     def start(end_date, *, reason="", retry_until=None, **_k):
         env.started.append((end_date, reason, retry_until))
@@ -461,12 +472,18 @@ def test_stale_day_reports_waiting_at_1730_then_result_when_pipeline_finishes(da
     daemon.tick("1812")
     assert not any("已补齐" in p[0] for p in daemon.pushes), "旧完成标记不能单独证明已经补齐"
     write_qmt(daemon.root)
-    put_plan_generation(daemon.root)
-    daemon.tick("1814")
+    generation = put_plan_generation(daemon.root)
+    assert daemon.tick("1814") == "pending"
     daemon.tick("1816")
+    assert not daemon.recovered, "已生成计划但仍缺Tushare参考数据，不能发最终计划"
+    put_reference(daemon.root, reference())
+    assert daemon.tick("1818") == "confirmed"
+    daemon.tick("1820")
+    daemon.tick("1822")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
-    assert len(done) == 1 and "18:14" in done[0][1] and "当天日线来自QMT" in done[0][1]
-    assert "Tushare核对数据还没发布" in done[0][1]
+    assert len(done) == 1 and "QMT" in done[0][1]
+    assert [entry[:3] for entry in daemon.recovered] == [(S, A, generation)]
+    assert not daemon.started and not daemon.repushed
 
 
 def test_stale_result_reports_tushare_patch_and_skips_old_warning_after_restart(daemon):
@@ -477,12 +494,65 @@ def test_stale_result_reports_tushare_patch_and_skips_old_warning_after_restart(
     (daemon.root / C.REPAIR_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
     (daemon.root / C.REPAIR_NOTE_PATH).write_text(json.dumps(
         {"signal_date": S, "daily_patched": {S: 5580}}), encoding="utf-8")
-    daemon.tick("1820")
+    put_reference(daemon.root, reference())
+    assert daemon.tick("1820") == "confirmed"
+    daemon.tick("1822")
     titles = [p[0] for p in daemon.pushes]
     assert not any("行情快照落后" in x for x in titles)
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
-    assert len(done) == 1 and "5580只用了Tushare的值" in done[0][1]
-    assert not any("仍在等" in x for x in titles)
+    assert len(done) == 1 and "5580" in done[0][1] and "Tushare" in done[0][1]
+
+
+def test_stale_repair_sends_one_verified_plan_without_legacy_repush(daemon):
+    _write_stale_note(daemon.root)
+    _mark_done(daemon.root)
+    write_qmt(daemon.root, limits={PREV: LIMITS[PREV], S: LIMITS[S][:1]})
+    put_plan_generation(daemon.root)
+    put_reference(daemon.root, reference())
+    assert daemon.tick("1820") == "repairing"
+    assert not daemon.recovered
+
+    write_qmt(daemon.root)
+    generation = put_plan_generation(daemon.root)
+    assert daemon.tick("1822") == "corrected"
+    daemon.tick("1824")
+    daemon.tick("1826")
+    assert [entry[:3] for entry in daemon.recovered] == [(S, A, generation)]
+    assert not daemon.repushed
+
+
+def test_verified_stale_plan_retries_when_notification_fails(daemon):
+    _write_stale_note(daemon.root)
+    _mark_done(daemon.root)
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
+    put_reference(daemon.root, reference())
+    daemon.recovery_ok = False
+    assert daemon.tick("1820") == "confirmed"
+    daemon.tick("1822")
+    failed_attempts = len(daemon.recovered)
+    assert failed_attempts and not any("已补齐" in title for title, _ in daemon.pushes)
+
+    daemon.recovery_ok = True
+    assert daemon.tick("1824") == "confirmed"
+    daemon.tick("1826")
+    assert len(daemon.recovered) == failed_attempts + 1
+    assert sum("已补齐" in title for title, _ in daemon.pushes) == 1
+
+
+def test_stale_plan_can_be_confirmed_and_sent_after_midnight(daemon):
+    _write_stale_note(daemon.root)
+    _mark_done(daemon.root)
+    write_qmt(daemon.root)
+    generation = put_plan_generation(daemon.root)
+    assert daemon.tick("2358") == "pending"
+    assert not daemon.recovered
+
+    put_reference(daemon.root, reference())
+    assert daemon.tick("0002", A) == "confirmed"
+    daemon.tick("0004", A)
+    assert [entry[:3] for entry in daemon.recovered] == [(S, A, generation)]
+    assert not daemon.repushed
 
 
 def test_no_stale_note_means_no_followup_pushes(daemon):
@@ -700,9 +770,11 @@ def test_stale_note_wording_follows_how_the_collector_got_todays_bars(daemon):
     _mark_done(daemon.root)
     write_qmt(daemon.root)
     put_plan_generation(daemon.root)
-    daemon.tick("1545")
+    put_reference(daemon.root, reference())
+    assert daemon.tick("1545") == "confirmed"
+    daemon.tick("1547")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
-    assert len(done) == 1 and "5580只是收盘后从QMT服务器下载的" in done[0][1]
+    assert len(done) == 1 and "5580" in done[0][1] and "QMT" in done[0][1]
 
 
 def test_waiting_note_says_how_many_bars_are_still_missing(daemon):
@@ -715,3 +787,30 @@ def test_waiting_note_says_how_many_bars_are_still_missing(daemon):
     daemon.tick("1731")
     waiting = [p for p in daemon.pushes if "仍在等数据" in p[0]]
     assert len(waiting) == 1 and "还差1200只没取到" in waiting[0][1]
+
+
+
+@pytest.mark.parametrize("stale", [False, True])
+def test_pipeline_hands_only_stale_days_to_verified_plan_notice(daemon, monkeypatch, stale):
+    from src.daemon import pipeline
+
+    if stale:
+        _write_stale_note(daemon.root)
+    day = dt.date(2026, 12, 9)
+    for name in ("_date_in_scored", "_has_signal_for_date", "report_next_trade_factor_readiness",
+                 "mark_close_plan_generation"):
+        monkeypatch.setattr(pipeline, name, lambda *_args: True)
+    for name in ("_alert_if_stop_decision_stale", "_log_close_pipeline_candidate_summary",
+                 "report_next_day_candidates", "report_signal_readiness_summary", "_log_decision_chain_summary",
+                 "mark_post_market_done", "_notify"):
+        monkeypatch.setattr(pipeline, name, lambda *_a, **_kw: None)
+    monkeypatch.setattr(pipeline, "PROJECT_ROOT", daemon.root)
+    monkeypatch.setattr(pipeline, "_checklist_data_quality_blocked", lambda _day: False)
+    monkeypatch.setattr(pipeline, "_equity_curve_stop_decision_fresh", lambda _day: (True, A))
+    monkeypatch.setattr(pipeline, "next_n_trade_days", lambda _day, _n: dt.date(2026, 12, 10))
+    monkeypatch.setattr(pipeline, "load_positions", list)
+    monkeypatch.setattr(pipeline, "load_json_config", lambda _path: {})
+    sent = []
+    monkeypatch.setattr(pipeline, "push_open_plan_notification", sent.append)
+    assert pipeline._post_market_finish(False, S, [], day, None, close_settings={"enabled": True})
+    assert sent == ([] if stale else ["收盘"])

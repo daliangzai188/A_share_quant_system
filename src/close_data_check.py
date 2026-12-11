@@ -502,6 +502,15 @@ def verified_plan_generation(project_root: Path, signal_date: str, action_date: 
     return _digest_json(record)
 
 
+def load_stale_snapshot_note(project_root: Path, signal_date: str) -> dict[str, Any] | None:
+    """返回指定信号日的行情快照落后记录，防止把前一交易日的通知挂到新计划。"""
+    try:
+        note = json.loads((project_root / STALE_NOTE_PATH).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return note if isinstance(note, dict) and str(note.get("trade_date", "")) == signal_date else None
+
+
 def read_status(project_root: Path) -> dict[str, dict[str, Any]]:
     days = _status_json(Path(project_root) / STATUS_PATH).get("days")
     return days if isinstance(days, dict) else {}
