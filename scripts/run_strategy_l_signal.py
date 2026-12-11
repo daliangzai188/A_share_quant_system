@@ -425,7 +425,7 @@ def l_allowed_for(buy_date: str, days: list[str], picks: dict, names: NameHistor
     """T+1 的 L 自身停手判定：影子净值滞后 6 日不低于 60 日均线 → 允许（满仓位）；历史不够返回 None。"""
 
     upto = [d for d in days if d < buy_date]
-    outcome = make_l_outcome(RawPrices(RAW), days, name_on=names.name_on, list_dates=list_dates)
+    outcome = make_l_outcome(RawPrices(RAW), upto, name_on=names.name_on, list_dates=list_dates)
     nav = l_shadow_nav(upto, picks, outcome)
     if len(nav) < MIN_SHADOW_DAYS:
         return None, len(nav)

@@ -36,6 +36,8 @@ from src.daemon.sell import (
     _assert_exit_live_allowed,
     _broker_position_quantities,
     _cancel_own_takeprofit_orders,
+    _exit_quote_problem,
+    _fits_exit_auction_capacity,
     _max_sell_order_shares,
     _normalize_exit_slice_quantity,
     _place_exit_order_with_intent,
@@ -145,108 +147,48 @@ def _exit_pov_capacity_triggered(
     )
 
 
-EXIT_STALE_QUOTE_DEFAULT_SECONDS = 30.0
-
-
-# 行情时间的判断搬到 src/quote_freshness.py（2026-12-11，买入也要用），这里保留原名字给卖出旁路、盘中行情检查和测试用。
+# 测试和日志诊断使用同一套行情时间解析。
 _quote_age_seconds = quote_age_seconds
 
 
-def _exit_quote_ages(
-    due: list[dict[str, Any]],
-    quote_map: dict[str, Any],
-    now: datetime.datetime | None = None,
-) -> list[tuple[str, str, float | None]]:
-    """到期持仓逐只返回[(代码, 名称, 行情距今秒数或None)]。"""
-    return [
-        (
-            str(pos.get("ts_code", "")),
-            str(pos.get("name", "")),
-            _quote_age_seconds(quote_map.get(str(pos.get("ts_code", ""))), now or now_beijing()),
-        )
-        for pos in due
-    ]
-
-
-def _exit_auction_bypass_decision() -> bool:
-    """14:55 决策:今日到期仓位是否改为全额进收盘集合竞价拿收盘价。
-
-    两种情况走旁路:
-    ① 到期持仓的实时行情超过exit_stale_quote_bypass_seconds秒没更新(2026-12-09起,不看开关)。
-       2026-12-09 QMT行情落后:按旧盘口在连续竞价挂单,华宝股份挂高了不成交、世纪鼎利
-       挂低了超出价格笼子成废单;收盘集合竞价按跌停限价申报不依赖实时盘口,成交价就是收盘价。
-    ② exit_auction_bypass_enabled打开,且到期仓位小到收盘竞价容量以内。
-    """
+def _exit_auction_bypass_decision() -> frozenset[str]:
+    """逐股识别配置允许的主动竞价旁路。时效异常的报价由实际卖出入口拦截。"""
     try:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        lt = config.get("live_trade", {})
-        bypass_enabled = bool(lt.get("exit_auction_bypass_enabled", True))
-        stale_limit = float(
-            lt.get("exit_stale_quote_bypass_seconds", EXIT_STALE_QUOTE_DEFAULT_SECONDS) or 0
-        )
-        if not bypass_enabled and stale_limit <= 0:
-            return False
         if not (config.get("broker_adapter_enabled") and config.get("qmt_enabled")):
-            return False
+            return frozenset()
+        live_cfg = config.get("live_trade", {})
+        if not live_cfg.get("exit_auction_bypass_enabled", True):
+            return frozenset()
         today_str = today_beijing().strftime("%Y%m%d")
-        due = [p for p in load_positions()
-               if str(p.get("status", "")).lower() in {"open", "sell_pending"}
-               and str(p.get("planned_exit_date", "99991231")) <= today_str
-               and not _position_manual_exit_only(p)]
-        if not due:
-            return False
-        codes = [str(p.get("ts_code", "")) for p in due]
+        due_shares: dict[str, int] = {}
+        for pos in load_positions():
+            if (
+                str(pos.get("status", "")).lower() in {"open", "sell_pending"}
+                and str(pos.get("planned_exit_date", "99991231")) <= today_str
+                and not _position_manual_exit_only(pos)
+            ):
+                code = str(pos.get("ts_code", ""))
+                due_shares[code] = due_shares.get(code, 0) + max(int(pos.get("shares", 0) or 0), 0)
+        if not due_shares:
+            return frozenset()
         with _qmt_lock:
             adapter = _qmt_get(config.get("broker", {}))
-            quote_map = adapter.get_full_tick(codes)
-        if stale_limit > 0:
-            ages = _exit_quote_ages(due, quote_map)
-            logger().info(
-                "[收盘竞价旁路] 到期持仓行情时间：%s（超过%.0f秒算过时）",
-                "、".join(
-                    f"{code} {name}" + ("拿不到行情时间" if age is None else f"{age:.0f}秒前")
-                    for code, name, age in ages
-                ),
-                stale_limit,
-            )
-            stale = [(code, name, age) for code, name, age in ages
-                     if age is not None and age > stale_limit]
-            if stale:
-                detail = "、".join(
-                    f"{code} {name}行情{age:.0f}秒没更新" for code, name, age in stale
-                )
-                logger().warning(
-                    "💤 [收盘竞价旁路] %s：14:55不按旧价在连续竞价挂单，"
-                    "推迟至14:57:05按跌停限价申报进收盘集合竞价，成交价=收盘价。",
-                    detail,
-                )
-                _notify(
-                    "sell_result",
-                    "⏳ 行情过时，改收盘集合竞价卖出",
-                    f"{detail}。14:55不按旧价挂单，14:57:05按跌停限价进收盘集合竞价，"
-                    f"成交价就是收盘价（规则卖出价）；请留意成交确认。",
-                    level="timeSensitive",
-                )
-                return True
-        if not bypass_enabled:
-            return False
-        cap_pct = float(lt.get("exit_auction_capacity_pct", 0.008))
-        ratio = float(lt.get("exit_auction_bypass_ratio", 0.2))
-        for pos in due:
-            q = quote_map.get(str(pos.get("ts_code", "")))
-            last = float(getattr(q, "last_price", 0.0) or 0.0) if q else 0.0
-            cum = float(getattr(q, "amount", 0.0) or 0.0) if q else 0.0
-            if last <= 0 or cum <= 0:
-                return False   # 行情不可得,走常规14:55路径(确定性优先)
-            sell_amt = int(pos.get("shares", 0)) * last
-            if sell_amt > cum * cap_pct * ratio:
-                return False
-        logger().warning("💤 [收盘竞价旁路] 到期仓位≤收盘竞价容量×%.0f%%,推迟至14:57:05申报进"
-                         "收盘集合竞价:成交价=收盘价=回测口径,最后5分钟右尾全收。", ratio * 100)
-        return True
-    except Exception as e:
-        logger().error("收盘竞价旁路决策异常(退回常规14:55路径):%s", e)
-        return False
+            quote_map = adapter.get_full_tick(list(due_shares))
+        now = now_beijing()
+        deferred: set[str] = set()
+        for code, shares in due_shares.items():
+            quote = quote_map.get(code)
+            if not _exit_quote_problem(quote, now, live_cfg) and _fits_exit_auction_capacity(
+                quote, shares, live_cfg,
+            ):
+                deferred.add(code)
+        if deferred:
+            logger().info("[收盘竞价旁路] 以下标的合计余量通过竞价容量估算：%s。", "、".join(sorted(deferred)))
+        return frozenset(deferred)
+    except Exception as exc:
+        logger().warning("收盘竞价旁路决策失败，分别在提交前核验行情：%s", exc)
+        return frozenset()
 
 
 def _pov_depth_limit(
@@ -544,13 +486,15 @@ def _exit_pov_slice(
                 quote = adapter.get_full_tick([ts_code]).get(ts_code)
                 broker_total, broker_can_use = _broker_position_quantities(adapter, ts_code)
                 orders = adapter.query_orders()
-            if quote is None:
-                _record_exit_pov_slice(plan, status="跳过", note="行情为空")
+            sampled_at = now_beijing()
+            problem = _exit_quote_problem(quote, sampled_at, lt)
+            if problem:
+                log.warning("[卖出POV] %s %s，跳过本片。", ts_code, problem)
+                _record_exit_pov_slice(plan, status="跳过", note=problem)
                 return
             last = float(getattr(quote, "last_price", 0.0) or 0.0)
             cum = float(getattr(quote, "amount", 0.0) or 0.0)
             prev = float(plan.get("prev_cum", 0.0) or 0.0)
-            sampled_at = now_beijing()
             last_sample_at = plan.get("last_sample_at")
             own_fill = float(plan.pop("own_fill_since_sample", 0.0) or 0.0)
             plan["prev_cum"] = cum

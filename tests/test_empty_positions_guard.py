@@ -186,7 +186,7 @@ class CloseTests(unittest.TestCase):
         self.assertEqual(notify.call_count, 1)                      # 14:59起一天只打一次
         self.assertEqual(notify.call_args.args[1], "🛑 收盘前仍读不到QMT持仓")
         self.assertIs(notify.call_args.kwargs["call"], True)
-        self.assertEqual(fired, set())                              # 没读到就不算核过，15:00前继续重试
+        self.assertEqual(fired, {"20261119-14:56:00"})             # 只跳过已错过的连续竞价岗，仍继续复核竞价
 
 
 if __name__ == "__main__":

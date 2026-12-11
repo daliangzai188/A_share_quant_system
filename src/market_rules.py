@@ -9,7 +9,7 @@ from __future__ import annotations
 import datetime as _dt
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
-from typing import Iterable
+from typing import Iterable, Sequence
 
 
 PRICE_TICK = 0.01
@@ -95,6 +95,23 @@ def listing_trade_day_number(
     eligible = [normalize_trade_date(day) for day in trade_dates]
     eligible = [day for day in eligible if listed <= day <= current]
     return len(eligible) or None
+
+
+def listing_day_number(list_date: str, day: str, days: Sequence[str]) -> int | None:
+    """上市后的第几个交易日（上市日=1）；上市日早于 days 起点时返回一个足够大的数。"""
+
+    ld = str(list_date or "")
+    if len(ld) != 8 or day < ld:
+        return None
+    idx = {d: i for i, d in enumerate(days)}
+    if day not in idx:
+        return None
+    first = next((i for i, d in enumerate(days) if d >= ld), None)
+    if first is None:
+        return None
+    if ld < days[0]:
+        return 10 ** 6
+    return idx[day] - first + 1
 
 
 def price_limit_pct(

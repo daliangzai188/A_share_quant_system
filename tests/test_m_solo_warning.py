@@ -50,6 +50,37 @@ def test_takes_first_buyable_candidate_holds_through_exit_day_and_deducts_fees()
     assert asked == [("A.SZ", DAYS[0]), ("B.SZ", DAYS[0]), ("E.SZ", DAYS[4])]
 
 
+@pytest.mark.parametrize("first", [
+    replay_module.UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0),
+    (DAYS[6], 10.0, 0.30),                                        # 结果晚于本次回放截止日。
+])
+def test_m_solo_keeps_unsettled_position_without_pick_fallback(first):
+    candidates = {DAYS[0]: ["A.SZ", "B.SZ"], DAYS[1]: ["C.SZ"]}
+    asked = []
+
+    def outcome(code, day):
+        asked.append((code, day))
+        return first if code == "A.SZ" else (DAYS[2], 10.0, 0.20)
+
+    assert m_solo_trades(DAYS[:4], candidates, outcome, **FEES) == []
+    assert asked == [("A.SZ", DAYS[0])]
+
+
+def test_m_solo_does_not_substitute_when_first_candidate_entry_is_unknown():
+    candidates = {DAYS[0]: ["A.SZ", "B.SZ"], DAYS[1]: ["C.SZ"]}
+    asked = []
+
+    def outcome(code, day):
+        asked.append((code, day))
+        return (replay_module.UnsettledReplayOutcome("ENTRY_DATA_MISSING") if code == "A.SZ"
+                else (DAYS[2], 10.0, 0.20))
+
+    assert m_solo_trades(DAYS[:4], candidates, outcome, **FEES) == [
+        (DAYS[1], pytest.approx(_net(0.20, DAYS[2])))
+    ]
+    assert asked == [("A.SZ", DAYS[0]), ("C.SZ", DAYS[1])]
+
+
 def test_trigger_keys_are_separate_from_combo_m_and_boundaries_are_strict():
     five = [(d, -0.01) for d in DAYS[:5]]
     assert m_solo_early_triggers(m_recent_stats(five, SOLO, "M单独")) == []

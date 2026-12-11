@@ -266,7 +266,7 @@ class SignalMixin:
             return
 
         # 行情线路落后时不按过时行情判断、不开新仓（2026-12-11起，用户要求）；行情更新和检查点照常，恢复后下一轮再判断。
-        if getattr(self, "quote_stale_age", None) is not None:
+        if not self._quote_session_active or self.quote_block is not None:
             return
 
         # 实盘新BUY必须在总入口再次校验发布认证。即使发布文件被误切回旧模式，

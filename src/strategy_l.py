@@ -19,6 +19,7 @@ from src.market_rules import (
     is_st_name,
     is_unreformed_name,
     limit_up_price,
+    listing_day_number,
     price_limit_pct,
 )
 
@@ -158,23 +159,6 @@ def _valid(bar: Mapping[str, float] | None) -> bool:
     return vol > 0 and op > 0 and cl > 0
 
 
-def listing_day_number(list_date: str, day: str, days: Sequence[str]) -> int | None:
-    """上市后的第几个交易日（上市日=1）；上市日早于 days 起点时返回一个足够大的数。"""
-
-    ld = str(list_date or "")
-    if len(ld) != 8 or day < ld:
-        return None
-    idx = {d: i for i, d in enumerate(days)}
-    if day not in idx:
-        return None
-    first = next((i for i, d in enumerate(days) if d >= ld), None)
-    if first is None:
-        return None
-    if ld < days[0]:
-        return 10 ** 6
-    return idx[day] - first + 1
-
-
 def _limit_pct(code: str, name: str, day: str, list_date: str, days: Sequence[str]) -> float | None:
     return price_limit_pct(code, name=name, trade_date=day, listing_day_number=listing_day_number(list_date, day, days))
 
@@ -287,18 +271,24 @@ def l_shadow_nav(days: Sequence[str], picks_by_buy_day: Mapping[str, Sequence[st
                  outcome: Callable[[str, str], Any], *, start: str = L_SHADOW_START) -> pd.Series:
     """逐日 L 影子净值（按已实现记账）：空仓且当日有首选、首选买得进就按现金 90% 开仓，卖出日收盘入账；卖出当天不开新仓。"""
 
+    from src.ace_m_replay import UnsettledReplayOutcome, replay_outcome_as_of
+
     day_list = [str(d) for d in days]
     position = {d: i for i, d in enumerate(day_list)}
+    cutoff = day_list[-1] if day_list else ""
     cash, pos, nav, index = 1.0, None, [], []
+    unsettled_holding = False
     for d in day_list:
         if d < start:
             continue
         i = position[d]
         picks = list(picks_by_buy_day.get(d, []) or [])
-        if pos is None and picks:
-            res = outcome(str(picks[0]), d)
-            if res is not None and str(res[0]) in position:
-                pos = (position[str(res[0])], float(res[2]), L_SHADOW_POSITION * cash)
+        if pos is None and not unsettled_holding and picks:
+            res = replay_outcome_as_of(outcome(str(picks[0]), d), d, cutoff)
+            if isinstance(res, UnsettledReplayOutcome):
+                unsettled_holding = res.entry_price is not None
+            elif res is not None and res[0] in position:
+                pos = (position[res[0]], res[2], L_SHADOW_POSITION * cash)
         if pos is not None and i >= pos[0]:
             cash += pos[2] * pos[1] - pos[2] * L_SHADOW_FEE
             pos = None

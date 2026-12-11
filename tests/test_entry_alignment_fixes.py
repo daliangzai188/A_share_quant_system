@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -26,6 +27,7 @@ from src.strategy_d_minute_alignment import (
     StrictMinutePath,
     expected_completed_minute_hhmm,
 )
+from src.utils.time_utils import BEIJING_TZ
 from tests.d_monitor_testing import patch_d_monitor
 
 
@@ -494,15 +496,17 @@ class EntryAlignmentFixTests(unittest.TestCase):
                 )
             )
             monitor._record_filled_d_position = Mock()
+            now = datetime(2026, 11, 15, 14, 5, tzinfo=BEIJING_TZ)
+            monitor._order_quotes[state.ts_code] = SimpleNamespace(raw={"time": int(now.timestamp() * 1000)})
 
             # 单元测试只验证部分成交分支，必须隔离真实 Bark/电话通知出口。
             # 否则测试桩中的股票、金额和订单号会被误发成实盘消息。
-            with patch_d_monitor(
-                "check_strategy_position_occupied",
-                return_value=(False, ""),
-            ), patch_d_monitor(
-                "notify"
-            ) as notify_mock, patch("builtins.print") as print_mock:
+            with (
+                patch_d_monitor("check_strategy_position_occupied", return_value=(False, "")),
+                patch_d_monitor("notify") as notify_mock,
+                patch_d_monitor("now_beijing", return_value=now),
+                patch("builtins.print") as print_mock,
+            ):
                 result = monitor._place_d_order(state, {})
 
             self.assertTrue(result)

@@ -29,6 +29,7 @@ import datetime as _dt
 import hashlib
 import io
 import json
+import math
 import zlib
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,7 @@ from src.market_rules import market_segment
 
 REFERENCE_PATH = Path("data") / "reference" / "close_reference.json"
 STATUS_PATH = Path("data") / "state" / "close_data_check.json"
+PLAN_GENERATION_DIR = Path("data") / "state"
 REPAIR_NOTE_PATH = Path("data") / "state" / "close_data_repair.json"
 STALE_NOTE_PATH = Path("data") / "state" / "close_snapshot_stale.json"
 FEED_VERSION = "v1"
@@ -66,10 +68,11 @@ DEFAULTS = {
 
 STATUS_TEXT = {
     "pending": "等Tushare参考数据（一般收盘后一两个小时出来）",
-    "repairing": "和Tushare不一致，正在自动重算",
+    "repairing": "收盘数据或计划未就绪，正在自动重算",
+    "plan_pending": "收盘计划和已核对的数据尚未对应",
     "confirmed": "已与Tushare逐只核对一致",
-    "corrected": "和Tushare不一致，已自动重算，重算后核对一致",
-    "failed": "自动重算后仍和Tushare不一致",
+    "corrected": "已自动重算，数据与Tushare核对一致",
+    "failed": "收盘数据或计划未核对通过",
     "unavailable": "到截止时间还没取到Tushare参考数据",
     "missing": "没有核对记录",
 }
@@ -230,7 +233,7 @@ def _num(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return None if number != number else number
+    return number if math.isfinite(number) else None
 
 
 def _int(value: Any) -> int | None:
@@ -257,7 +260,8 @@ def compare_limit_rows(qmt_rows: list[dict[str, Any]] | None, ref_rows: list[dic
         if _int(q.get("limit_times")) != _int(r.get("limit_times")):
             diffs.append([code, "limit_times", q.get("limit_times"), r.get("limit_times")])
         qf, rf = _num(q.get("fd_amount")), _num(r.get("fd_amount"))
-        if qf and rf and qf > 0 and rf > 0 and abs(qf / rf - 1.0) > fd_tolerance:
+        if (qf is None or rf is None or qf < 0 or rf < 0
+                or (qf != rf and (not qf or not rf or abs(qf / rf - 1.0) > fd_tolerance))):
             diffs.append([code, "fd_amount", q.get("fd_amount"), r.get("fd_amount")])
     names = {code: str(ref[code].get("name") or "") for code in missing}
     names.update({code: str(qmt[code].get("name") or "") for code in extra})
@@ -357,12 +361,149 @@ def describe_mismatch(days: dict[str, dict[str, Any]]) -> str:
 # ── 核对结果（守护进程写，开仓门禁读；data/state 下，QMT重启后还在） ───────────────────────
 
 
-def read_status(project_root: Path) -> dict[str, dict[str, Any]]:
+def _status_json(path: Path) -> dict[str, Any]:
     try:
-        payload = json.loads((Path(project_root) / STATUS_PATH).read_text(encoding="utf-8"))
+        payload = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    days = payload.get("days") if isinstance(payload, dict) else None
+    return payload if isinstance(payload, dict) else {}
+
+
+def _write_json_atomically(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
+def _plan_generation_path(project_root: Path, signal_date: str) -> Path:
+    return Path(project_root) / PLAN_GENERATION_DIR / ("close_plan_generation_%s.json" % signal_date)
+
+
+def invalidate_close_plan_generation(project_root: Path, signal_date: str) -> None:
+    """重跑前撤掉本日旧回执，避免部分步骤已换新而旧的开仓放行还有效。"""
+    try:
+        _plan_generation_path(project_root, signal_date).unlink()
+    except FileNotFoundError:
+        pass  # 可以忽略：旧计划核验记录已不存在。
+
+
+def _digest_json(value: Any) -> str:
+    text = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def close_plan_input_signature(project_root: Path, signal_date: str, settings: dict[str, Any]) -> str | None:
+    """采集结束、选股开始前的原始输入指纹。只完整读取会和Tushare逐只比对的文件。"""
+    raw = Path(project_root) / "data" / "raw"
+    calendar = read_csv_rows(raw / "trade_calendar.csv")
+    if calendar is None:
+        return None
+    days = sorted({str(row["cal_date"]) for row in calendar
+                   if str(row.get("exchange", "SSE")) in ("SSE", "")
+                   and str(row.get("is_open")) in ("1", "1.0", "True")
+                   and str(row.get("cal_date", "")) <= signal_date})
+    if not days or days[-1] != signal_date:
+        return None
+    depth = max(20, int(settings["reference_days"]))
+    checked = set(days[-int(settings["reference_days"]):])
+    inventory = []
+    for day in days[-depth:]:
+        for folder in ("daily", "daily_basic", "limit_list"):
+            path = raw / folder / ("%s.csv" % day)
+            key = "%s/%s" % (folder, path.name)
+            compared = (folder == "daily" and day == signal_date) or (folder == "limit_list" and day in checked)
+            try:
+                if compared:
+                    inventory.append((key, hashlib.sha256(path.read_bytes()).hexdigest()))
+                else:
+                    stat = path.stat()
+                    inventory.append((key, stat.st_size, stat.st_mtime_ns))
+            except OSError:
+                if day == signal_date or compared:
+                    return None
+                inventory.append((key, "missing"))
+    stock_names = raw / "stock_names" / ("%s.csv" % signal_date)
+    try:
+        inventory.append(("names", hashlib.sha256(stock_names.read_bytes()).hexdigest()))
+    except OSError:
+        inventory.append(("names", "missing"))
+    return _digest_json(inventory)
+
+
+def _plan_artifact_signature(project_root: Path, signal_date: str, action_date: str) -> str | None:
+    from src.rolling_signal_store import (
+        NORMAL_SIGNAL_RUN_STATUSES,
+        SIGNAL_READY,
+        latest_signal_for_buy_date,
+        signal_run_by_signal_date,
+    )
+
+    reports = Path(project_root) / "reports"
+    ac_dir = reports / "paper_trade" / "ab_filtered_daily_ops"
+    ac_path = ac_dir / ("a_strict_plus_c_hold3_%s_planned_orders.csv" % signal_date)
+    try:
+        # 验证实盘读取的最新文件就是本批流水线正式产物。
+        latest = max(ac_dir.glob("*_planned_orders.csv"), key=lambda path: path.stat().st_mtime, default=None)
+        if latest != ac_path:
+            return None
+        ac_content = ac_path.read_bytes()
+    except OSError:
+        return None
+    if not ac_content:
+        return None
+    parts = [(ac_path.name, hashlib.sha256(ac_content).hexdigest())]
+    for leg in ("e", "m"):
+        directory = reports / ("strategy_%s" % leg)
+        run = signal_run_by_signal_date(directory / ("%s_signal_runs_recent.json" % leg), signal_date)
+        if not run or run.get("status") not in NORMAL_SIGNAL_RUN_STATUSES:
+            return None
+        picked = latest_signal_for_buy_date(directory / ("%s_signals_recent.json" % leg), action_date)
+        if run.get("status") == SIGNAL_READY:
+            if not picked or str(picked.get("signal_date", "")) != signal_date:
+                return None
+            if leg == "e" and (not run.get("ts_code") or picked.get("ts_code") != run["ts_code"]):
+                return None
+            if leg == "m" and (picked.get("status") != SIGNAL_READY or not picked.get("candidates")):
+                return None
+        elif picked and (leg == "e" or picked.get("candidates") or str(picked.get("signal_date", "")) != signal_date):
+            return None
+        parts.append((leg, run, picked))
+    return _digest_json(parts)
+
+
+def mark_close_plan_generation(project_root: Path, signal_date: str, action_date: str,
+                               settings: dict[str, Any], collected_input: str | None) -> bool:
+    """只由已成功生成A/C、E、M并写出停手判定的收盘流水线调用。"""
+    plans = _plan_artifact_signature(project_root, signal_date, action_date)
+    if not plans or not collected_input or collected_input != close_plan_input_signature(project_root, signal_date, settings):
+        return False
+    record = {"action_date": action_date, "source": collected_input, "plans": plans}
+    path = _plan_generation_path(project_root, signal_date)
+    _write_json_atomically(path, record)
+    for old in sorted(path.parent.glob("close_plan_generation_*.json"))[:-STATUS_KEEP_DAYS]:
+        try:
+            old.unlink()
+        except FileNotFoundError:
+            pass  # 可以忽略：这一份过期记录已被清理。
+    return True
+
+
+def verified_plan_generation(project_root: Path, signal_date: str, action_date: str,
+                             settings: dict[str, Any]) -> str | None:
+    """交易闸和核对线程都检查本地原始输入与这趟成功生成的计划是否仍匹配。"""
+    record = _status_json(_plan_generation_path(project_root, signal_date))
+    if str(record.get("action_date", "")) != action_date or not record.get("source") or not record.get("plans"):
+        return None
+    if record["source"] != close_plan_input_signature(project_root, signal_date, settings):
+        return None
+    if record["plans"] != _plan_artifact_signature(project_root, signal_date, action_date):
+        return None
+    return _digest_json(record)
+
+
+def read_status(project_root: Path) -> dict[str, dict[str, Any]]:
+    days = _status_json(Path(project_root) / STATUS_PATH).get("days")
     return days if isinstance(days, dict) else {}
 
 
@@ -371,8 +512,7 @@ def write_status(project_root: Path, signal_date: str, entry: dict[str, Any]) ->
     days[str(signal_date)] = dict(entry)
     keep = sorted(days)[-STATUS_KEEP_DAYS:]
     path = Path(project_root) / STATUS_PATH
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"days": {d: days[d] for d in keep}}, ensure_ascii=False, indent=2), encoding="utf-8")
+    _write_json_atomically(path, {"days": {d: days[d] for d in keep}})
 
 
 def status_for_action_date(project_root: Path, action_date: str) -> dict[str, Any] | None:
@@ -408,7 +548,11 @@ def close_data_gate(config: dict[str, Any] | None, project_root: Path, action_da
     label = ("%s收盘数据" % _mmdd(signal_date)) if signal_date else "上一交易日收盘数据"
     note = "%s%s" % (label, STATUS_TEXT.get(status, status))
     if status in VERIFIED:
-        return {"enabled": True, "allowed": True, "decided": True, "status": status, "reason": "", "note": note}
+        generation = verified_plan_generation(project_root, signal_date, str(action_date), settings)
+        if generation and entry.get("plan_generation") == generation:
+            return {"enabled": True, "allowed": True, "decided": True, "status": status, "reason": "", "note": note}
+        status = "plan_pending"
+        note = "%s%s" % (label, STATUS_TEXT[status])
     decided = status in ("failed", "unavailable") or _cutoff_passed(settings, action_date, now)
     detail = str(entry.get("summary") or "")
     reason = "%s（%s%s），按规则%s ACE、M不开新仓" % (

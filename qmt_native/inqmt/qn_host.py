@@ -1912,8 +1912,8 @@ class QnHost(object):
         self.log('daily cache keeper: collection ended, continuing (waited %.0fs)' % (_htime.time() - t0))
         return True
 
-    def _today_snapshots_refused(self, today):
-        """True while today's close collection refuses stale 15:00 snapshots and waits for QMT's daily bars
+    def _unresolved_close_snapshots(self, today):
+        """Read today's unresolved collection note while it waits for QMT's daily bars
         (data/state/close_snapshot_stale.json for today, not yet marked resolved). 12-10: the quote line
         lagged (snapshots stuck around 14:30); step 1 refused them and retried every 5 minutes, but this
         keeper only caches today once step 1 has written today's raw daily table, so the two waited for
@@ -1921,8 +1921,27 @@ class QnHost(object):
         try:
             note = _hjson.loads(QN_VFS.get_text(self.STALE_NOTE))
         except Exception:  # 可以忽略：没有这个文件（或读不了）就是收盘采集没有拒绝快照
-            return False
-        return str(note.get('trade_date', '')) == today and not note.get('resolved')
+            return {}
+        if str(note.get('trade_date', '')) == today and not note.get('resolved'):
+            return note
+        return {}
+
+    def _today_snapshots_refused(self, today):
+        return bool(self._unresolved_close_snapshots(today))
+
+    def _cache_expected_bars(self, target):
+        known = set(self._unresolved_close_snapshots(target).get('sample') or [])
+        try:
+            text = QN_VFS.get_text('data/raw/daily/%s.csv' % target)
+        except OSError:  # Recent raw tables are rebuilt after restart, so a file may not exist yet.
+            return known
+        for row in _hcsv.DictReader(_hio.StringIO(text)):
+            try:
+                if float(row.get('vol') or 0) > 0:
+                    known.add(str(row.get('ts_code') or ''))
+            except (TypeError, ValueError):
+                continue
+        return known
 
     def _cache_target(self, days, today):
         """The open day whose daily bars the keeper keeps in QMT's cache. 10-28: the keeper only
@@ -1987,17 +2006,43 @@ class QnHost(object):
                 self.log('daily cache keeper: QMT has no %s daily bars yet; trying again in 10 minutes' % target)
                 return
         t0 = _htime.time()
-        for n, code in enumerate(stale, 1):
+        known_traded = self._cache_expected_bars(target) if stale else set()
+        failures = set()
+        not_traded_or_unknown = set()
+        attempted = 0
+        for i in range(0, len(stale), 200):
+            batch = stale[i:i + 200]
+            failed_calls = set()
+            for code in batch:
+                if (self.stopped or QN_SHUTDOWN[0] or not self._cache_allowed()
+                        or (yielding and not self._yield_to_collector())):
+                    self.log('daily cache keeper: paused after %d of %d downloads' % (attempted, len(stale)))
+                    return
+                if QN_NATIVE_SERVICE.call(native.qmt_download_daily, code, start, target) is False:
+                    failed_calls.add(code)
+                attempted += 1
+                if attempted % 500 == 0:
+                    self.log('daily cache keeper: %d of %d attempted (%.0fs)' % (
+                        attempted, len(stale), _htime.time() - t0))
             if (self.stopped or QN_SHUTDOWN[0] or not self._cache_allowed()
                     or (yielding and not self._yield_to_collector())):
-                self.log('daily cache keeper: paused after %d of %d downloads' % (n - 1, len(stale)))
                 return
-            QN_NATIVE_SERVICE.call(native.qmt_download_daily, code, start, target)
-            if n % 500 == 0:
-                self.log('daily cache keeper: %d of %d downloaded (%.0fs)' % (n, len(stale), _htime.time() - t0))
+            bars = QN_NATIVE_SERVICE.call(native.qmt_daily_bars, batch, target, target)
+            missing = set(c for c in batch if not bars.get(c) or bars[c][-1]['date'] != target)
+            unclassified = missing - known_traded
+            if unclassified and target == today:
+                ticks = QN_NATIVE_SERVICE.call(native.qmt_full_ticks, sorted(unclassified)) or {}
+                known_traded.update(native.stale_today_ticks(ticks, target, '24:00:00'))
+            should_retry = missing & (failed_calls | known_traded)
+            failures.update(should_retry)
+            not_traded_or_unknown.update(missing - should_retry)
+        if failures:
+            self.log('daily cache keeper: %d of %d stocks lack %s after download; will retry (%s)' % (
+                len(failures), len(stale), target, ','.join(sorted(failures)[:10])))
+            return
         self.cache_done = target
-        self.log('daily cache keeper: cache current through %s (%d downloads, %.0fs)' % (
-            target, len(stale), _htime.time() - t0))
+        self.log('daily cache keeper: %s pass complete (%d downloads, %d without confirmed trades, %.0fs)' % (
+            target, len(stale), len(not_traded_or_unknown), _htime.time() - t0))
 
     def _persist_inventory(self):
         out = {}

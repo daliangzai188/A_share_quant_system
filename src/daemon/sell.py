@@ -6,6 +6,7 @@ A/C/D/E 直接卖出（含尾盘待确认登记）。
 from __future__ import annotations
 
 import datetime
+import math
 import os
 import threading
 import time
@@ -13,6 +14,7 @@ from dataclasses import replace
 from typing import Any
 
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
+from src.quote_freshness import quote_timestamp
 from src.market_rules import (
     BOARD_LOT_SHARES,
     STAR_MIN_ORDER_SHARES,
@@ -50,6 +52,8 @@ from src.daemon.state import (
 from src.daemon.plans import _ceil_stock_price, _configured_exit_pov_handoff_time, _round_stock_price
 from src.daemon.qmt import _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
+
+_stale_close_quotes_by_day: tuple[str, set[str]] = ("", set())
 
 
 def _sell_price_cage_floor(quote: Any) -> float:
@@ -141,6 +145,65 @@ def _pick_sell_limit_price(
     if last > 0:
         return round(last, 2), "最新价(无盘口)"
     return 0.0, ""
+
+
+def _exit_quote_problem(quote: Any, now: datetime.datetime, live_cfg: dict) -> str:
+    stamp = quote_timestamp(quote)
+    current = now.replace(tzinfo=BEIJING_TZ) if now.tzinfo is None else now.astimezone(BEIJING_TZ)
+    if stamp is None:
+        return "行情缺少有效时间戳"
+    if stamp.date() != current.date() or stamp > current:
+        return "行情时间不属于当日有效时段"
+    # 收盘集合竞价没有连续成交，14:57前的最后一笔可以自然冻结到收盘。
+    reference = min(current, current.replace(hour=14, minute=57, second=0, microsecond=0))
+    age = (reference - stamp).total_seconds()
+    limit = float(live_cfg.get("exit_stale_quote_bypass_seconds", 30) or 0)
+    return f"行情{age:.0f}秒没更新" if limit > 0 and age > limit else ""
+
+
+def _fits_exit_auction_capacity(quote: Any, shares: int, live_cfg: dict) -> bool:
+    price = float(getattr(quote, "upper_limit", 0.0) or 0.0)
+    turnover = float(getattr(quote, "amount", 0.0) or 0.0)
+    capacity = turnover * float(live_cfg.get("exit_auction_capacity_pct", 0.008)) * float(
+        live_cfg.get("exit_auction_bypass_ratio", 0.2)
+    )
+    return math.isfinite(price) and math.isfinite(capacity) and 0 < shares * price <= capacity
+
+
+def _close_sell_price(quote: Any, ts_code: str, config: dict, log: Any) -> tuple[float, str]:
+    """尾盘提交前校验时效。旧盘口仅能为同日、容量有余的收盘竞价提供累计额。"""
+    global _stale_close_quotes_by_day
+    now = now_beijing()
+    if not SCHED_AFTERNOON_CLOSE <= now.time() < datetime.time(15, 0):
+        return _pick_sell_limit_price(quote)
+    live_cfg = config.get("live_trade", {})
+    problem = _exit_quote_problem(quote, now, live_cfg)
+    day = now.strftime("%Y%m%d")
+    if _stale_close_quotes_by_day[0] != day:
+        _stale_close_quotes_by_day = (day, set())
+    stale_codes = _stale_close_quotes_by_day[1]
+    if now.time() < datetime.time(14, 57):
+        if problem:
+            if ts_code not in stale_codes:
+                _notify("sell_result", "⏳ 平仓行情过时或不可核验",
+                        f"{ts_code} {problem}。连续竞价等待有效报价，收盘竞价补挂须通过当日价格和容量检查。",
+                        level="timeSensitive")
+            stale_codes.add(ts_code)
+            log.warning("[尾盘平仓] %s %s，等待当日有效行情或收盘竞价复核。", ts_code, problem)
+            return 0.0, problem
+        return _pick_sell_limit_price(quote)
+    if not problem and ts_code not in stale_codes:
+        return _pick_sell_limit_price(quote)
+    problem = problem or "此前行情异常"
+    stamp = quote_timestamp(quote)
+    lower = float(getattr(quote, "lower_limit", 0.0) or 0.0)
+    upper = float(getattr(quote, "upper_limit", 0.0) or 0.0)
+    if stamp and stamp.date() == now.date() and stamp <= now and 0 < lower < upper:
+        due_qty, _ = _local_exit_quantities(ts_code, day)
+        if _fits_exit_auction_capacity(quote, due_qty, live_cfg):
+            return _round_stock_price(lower), "集合竞价跌停限价(容量保护)"
+    log.error("[尾盘平仓] %s %s，无法确认同日价格边界或全笔竞价容量。", ts_code, problem)
+    return 0.0, f"{problem}，无法确认同日价格边界或全笔竞价容量"
 
 
 def _cancel_own_takeprofit_orders(adapter: Any, ts_codes: set[str], wait_sec: float = 6.0) -> None:
@@ -354,7 +417,7 @@ def _abc_confirm_sell_fills(
 
 
 def _abc_submit_sell_chunks(
-    ts_code, name, order_id, broker_cfg, strategy_leg, price, price_label, chunks, rejected_chunks,
+    ts_code, name, order_id, broker_cfg, strategy_leg, config, chunks, rejected_chunks,
     OrderRequest, today_str, log, submitted,
 ):
     """在QMT锁内重新取行情定价，逐张子单落盘意图后申报卖出（从 _abc_place_sell_order_direct_locked 拆出，语句原样）。"""
@@ -363,9 +426,13 @@ def _abc_submit_sell_chunks(
         # 持仓、活跃委托和安全数量检查完成后，紧邻真正申报重新取行情。
         # 避免用前面多次QMT查询之前的旧买一计算动态价格。
         quote = adapter.get_full_tick([ts_code]).get(ts_code)
-        price, price_label = _pick_sell_limit_price(quote)
+        priced_at = now_beijing().time()
+        if priced_at >= SCHED_CLOSE_AUCTION_HANDOFF:
+            return 0.0, "已进入收盘竞价交接，交看门狗处理", rejected_chunks
+        price, price_label = _close_sell_price(quote, ts_code, config, log)
+        deadline = _exit_submit_deadline(priced_at)
         for chunk_no, chunk in enumerate(chunks if price > 0 else [], start=1):
-            blocked = _exit_order_submission_block_reason()
+            blocked = _exit_order_submission_block_reason(submit_deadline=deadline)
             if blocked:
                 rejected_chunks += len(chunks) - chunk_no + 1
                 log.error(
@@ -388,6 +455,7 @@ def _abc_submit_sell_chunks(
                 strategy_leg=str(strategy_leg or "").upper(),
                 business_date=today_str,
                 purpose="CLOSE",
+                submit_deadline=deadline,
                 source_key=(
                     f"ABC_CLOSE|{today_str}|{order_id}|{ts_code}|"
                     f"{chunk_no}/{len(chunks)}"
@@ -478,7 +546,7 @@ def _abc_place_sell_order_direct_locked(
         return False
 
     now_t = now_beijing().time()
-    if SCHED_CLOSE_AUCTION_HANDOFF <= now_t < datetime.time(14, 57):
+    if now_t >= SCHED_CLOSE_AUCTION_HANDOFF:
         log.error(
             "[ABC平仓] %s 已进入14:56:20撤单交接窗，禁止新发连续竞价单；"
             "交由14:57:05看门狗按真实残仓申报。",
@@ -489,15 +557,15 @@ def _abc_place_sell_order_direct_locked(
     chunks = _split_sell_order_quantities(ts_code, shares)
     submitted: list[tuple[str, int, str]] = []
     rejected_chunks = 0
-    price = 0.0
-    price_label = ""
     price, price_label, rejected_chunks = _abc_submit_sell_chunks(
-        ts_code, name, order_id, broker_cfg, strategy_leg, price, price_label, chunks, rejected_chunks,
+        ts_code, name, order_id, broker_cfg, strategy_leg, config, chunks, rejected_chunks,
         OrderRequest, today_str, log, submitted,
     )
 
     if price <= 0:
         log.warning("ABC平仓：%s 提交前无法获取价格，跳过本次。", ts_code)
+        if now_beijing().time() >= SCHED_AFTERNOON_CLOSE:
+            return False  # 由收盘看门狗复查有效行情并通报最终委托覆盖情况。
         _notify("sell_fail", "❌ ABC平仓无报价",
                 f"{ts_code} {name} 提交前无法获取有效卖出价格，平仓未提交，请立即回终端核对。",
                 level="critical", call=True)
@@ -1450,12 +1518,15 @@ def _apply_known_exit_fill(
 
 def _exit_order_submission_block_reason(
     at: datetime.datetime | None = None,
+    *, submit_deadline: str = "",
 ) -> str:
     """返回平仓委托的硬时间门禁原因；空字符串表示允许。"""
     now = at or now_beijing()
     if not is_trade_day(now.date()):
         return "当前不是交易日"
     current = now.time()
+    if submit_deadline and current.strftime("%H:%M:%S") >= submit_deadline:
+        return f"已到本笔平仓委托的提交截止 {submit_deadline}"
     in_order_session = (
         datetime.time(9, 15) <= current <= datetime.time(11, 30)
         or datetime.time(13, 0) <= current < datetime.time(15, 0)
@@ -1493,7 +1564,8 @@ def _place_exit_order_with_intent(
     local_order_id: str = "",
 ) -> tuple[Any, str]:
     """PREPARED→place→SUBMITTED/REJECTED；异常时保留PREPARED全量占用。"""
-    blocked = _exit_order_submission_block_reason()
+    deadline = str(getattr(request, "submit_deadline", "") or _exit_submit_deadline())
+    blocked = _exit_order_submission_block_reason(submit_deadline=deadline)
     if blocked:
         raise RuntimeError(f"[{phase}] 平仓委托已被时间门禁阻断:{blocked}")
     token = _prepare_exit_order_intent(
@@ -1507,11 +1579,11 @@ def _place_exit_order_with_intent(
         request,
         purpose=str(getattr(request, "purpose", "") or "CLOSE"),
         source_key=str(getattr(request, "source_key", "") or token),
-        submit_deadline=str(getattr(request, "submit_deadline", "") or _exit_submit_deadline()),
+        submit_deadline=deadline,
     )
     # 持久化PREPARED可能恰好跨过14:56:20或15:00。在紧邻券商
     # place_order前再取一次时钟；未发送的PREPARED明确收敛为REJECTED。
-    blocked = _exit_order_submission_block_reason()
+    blocked = _exit_order_submission_block_reason(submit_deadline=deadline)
     if blocked:
         _update_exit_order_intent(token, status="REJECTED", terminal_known=True)
         raise RuntimeError(f"[{phase}] 平仓委托在发送前被时间门禁阻断:{blocked}")

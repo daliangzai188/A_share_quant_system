@@ -64,6 +64,33 @@ def write_qmt(root: Path, limits: dict | None = None, daily: list | None = None)
     write_csv(root / ("data/raw/daily/%s.csv" % S), C.DAILY_COLUMNS, daily if daily is not None else daily_rows())
 
 
+def put_plan_generation(root: Path, m: dict | None = None) -> str:
+    from src.rolling_signal_store import NO_CANDIDATE, SIGNAL_READY, save_recent_signal, save_recent_signal_run
+
+    raw = root / "data/raw"
+    write_csv(raw / "trade_calendar.csv", ["exchange", "cal_date", "is_open"],
+              [{"exchange": "SSE", "cal_date": d, "is_open": 1} for d in (PREV, S, A)])
+    write_csv(raw / ("daily_basic/%s.csv" % S), ["trade_date", "ts_code"], [{"trade_date": S}])
+    ac = ac_plan_path(root)
+    ac.parent.mkdir(parents=True, exist_ok=True)
+    ac.write_bytes(b"\xef\xbb\xbf\n")  # pandas 的正常无开仓计划
+    reports = root / "reports"
+    save_recent_signal_run(reports / "strategy_e/e_signal_runs_recent.json",
+                           {"signal_date": S, "status": NO_CANDIDATE}, strategy_leg="E")
+    save_recent_signal_run(reports / "strategy_m/m_signal_runs_recent.json",
+                           {"signal_date": S, "status": SIGNAL_READY if m else NO_CANDIDATE}, strategy_leg="M")
+    if m:
+        save_recent_signal(reports / "strategy_m/m_signals_recent.json", m, strategy_leg="M")
+    settings = C.settings_from_config(ON)
+    inputs = C.close_plan_input_signature(root, S, settings)
+    assert C.mark_close_plan_generation(root, S, A, settings, inputs)
+    return C.verified_plan_generation(root, S, A, settings)
+
+
+def ac_plan_path(root: Path) -> Path:
+    return root / ("reports/paper_trade/ab_filtered_daily_ops/a_strict_plus_c_hold3_%s_planned_orders.csv" % S)
+
+
 def put_reference(root: Path, payload: dict) -> None:
     path = root / C.REFERENCE_PATH
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,6 +128,21 @@ def test_limit_compare_names_missing_stock_and_field_differences():
     assert "连板天数不同1只" in text
     assert C.compare_limit_rows(None, ref, fd_tolerance=0.02)["file_missing"]
     assert C.compare_limit_rows([dict(r) for r in ref], ref, fd_tolerance=0.02)["ok"]
+
+
+@pytest.mark.parametrize("invalid", [None, "", "nan", "inf", -1, 0])
+def test_limit_compare_rejects_unavailable_or_zero_seal_amount(invalid):
+    valid = LIMITS[S][0]
+    bad = dict(valid, fd_amount=invalid)
+    assert not C.compare_limit_rows([bad], [valid], fd_tolerance=0.02)["ok"]
+    assert not C.compare_limit_rows([valid], [bad], fd_tolerance=0.02)["ok"]
+    if invalid != 0:
+        assert not C.compare_limit_rows([bad], [bad], fd_tolerance=0.02)["ok"]
+
+
+def test_limit_compare_accepts_two_known_zero_seal_amounts():
+    zero = dict(LIMITS[S][0], fd_amount=0)
+    assert C.compare_limit_rows([zero], [zero], fd_tolerance=0.02)["ok"]
 
 
 def test_daily_compare_prices_exact_volume_tolerance_and_beijing_volume_skipped():
@@ -147,11 +189,41 @@ def test_gate_waits_then_blocks_until_verified(tmp_path):
     assert failed["decided"] and "少21只" in failed["reason"] and "ACE、M不开新仓" in failed["reason"]
     check = C.live_open_gate(ON, tmp_path, A, LiveGateCheck(True, "", "x", {}, halt_valid=True), now=bj(A, "0920"))
     assert not check.allowed and ace_gate_mode(check) == GATE_BLOCKED
+    write_qmt(tmp_path)
+    generation = put_plan_generation(tmp_path)
     for status in C.VERIFIED:
-        C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": status})
+        C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": status,
+                                     "plan_generation": generation})
         assert C.close_data_gate(ON, tmp_path, A, now=bj(A, "0920"))["allowed"]
     base = LiveGateCheck(True, "", "x", {})
     assert C.live_open_gate(ON, tmp_path, A, base, now=bj(A, "0920")) is base
+
+
+@pytest.mark.parametrize("changed", ["raw", "plan", "receipt", "newest", "stale_e"])
+def test_gate_revokes_approval_when_data_or_live_plan_changes(tmp_path, changed):
+    from src.rolling_signal_store import save_recent_signal
+
+    write_qmt(tmp_path)
+    generation = put_plan_generation(tmp_path)
+    C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "confirmed",
+                                 "plan_generation": generation})
+    assert C.close_data_gate(ON, tmp_path, A)["allowed"]
+    if changed == "raw":
+        raw = tmp_path / ("data/raw/daily/%s.csv" % S)
+        raw.write_bytes(raw.read_bytes() + b"\n")
+    elif changed == "plan":
+        ac_plan_path(tmp_path).write_text("altered", encoding="utf-8")
+    elif changed == "receipt":
+        C.invalidate_close_plan_generation(tmp_path, S)
+    elif changed == "newest":
+        other = ac_plan_path(tmp_path).with_name("noncanonical_%s_planned_orders.csv" % S)
+        other.touch()
+        import os
+        os.utime(other, (time.time() + 60, time.time() + 60))
+    elif changed == "stale_e":
+        save_recent_signal(tmp_path / "reports/strategy_e/e_signals_recent.json",
+                           {"signal_date": S, "planned_buy_date": A, "ts_code": "300100.SZ"}, strategy_leg="E")
+    assert not C.close_data_gate(ON, tmp_path, A)["allowed"]
 
 
 def test_status_store_keeps_recent_days(tmp_path):
@@ -167,7 +239,10 @@ def test_combined_engine_blocks_ace_when_close_data_not_verified(tmp_path, monke
     engine.config, engine.project_root = dict(ON), tmp_path
     monkeypatch.setattr(E, "live_gate", lambda *_a: LiveGateCheck(True, "", "x", {}))
     assert ace_gate_mode(engine.equity_curve_stop_check(A)) == GATE_BLOCKED
-    C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "confirmed"})
+    write_qmt(tmp_path)
+    generation = put_plan_generation(tmp_path)
+    C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "confirmed",
+                                 "plan_generation": generation})
     assert ace_gate_mode(engine.equity_curve_stop_check(A)) == GATE_FULL
     engine.config = {}
     (tmp_path / C.STATUS_PATH).unlink()
@@ -179,14 +254,16 @@ def test_m_signal_blocked_until_verified(tmp_path):
     from src import strategy_m as SM
     from tests.daemon_testing import patch_daemon
 
-    path = tmp_path / "m.json"
-    path.write_text(json.dumps({"signals": [{"signal_date": S, "planned_buy_date": A, "status": "SIGNAL_READY",
-                                             "m_version": SM.M_VERSION,
-                                             "candidates": [{"rank": 1, "ts_code": "300100.SZ"}]}]}), encoding="utf-8")
+    path = tmp_path / "reports/strategy_m/m_signals_recent.json"
+    write_qmt(tmp_path)
+    generation = put_plan_generation(tmp_path, {"signal_date": S, "planned_buy_date": A, "status": "SIGNAL_READY",
+                                                "m_version": SM.M_VERSION,
+                                                "candidates": [{"rank": 1, "ts_code": "300100.SZ"}]})
     with patch_daemon("M_SIGNAL_RECENT_PATH", path), patch_daemon("load_json_config", lambda _p: dict(ON)), \
             patch_daemon("PROJECT_ROOT", tmp_path):
         assert td._m_signal_for_today(A) is None
-        C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "corrected"})
+        C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "corrected",
+                                     "plan_generation": generation})
         assert td._m_signal_for_today(A) is not None
     with patch_daemon("M_SIGNAL_RECENT_PATH", path), patch_daemon("load_json_config", lambda _p: {}), \
             patch_daemon("PROJECT_ROOT", tmp_path / "empty"):
@@ -251,9 +328,38 @@ def test_daemon_waits_for_reference_then_blocks_at_cutoff(daemon):
 
 def test_daemon_confirms_matching_data_without_push(daemon):
     write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     put_reference(daemon.root, reference())
     assert daemon.tick() == "confirmed" and not daemon.pushes and not daemon.started
     assert daemon.tick() == "confirmed" and not daemon.started
+
+
+def test_daemon_requires_new_plan_even_if_raw_data_are_already_correct(daemon):
+    write_qmt(daemon.root)
+    put_reference(daemon.root, reference())
+    assert daemon.tick() == "repairing"
+    assert "原始数据核对一致" in daemon.status()["summary"]
+    assert not C.close_data_gate(ON, daemon.root, A)["allowed"]
+    put_plan_generation(daemon.root)
+    assert daemon.tick() == "corrected"
+    assert "收盘计划已重算" in daemon.pushes[-1][0]
+    assert C.close_data_gate(ON, daemon.root, A)["allowed"]
+
+
+def test_previously_verified_qmt_restart_waits_for_rebuilt_plans_after_cutoff(daemon):
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
+    put_reference(daemon.root, reference())
+    assert daemon.tick() == "confirmed"
+    C.invalidate_close_plan_generation(daemon.root, S)
+    old_plan = ac_plan_path(daemon.root)
+    old_plan.unlink()
+    assert daemon.tick("0835", A) == "plan_pending"
+    assert daemon.status()["status"] == "confirmed" and not daemon.started and not daemon.pushes
+    assert not C.close_data_gate(ON, daemon.root, A)["allowed"]
+    put_plan_generation(daemon.root)
+    assert daemon.tick("0840", A) == "confirmed"
+    assert C.close_data_gate(ON, daemon.root, A)["allowed"]
 
 
 def test_daemon_repairs_mismatch_and_reports_corrected_plan(daemon):
@@ -265,6 +371,7 @@ def test_daemon_repairs_mismatch_and_reports_corrected_plan(daemon):
     assert "正在自动重算" in daemon.pushes[-1][0] and "同星科技" in daemon.pushes[-1][1]
     assert daemon.status()["plan_before"] == "A 计划0"
     write_qmt(daemon.root)                                               # 重算后的文件和Tushare一致
+    put_plan_generation(daemon.root)
     (daemon.root / C.REPAIR_NOTE_PATH).write_text(json.dumps(
         {"signal_date": S, "rebuilt_days": [PREV], "reference_days": [S], "daily_patched": {S: 3}}), encoding="utf-8")
     assert daemon.tick() == "corrected"
@@ -276,6 +383,7 @@ def test_daemon_repairs_mismatch_and_reports_corrected_plan(daemon):
 
 def test_daemon_failed_then_matching_new_reference_refreshes_plan(daemon):
     write_qmt(daemon.root, limits={PREV: LIMITS[PREV], S: LIMITS[S][:1]})
+    put_plan_generation(daemon.root)
     put_reference(daemon.root, reference())
     daemon.start_ok = True
     assert daemon.tick("0805", A) == "failed" and not daemon.repushed
@@ -351,15 +459,21 @@ def test_stale_day_reports_waiting_at_1730_then_result_when_pipeline_finishes(da
     assert not any("已补齐" in p[0] for p in daemon.pushes), "流水线还在跑（例如核对重算）不算走完"
     daemon.running = False
     daemon.tick("1812")
+    assert not any("已补齐" in p[0] for p in daemon.pushes), "旧完成标记不能单独证明已经补齐"
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     daemon.tick("1814")
+    daemon.tick("1816")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
-    assert len(done) == 1 and "18:12" in done[0][1] and "当天日线来自QMT" in done[0][1]
+    assert len(done) == 1 and "18:14" in done[0][1] and "当天日线来自QMT" in done[0][1]
     assert "Tushare核对数据还没发布" in done[0][1]
 
 
 def test_stale_result_reports_tushare_patch_and_skips_old_warning_after_restart(daemon):
     _write_stale_note(daemon.root)
     _mark_done(daemon.root)            # 流水线已经走完后重启（换版）：旧的“快照落后”警告不再推
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     (daemon.root / C.REPAIR_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
     (daemon.root / C.REPAIR_NOTE_PATH).write_text(json.dumps(
         {"signal_date": S, "daily_patched": {S: 5580}}), encoding="utf-8")
@@ -584,6 +698,8 @@ def test_stale_note_wording_follows_how_the_collector_got_todays_bars(daemon):
     daemon.tick("1530")
     assert "改从QMT服务器下载当天日线" in daemon.pushes[0][0] and "已从QMT服务器取到当天日线" in daemon.pushes[0][1]
     _mark_done(daemon.root)
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     daemon.tick("1545")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
     assert len(done) == 1 and "5580只是收盘后从QMT服务器下载的" in done[0][1]

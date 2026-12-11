@@ -51,13 +51,16 @@ from src.daemon.orders import _confirm_fill
 from src.daemon.sell import (
     _abc_place_sell_order_direct,
     _apply_known_exit_fill,
+    _assert_exit_live_allowed,
+    _close_sell_price,
     _exit_batch_key,
     _exit_commitments_by_code,
     _exit_intent_by_broker_order_id,
+    _exit_order_submission_block_reason,
+    _exit_submit_deadline,
     _order_commitment,
     _order_is_sell,
     _order_is_system_exit,
-    _pick_sell_limit_price,
     _place_exit_order_with_intent,
     _queue_watchdog_pending,
     _remove_watchdog_pending,
@@ -83,7 +86,7 @@ from src.daemon.sell_pov import (
 # 分钟总成交额不等于买盘深度；离线报告另用35%/50%/65%容量折扣做敏感性
 # 测试。极端跌停或缩量仍可能无法退出，必须保留未成交告警与隔夜清理。
 
-_exit_bypass_day = ""   # 收盘竞价旁路生效日(看门狗14:56岗据此让路)
+_exit_auction_deferred: tuple[str, frozenset[str]] = ("", frozenset())
 
 
 def _cancel_active_close_orders_for_auction(
@@ -573,6 +576,7 @@ def _watchdog_rescue_sell(
     try:
         with _exit_sell_lock:
             config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+            _assert_exit_live_allowed(config)
             broker_cfg = config.get("broker", {})
             with _qmt_lock:
                 adapter = _qmt_get(broker_cfg)
@@ -621,14 +625,25 @@ def _watchdog_rescue_sell(
                     return []
                 quote_map = adapter.get_full_tick([ts_code])
                 quote = quote_map.get(ts_code)
-                sell_price, price_label = _pick_sell_limit_price(quote)
+                priced_at = now_beijing().time()
+                if rescue_wave == "145600" and priced_at >= SCHED_CLOSE_AUCTION_HANDOFF:
+                    log.warning("[平仓看门狗] %s 连续竞价复核跨入交接窗，留待收盘竞价岗。", ts_code)
+                    return []
+                if rescue_wave in {"145705", "145740", "145900"} and priced_at < datetime.time(14, 57, 5):
+                    return []
+                deadline = _exit_submit_deadline(priced_at)
+                sell_price, price_label = _close_sell_price(quote, ts_code, config, log)
                 if sell_price <= 0:
-                    log.error("[平仓看门狗] %s 无法取得任何卖出价格，补挂放弃。", ts_code)
+                    log.error("[平仓看门狗] %s 本轮未提交补挂：%s。", ts_code, price_label or "无有效限价")
                     return []
                 chunks = _split_sell_order_quantities(ts_code, requested)
                 accepted: list[tuple[str, int]] = []
                 wave_key = str(rescue_wave or "unspecified").replace(":", "")
                 for chunk_no, chunk in enumerate(chunks, start=1):
+                    blocked = _exit_order_submission_block_reason(submit_deadline=deadline)
+                    if blocked:
+                        log.warning("[平仓看门狗] %s 剩余子单本轮停止提交：%s。", ts_code, blocked)
+                        break
                     request = OrderRequest(
                         ts_code=ts_code,
                         broker_code=ts_code,
@@ -646,6 +661,7 @@ def _watchdog_rescue_sell(
                         signal_date=str(pos.get("signal_date", "")),
                         planned_exit_date=str(pos.get("planned_exit_date", "")),
                         purpose="CLOSE",
+                        submit_deadline=deadline,
                         source_key=(
                             f"EXIT_WATCHDOG|{today_beijing().strftime('%Y%m%d')}|"
                             f"{pos.get('order_id', '')}|{ts_code}|{wave_key}|"
@@ -1045,20 +1061,16 @@ def _watchdog_cover_positions(checkpoints, t, today_str, fired, log):
         key = f"{today_str}-{chk}"
         if key in fired or t < chk:
             continue
-        if chk == checkpoints[0] and _exit_bypass_day == today_str:
-            # 收盘竞价旁路日:14:55主流程按计划在14:57:05才申报,
-            # 14:56岗此时无委托属正常,不补挂(补挂会即时成交丢右尾)。
-            log.info("[平仓看门狗] 14:56岗:收盘竞价旁路生效,跳过;14:57:40岗核查申报。")
-            fired.add(key)
-            continue
-        if chk == checkpoints[1] and _exit_bypass_day == today_str:
-            log.info("[平仓看门狗] 14:57:05岗:旁路主流程正在申报,留到14:57:40核查。")
+        if chk == checkpoints[0] and t >= SCHED_CLOSE_AUCTION_HANDOFF:
             fired.add(key)
             continue
         due = [p for p in load_positions()
                if str(p.get("status", "")).lower() in {"open", "sell_pending"}
                and str(p.get("planned_exit_date", "99991231")) <= today_str
                and not _position_manual_exit_only(p)]
+        deferred_day, deferred_codes = _exit_auction_deferred
+        if chk == checkpoints[0] and deferred_day == today_str:
+            due = [p for p in due if str(p.get("ts_code", "")) not in deferred_codes]
         if not due:
             fired.add(key)
             continue
@@ -1117,6 +1129,7 @@ def _watchdog_cover_positions(checkpoints, t, today_str, fired, log):
             )
             log.error("🛑 [平仓看门狗] %s 核查：%s，启动余量补挂！", chk, codes)
             rescued = []
+            still_uncovered = []
             for pos, uncovered in missing:
                 oids = _watchdog_rescue_sell(
                     pos,
@@ -1126,6 +1139,9 @@ def _watchdog_cover_positions(checkpoints, t, today_str, fired, log):
                 )
                 if oids:
                     rescued.append((pos, oids))
+                gap = uncovered - sum(qty for _, qty in oids)
+                if gap > 0:
+                    still_uncovered.append(f"{pos.get('ts_code', '')} {pos.get('name', '')}未确认覆盖{gap}股")
             if rescued:
                 for rescued_position, rescued_orders in rescued:
                     _queue_watchdog_pending(
@@ -1136,18 +1152,19 @@ def _watchdog_cover_positions(checkpoints, t, today_str, fired, log):
                         f"{chk.strftime('%H:%M:%S')}发现{codes}未被活跃卖单覆盖，"
                         f"已按当前交易阶段的合法限价补挂；成交不作保证，请留意成交确认。",
                         level="critical")
-            if len(rescued) < len(missing):
+            if still_uncovered:
+                remaining = "、".join(still_uncovered)
                 if chk < checkpoints[1]:
                     # 2026-12-09：14:56连续竞价补挂失败后，14:57:05看门狗按跌停限价进收盘
                     # 集合竞价兜底并全部成交；当时“请立即手动平仓”的推送不符合实际进度。
                     _notify("sell_fail", "⚠️ 14:56连续竞价补挂未成功",
-                            f"{chk.strftime('%H:%M')}：{codes} 连续竞价补挂未成功。"
-                            f"14:57:05看门狗将按QMT真实余仓以跌停限价进收盘集合竞价兜底，"
-                            f"成交价为收盘价；14:57:40核查仍未覆盖会再推送。",
+                            f"{chk.strftime('%H:%M')}：{remaining}，连续竞价补挂未完全覆盖。"
+                            f"14:57:05看门狗将复查实际余仓、价格和适用的竞价容量条件，"
+                            f"通过才提交收盘竞价委托，14:57:40仍未覆盖会再推送。",
                             level="critical")
                 else:
                     _notify("sell_fail", "🛑 收盘平仓补挂失败",
-                            f"{chk.strftime('%H:%M')}：{codes} 部分补挂失败，"
+                            f"{chk.strftime('%H:%M')}：{remaining}，"
                             f"请立即人工核对并手动平仓（15:00收盘前最后机会）！",
                             level="critical", call=True)
         else:
@@ -1483,6 +1500,10 @@ def check_and_close_positions(in_close_window: bool = False) -> None:
             ts_code = pos.get("ts_code", "")
             name = pos.get("name", "")
             strategy_leg = str(pos.get("strategy_leg", "")).upper()
+            deferred_day, deferred_codes = _exit_auction_deferred
+            if (qmt_enabled and deferred_day == today_str and ts_code in deferred_codes
+                    and now_beijing().time() < datetime.time(14, 57)):
+                continue  # 到14:57:05由看门狗核对该标的真实余量。
             logger().warning("需要平仓：%s %s  计划平仓日 %s  状态 %s  市场开盘 %s",
                              ts_code, name, planned_exit, status, market_is_open())
 
@@ -1583,6 +1604,7 @@ def _wait_for_exit_close_submit_clock_guard(config: dict[str, Any]) -> float:
 
 
 def job_afternoon() -> None:
+    global _exit_auction_deferred
     # 调度器负责在14:55整唤醒；这里再加券商钟差保护。必须放在任何卖单查询/
     # 提交之前，避免Windows比券商服务器快约1秒时，券商回报落在14:54:59。
     try:
@@ -1616,14 +1638,8 @@ def job_afternoon() -> None:
                     "POV活跃委托未完成撤单，已阻止14:55主平仓重复下单；"
                     "14:56看门狗将按实际未覆盖余量补单"
                 )
-        # 收盘竞价旁路：到期持仓行情过时（2026-12-09起，不看开关），或配置打开且仓位小，才推迟主平仓。
-        if close_plan_exists and _exit_auction_bypass_decision():
-            global _exit_bypass_day
-            _exit_bypass_day = today_beijing().strftime("%Y%m%d")
-            target = now_beijing().replace(hour=14, minute=57, second=5, microsecond=0)
-            wait_s = (target - now_beijing()).total_seconds()
-            if wait_s > 0:
-                time.sleep(wait_s)
+        deferred = _exit_auction_bypass_decision() if close_plan_exists else frozenset()
+        _exit_auction_deferred = (today_beijing().strftime("%Y%m%d"), deferred)
         check_and_close_positions(in_close_window=True)
     except Exception as e:
         logger().error("平仓检查异常：%s —— 请立即手动检查持仓！", e)

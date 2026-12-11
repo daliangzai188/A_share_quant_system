@@ -1919,6 +1919,8 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
 
     def test_existing_pov_executes_recalculated_actual_amount_gap(self) -> None:
         """即使盘前原计划不需拆分，开盘后也能用现有POV补真实金额缺口。"""
+        now = datetime.datetime(2026, 8, 3, 9, 35, 10, tzinfo=trading_daemon.BEIJING_TZ)
+
         class FakeAdapter:
             def __init__(self) -> None:
                 self.requests: list[OrderRequest] = []
@@ -1938,6 +1940,7 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
                         open_price=10.0,
                         upper_limit=11.0,
                         amount=100_000_000.0,
+                        raw={"time": now.timestamp()},
                     )
                 }
 
@@ -1978,7 +1981,7 @@ class EntryActualAmountRebalanceTest(unittest.TestCase):
             is_terminal=True,
             is_filled=True,
         )
-        with patch_daemon("_qmt_get", return_value=adapter), patch_daemon(
+        with patch_daemon("now_beijing", return_value=now), patch_daemon("_qmt_get", return_value=adapter), patch_daemon(
             "_has_pending_buy_for_code", return_value=False
         ), patch_daemon(
             "_today_local_entry_cost", return_value=770_000.0
@@ -2541,6 +2544,7 @@ class LargeExitFirstSliceTest(unittest.TestCase):
             amount=560_000_000.0,
             bid_prices=[10.00, 9.99, 9.98],
             bid_volumes=[200_000, 200_000, 200_000],
+            raw={"time": frozen_now.timestamp()},
         )
         submitted_requests: list[object] = []
 
@@ -2878,7 +2882,7 @@ class TailExitStateMachineRegressionTest(unittest.TestCase):
                 return []
 
             def get_full_tick(self, _codes: list[str]) -> dict[str, object]:
-                return {"002800.SZ": object()}
+                return {"002800.SZ": SimpleNamespace(raw={"time": quote_time.timestamp()})}
 
         source_keys: list[str] = []
 
@@ -2893,20 +2897,25 @@ class TailExitStateMachineRegressionTest(unittest.TestCase):
         frozen_now = datetime.datetime(
             2026, 8, 18, 14, 56, 0, tzinfo=trading_daemon.BEIJING_TZ
         )
+        quote_time = frozen_now
         with patch_daemon("load_json_config", return_value={"broker": {}}), patch_daemon(
             "_qmt_get", return_value=_Adapter()
-        ), patch_daemon(
+        ), patch_daemon("_assert_exit_live_allowed"), patch_daemon(
             "_safe_new_exit_order_quantity", return_value=1_000
         ), patch_daemon(
             "_pick_sell_limit_price", return_value=(9.98, "价格笼子下限")
         ), patch_daemon(
             "_place_exit_order_with_intent", side_effect=_place
         ), patch_daemon(
-            "now_beijing", return_value=frozen_now
+            "now_beijing", side_effect=lambda: quote_time
         ), patch_daemon(
             "today_beijing", return_value=frozen_now.date()
         ):
             first = trading_daemon._watchdog_rescue_sell(
+                position, fake_log, rescue_wave="145600"
+            )
+            quote_time = frozen_now.replace(minute=57, second=5)
+            late_continuous = trading_daemon._watchdog_rescue_sell(
                 position, fake_log, rescue_wave="145600"
             )
             second = trading_daemon._watchdog_rescue_sell(
@@ -2914,6 +2923,7 @@ class TailExitStateMachineRegressionTest(unittest.TestCase):
             )
 
         self.assertTrue(first)
+        self.assertEqual(late_continuous, [])
         self.assertTrue(second)
         self.assertEqual(len(source_keys), 2)
         self.assertNotEqual(source_keys[0], source_keys[1])

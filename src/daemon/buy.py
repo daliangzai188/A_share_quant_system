@@ -14,6 +14,7 @@ from typing import Any
 
 from src.config_check import new_entry_block_reason
 from src.market_rules import open_buy_pov_submit_deadline
+from src.quote_freshness import auction_indication_quote_block
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
 from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits
@@ -985,6 +986,10 @@ def _e_auction_buy_one(
             adapter = _qmt_get(broker_cfg)
             quote_map = adapter.get_full_tick([ts_code])
         quote = quote_map.get(ts_code)
+        blocked_quote = auction_indication_quote_block(quote, now_beijing())
+        if blocked_quote is not None:
+            log.warning("E竞价买入：%s %s；按已有竞价额兜底和已保存的昨收估算。", ts_code, blocked_quote.detail)
+            quote = None
         auction_amt = float(getattr(quote, "amount", 0.0) or 0.0) if quote else 0.0
         if auction_amt <= 0 and quote is not None:
             vol = float(getattr(quote, "volume", 0.0) or 0.0)
@@ -1728,10 +1733,15 @@ def _pov_execute_slice(
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
         # 行情过时不按旧价挂单（2026-12-11起）：不计片数、不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回。
-        stale = buy_quote_stale_skip("ACE开盘补仓", ts_code, name_s, quote,
-                                     "行情恢复后下一片按累计成交额补回，仍到10:30收口", it)
-        if stale is not None:
-            _pov_log_slice(_pov_slice_row(it, note=f"行情{stale:.0f}秒没更新,不按旧价挂单,本片跳过"))
+        blocked_quote = buy_quote_stale_skip(
+            "ACE开盘补仓", ts_code, name_s, quote, "行情恢复后下一片按累计成交额补回，仍到10:30收口", it
+        )
+        if blocked_quote is not None:
+            _pov_log_slice(_pov_slice_row(it, note=f"{blocked_quote.detail},不按旧价挂单,本片跳过"))
+            return
+        open_p = float(getattr(quote, "open_price", 0.0) or getattr(quote, "open", 0.0) or 0.0)
+        if open_p <= 0:
+            _pov_log_slice(_pov_slice_row(it, note="当日开盘价未确认,本片跳过"))
             return
         it["slice_no"] = slice_no + 1
 
@@ -1785,11 +1795,6 @@ def _pov_execute_slice(
             return
 
         last = float(getattr(quote, "last_price", 0.0) or 0.0)
-        open_p = float(
-            getattr(quote, "open_price", 0.0)
-            or getattr(quote, "open", 0.0)
-            or 0.0
-        ) or last
         upper = float(getattr(quote, "upper_limit", 0.0) or 0.0)
         cum_amt = float(getattr(quote, "amount", 0.0) or 0.0)
         prev_cum = float(it.get("prev_cum_amount", 0.0) or 0.0)
@@ -2636,52 +2641,40 @@ def _get_e_buy_ts_codes(decisions) -> list[str]:
 
 
 E_STALE_RESUME = "行情恢复后每分钟重新检查，仍到13:30截止"
+E_DELAYED_CHASE_CAP = 0.02
+E_DELAYED_CUTOFF = datetime.time(13, 30)
 
 
-def _e_quotes_stale(ts_codes: list[str], broker_cfg: dict, names: dict[str, str]) -> bool:
-    """E延迟开仓查价格前先看行情新不新（2026-12-11起）：任一只过时，本轮不查价格、不挂单，下一分钟再查。
-
-    不能交给_e_open_price_ok：它返回不通过会被当成涨幅超过开盘价2%，当天直接放弃E。
-    """
+def _e_fresh_quotes(ts_codes: list[str], broker_cfg: dict, names: dict[str, str]) -> dict[str, Any] | None:
+    """返回本轮通过校验的同一份报价，或者留给下轮重试。"""
     try:
         with _qmt_lock:
             quote_map = _qmt_get(broker_cfg).get_full_tick(list(ts_codes))
     except Exception as exc:
-        logger().warning("E延迟开仓：查行情时间失败（%s），按原流程查价格。", exc)
-        return False
-    stale = [code for code in ts_codes if buy_quote_stale_skip(
-        "E延迟开仓", code, names.get(code, ""), quote_map.get(code), E_STALE_RESUME) is not None]
-    return bool(stale)
+        logger().warning("E延迟开仓：查行情时间失败（%s），下一轮重试。", exc)
+        return None
+    if any(buy_quote_stale_skip(
+        "E延迟开仓", code, names.get(code, ""), quote_map.get(code), E_STALE_RESUME
+    ) is not None for code in ts_codes):
+        return None
+    return quote_map
 
 
-def _e_open_price_ok(ts_code: str, tolerance: float = 0.02) -> bool:
-    """当前价相比今日开盘价的涨幅是否在 tolerance 以内。"""
-    try:
-        config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        broker_cfg = config.get("broker", {})
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            quote_map = adapter.get_full_tick([ts_code])
-        quote = quote_map.get(ts_code)
-        if quote is None:
-            logger().warning("E延迟开仓：无法获取 %s 行情数据，跳过价格检查", ts_code)
-            return False
-        open_price = float(getattr(quote, "open_price", 0.0) or 0.0)
-        last_price = float(getattr(quote, "last_price", 0.0) or 0.0)
-        if open_price <= 0:
-            logger().warning("E延迟开仓：%s 开盘价异常（%.2f），跳过", ts_code, open_price)
-            return False
-        pct = (last_price - open_price) / open_price
-        ok = pct <= tolerance
-        logger().info(
-            "E延迟开仓价格检查：%s 开盘%.2f 当前%.2f 涨幅%+.2f%% —— %s",
-            ts_code, open_price, last_price, pct * 100,
-            f"允许（≤{tolerance * 100:.0f}%%）" if ok else f"拒绝（>{tolerance * 100:.0f}%%）",
-        )
-        return ok
-    except Exception as e:
-        logger().error("E延迟开仓价格检查异常：%s", e)
-        return False
+def _e_open_price_ok(ts_code: str, quote: Any) -> bool | None:
+    """对已通过时效校验的报价检查追价幅度，价格缺失时等待重试。"""
+    open_price = float(getattr(quote, "open_price", 0.0) or 0.0)
+    last_price = float(getattr(quote, "last_price", 0.0) or 0.0)
+    if open_price <= 0 or last_price <= 0:
+        logger().warning("E延迟开仓：%s 开盘价或现价尚未确认（%.2f / %.2f），下一轮重试。", ts_code, open_price, last_price)
+        return None
+    pct = (last_price - open_price) / open_price
+    ok = pct <= E_DELAYED_CHASE_CAP
+    logger().info(
+        "E延迟开仓价格检查：%s 开盘%.2f 当前%.2f 涨幅%+.2f%% —— %s",
+        ts_code, open_price, last_price, pct * 100,
+        "允许" if ok else "超过追价上限",
+    )
+    return ok
 
 
 def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date: str,
@@ -2719,6 +2712,8 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
     quote = quote_map.get(ts_code)
     if buy_quote_stale_skip("E延迟开仓", ts_code, name, quote, E_STALE_RESUME) is not None:
         return False
+    if _e_open_price_ok(ts_code, quote) is not True:
+        return False
     ask_prices = getattr(quote, "ask_prices", None) if quote else None
 
     if ask_prices and len(ask_prices) >= 5 and ask_prices[4] > 0:
@@ -2733,6 +2728,9 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
     else:
         log.warning("E延迟开仓：%s 无法获取价格，跳过本次。", ts_code)
         return False
+    cap_price = _round_stock_price(float(quote.open_price) * (1 + E_DELAYED_CHASE_CAP))
+    if price > cap_price:
+        price, price_label = cap_price, "开盘追价上限"
 
     # 按账户可用资金计算可买股数，上限为计划股数
     available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
@@ -2784,6 +2782,7 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
         purpose="OPEN",
         source_key=f"E_DELAYED|{today_str}|{ts_code}",
         metadata={"execution_channel": "E延迟开仓", "name": name},
+        submit_deadline=E_DELAYED_CUTOFF.strftime("%H:%M:%S"),
     )
     if st_open_forbidden(ts_code, name):
         log.error("⛔ [ST禁买] %s %s 命中ST/风险警示铁律，拦截E延迟开仓委托。", ts_code, name)
@@ -2869,8 +2868,6 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
     e_names = {str(c): str(n) for c, n in zip(rows.get("ts_code", []), rows.get("name", []))}
     log.info("E延迟开仓线程启动：标的 %s，每60秒检查一次，截止13:30。", ts_codes)
     RETRY_INTERVAL_S = 60
-    CUTOFF = datetime.time(13, 30)
-    TOLERANCE = 0.02
 
     while True:
         time.sleep(RETRY_INTERVAL_S)
@@ -2880,7 +2877,7 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
             log.info("E延迟开仓：今日买入已成交，退出重试线程。")
             return
 
-        if now.time() >= CUTOFF:
+        if now.time() >= E_DELAYED_CUTOFF:
             log.warning("E延迟开仓：已过13:30截止时间，放弃开仓；D今日保持关闭。")
             _mark_e_retry_resolved("E已过13:30延迟开仓截止且零成交")
             return
@@ -2889,11 +2886,15 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
             log.info("E延迟开仓：当前不在连续竞价时段，等待下一轮检查，不提交委托。")
             continue
 
-        if _e_quotes_stale(ts_codes, broker_cfg, e_names):
-            log.warning("E延迟开仓：行情过时，本轮不查价格、不挂单，%d秒后再查。", RETRY_INTERVAL_S)
+        quote_map = _e_fresh_quotes(ts_codes, broker_cfg, e_names)
+        if quote_map is None:
+            log.warning("E延迟开仓：行情时间待核实，本轮不查价格、不挂单，%d秒后再查。", RETRY_INTERVAL_S)
             continue
 
-        if not all(_e_open_price_ok(code, TOLERANCE) for code in ts_codes):
+        price_checks = [_e_open_price_ok(code, quote_map.get(code)) for code in ts_codes]
+        if any(check is None for check in price_checks):
+            continue
+        if not all(price_checks):
             log.warning("E延迟开仓：%s 涨幅已超开盘价2%%，放弃开仓；D今日保持关闭。", ts_codes)
             _mark_e_retry_resolved("E标的已超过开盘价2%追价上限，补仓机会结束且零成交")
             return

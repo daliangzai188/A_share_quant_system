@@ -341,9 +341,9 @@ def maybe_run_checks(mode: str, runner: dict) -> None:
     if (CHECKS_DIR / ('done_%s.json' % day)).is_file() or time.time() - runner.get('started', 0) < 1800:
         return
     CHECKS_DIR.mkdir(parents=True, exist_ok=True)
-    out = open(CHECKS_DIR / ('run_%s.log' % day), 'ab')
-    runner['proc'] = subprocess.Popen([sys.executable, str(CHECKS), '--signal-date', day], cwd=str(ROOT),
-                                      stdout=out, stderr=subprocess.STDOUT)
+    with (CHECKS_DIR / ('run_%s.log' % day)).open('ab') as out:
+        runner['proc'] = subprocess.Popen([sys.executable, str(CHECKS), '--signal-date', day], cwd=str(ROOT),
+                                          stdout=out, stderr=subprocess.STDOUT)
     runner['started'] = time.time()
     log('external checks started for %s' % day)
 
@@ -762,20 +762,28 @@ def run_l_signal_safely(mode: str, runner: dict, now: dt.datetime | None = None,
 
 def alert_checks_not_run(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
                          push=None) -> None:
-    """启动 QMT 外策略检查这一步出错时补的提醒：交易日 22:30 以后当天检查还没完成，推一次“今天的方案甲策略日报没有生成”。
+    """交易日 22:30 后补查当天的方案甲日报是否送达；未送达时推一次提醒。
     和外部检查自己出错时推的是同一条、同一个标记（failed_日期.json），一天只推一次；推送失败 10 分钟后再试。"""
     now = now or dt.datetime.now(BJ)
     day = now.strftime('%Y%m%d')
     if mode != 'live' or now.strftime('%H%M') < '2230' or day not in (days if days is not None else open_dates()):
         return
     flag = CHECKS_DIR / ('failed_%s.json' % day)
-    if (CHECKS_DIR / ('done_%s.json' % day)).is_file() or flag.is_file():
+    if any((CHECKS_DIR / ('%s_%s.json' % (kind, day))).is_file() for kind in ('done', 'daily', 'failed')):
         return
     if time.time() - runner.get('checks_alert_tried', 0) < L_PUSH_RETRY_SECONDS:
         return
     runner['checks_alert_tried'] = time.time()
-    body = ('推送转发程序启动QMT外的策略检查时出错（%s），今天的检查没有跑。次日停手判定不受影响。'
-            '请在Claude发送：甲·临时复核（先修好这项检查）。' % runner.get('checks_error', '原因见转发程序日志'))
+    reason = runner.get('checks_error')
+    if not reason:
+        if not CHECKS.is_file():
+            reason = '未找到QMT外策略检查脚本'
+        elif not (EXPORT_DIR / 'trade_completion_summary.csv.json').is_file():
+            reason = '未收到QMT成交汇总导出'
+        else:
+            reason = '策略检查尚未确认完成'
+    body = ('今天的QMT外策略检查没有确认完成（%s）。次日停手判定不受影响。'
+            '请在Claude发送：甲·临时复核（先修好这项检查）。' % reason)
     if (push or l_push)('⚠️ 今天的方案甲策略日报没有生成', body, True):    # 和 L 提醒同一个分组（A股实盘，时效性提醒）
         CHECKS_DIR.mkdir(parents=True, exist_ok=True)
         flag.write_text('{}', encoding='utf-8')
@@ -785,9 +793,8 @@ def alert_checks_not_run(mode: str, runner: dict, now: dt.datetime | None = None
 def run_checks_safely(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
                       push=None) -> None:
     """启动 QMT 外策略检查（18:40~23:00）出错不拖垮其他功能（2026-12-10 起，和收盘参考取数、L 计划同样处理）；
-    出错时当天日报生不成，22:30 以后补推“今天的方案甲策略日报没有生成”，不会悄悄没有日报。"""
-    if run_duty_safely(runner, 'checks_error', 'external checks', maybe_run_checks, mode, runner):
-        return
+    22:30 后也查启动前置条件不足或外部检查迟迟没结束的情况。"""
+    run_duty_safely(runner, 'checks_error', 'external checks', maybe_run_checks, mode, runner)
     run_duty_safely(runner, 'checks_alert_error', 'external checks alert', alert_checks_not_run, mode, runner, now,
                     days, push)
 

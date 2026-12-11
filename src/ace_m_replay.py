@@ -7,14 +7,16 @@
 - ACE：当天A>C>E的第一条计划；方案甲允许时目标82.5%，停手日按 ``ace_halted_weight``
   （现行20%；“只用ACE”即甲v1为0，停手日不开），且不超过99.5%−M占用；账户里已有ACE仓位
   （含计划成立但买不进、仍按规则占位的）时不开新的；
-- M：账户里没有M时，按候选单排名买第一只开盘没涨停、之后有收盘能卖出的，跳过ACE持有的股票；
+- M：账户里没有M时，按候选单排名买第一只开盘买得进的，跳过ACE持有的股票；
   ACE当天有计划或已有ACE持仓时最多17.5%（且不超过99.5%−ACE占用），否则82.5%；
 - 买卖：数量按交易所整手规则向下取整，佣金万三最低5元、过户费十万分之一、印花税按卖出日。
 权益按成本记账（卖出日入账），不按每日市值估值。
 """
 from __future__ import annotations
 
+import math
 from collections import OrderedDict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -23,6 +25,7 @@ import pandas as pd
 from src.market_rules import (
     fixed_close_sell_executable,
     fixed_open_buy_executable,
+    listing_day_number,
     market_segment,
     orderable_buy_quantity,
     price_limit_pct,
@@ -55,6 +58,36 @@ def _truthy(value: Any) -> bool:
     return str(value).strip().lower() in ("true", "1", "1.0")
 
 
+@dataclass(frozen=True)
+class UnsettledReplayOutcome:
+    """未能结算的回放结果。已知买入价才确认买入，继续占仓且不计已实现收益。"""
+
+    status: str
+    entry_price: float | None = None
+
+
+def replay_outcome_as_of(outcome: Any, buy_date: str, cutoff: str):
+    """兼容既有三元组/None结果，并在回放截止日之后隐藏卖出结果。"""
+
+    if outcome is None or isinstance(outcome, UnsettledReplayOutcome):
+        return outcome
+    exit_date, entry, stock_return = outcome
+    exit_date, entry = str(exit_date), float(entry)
+    if exit_date <= buy_date:
+        return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+    if exit_date > cutoff:
+        return UnsettledReplayOutcome("SELL_UNRESOLVED", entry)
+    return exit_date, entry, float(stock_return)
+
+
+def _buy_terms(outcome: Any) -> tuple[float, float | None, str]:
+    if isinstance(outcome, UnsettledReplayOutcome):
+        assert outcome.entry_price is not None
+        return outcome.entry_price, None, ""
+    exit_date, entry, stock_return = outcome
+    return entry, stock_return, exit_date
+
+
 def ace_plans_by_day(legs: Mapping[str, pd.DataFrame], order: Sequence[str] = ACE_LEGS) -> dict[str, list[dict]]:
     """影子账各腿计划按行动日归并，同一天按A>C>E排列（与研究回放同序）。"""
 
@@ -85,8 +118,8 @@ def replay_ace_m(
 ) -> tuple[pd.Series, pd.DataFrame]:
     """逐个行动日回放，返回（按成本记账的权益序列，逐笔交易）。
 
-    m_outcome(代码, 买入日) 返回 (卖出日, 买入价, 含滑点复权后的个股收益) 或 None
-    （开盘涨停买不进、停牌、或之后还没有能卖出的收盘）。
+    m_outcome(代码, 买入日) 可返回完整买卖三元组、不可买入的 None 或未结算结果。
+    已买但未结算按成本占用现金和仓位，直到截止日仍不计入逐笔已实现结果。
     """
 
     def commission(gross: float) -> float:
@@ -101,7 +134,7 @@ def replay_ace_m(
         day = str(day)
         still = []
         for position in positions:
-            if day > position["until"]:
+            if day > position["until"] and position["proceeds"] is not None:
                 cash += position["proceeds"]
             else:
                 still.append(position)
@@ -114,7 +147,7 @@ def replay_ace_m(
         def holds(family: str) -> bool:
             return any(p["family"] == family for p in positions)
 
-        def buy(family: str, leg: str, code: str, entry: float, stock_return: float, exit_date: str,
+        def buy(family: str, leg: str, code: str, entry: float, stock_return: float | None, exit_date: str,
                 weight: float) -> bool:
             nonlocal cash
             quantity = orderable_buy_quantity(ts_code=code, available_amount=min(base * weight, cash),
@@ -127,10 +160,14 @@ def replay_ace_m(
                 return False
             gross = quantity * entry
             cost = gross + commission(gross) + gross * transfer_rate
+            cash -= cost
+            if stock_return is None:
+                positions.append({"family": family, "code": code, "until": last_day, "cost": cost,
+                                  "proceeds": None})
+                return True
             sell = gross * (1 + stock_return)
             proceeds = (sell - commission(sell) - sell * transfer_rate
                         - sell * stamp_tax_rate_for_date(exit_date, stamp_schedule))
-            cash -= cost
             positions.append({"family": family, "code": code, "until": exit_date, "cost": cost,
                               "proceeds": proceeds})
             trades.append({"action_date": day, "exit_date": exit_date, "family": family, "leg": leg,
@@ -163,11 +200,12 @@ def replay_ace_m(
                 for code in m_candidates[day]:
                     if code in held:
                         continue
-                    outcome = m_outcome(code, day)
+                    outcome = replay_outcome_as_of(m_outcome(code, day), day, last_day)
                     if outcome is None:
                         continue
-                    exit_date, entry, stock_return = outcome
-                    if buy("M", "M", code, float(entry), float(stock_return), str(exit_date), weight):
+                    if isinstance(outcome, UnsettledReplayOutcome) and outcome.entry_price is None:
+                        break  # 首选是否能买未知，不能记录成开盘买不进并递补。
+                    if buy("M", "M", code, *_buy_terms(outcome), weight):
                         break
         equity.append(cash + sum(p["cost"] for p in positions))
     return pd.Series(equity, index=[str(d) for d in days], dtype=float), pd.DataFrame(
@@ -175,7 +213,7 @@ def replay_ace_m(
 
 
 class RawPrices:
-    """按交易日读原始日线和复权因子（只读，带缓存），给M的买卖结果用。"""
+    """按交易日读取原始日线和复权因子（只读，带缓存），用于 M、L 回放。"""
 
     def __init__(self, raw_dir: Path | str, *, cached_days: int = 32) -> None:
         self.raw = Path(raw_dir)
@@ -201,6 +239,9 @@ class RawPrices:
             cache.popitem(last=False)
         return rows
 
+    def has_daily_file(self, day: str) -> bool:
+        return (self.raw / "daily" / ("%s.csv" % day)).is_file()
+
     def bar(self, day: str, code: str) -> dict | None:
         rows = self._load(self._bars, self.raw / "daily" / ("%s.csv" % day),
                           ["ts_code", "open", "close", "pre_close", "vol"])
@@ -211,51 +252,80 @@ class RawPrices:
         record = rows.get(code)
         if not record:
             return None
-        value = float(record["adj_factor"])
-        return value if value == value and value > 0 else None
+        value = _finite_number(record.get("adj_factor"))
+        return value if value is not None and value > 0 else None
 
 
-def _traded(bar: Mapping[str, Any] | None) -> bool:
+_MISSING_BAR = object()
+
+
+def _finite_number(value: Any) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _trade_bar(prices: RawPrices, day: str, code: str, price_field: str):
+    """当日有行情文件但个股无成交视为停牌；整日行情缺失或必用字段非法则未知。"""
+
+    bar = prices.bar(day, code)
     if not bar:
-        return False
-    close, volume = bar.get("close"), bar.get("vol")
-    return close == close and close is not None and volume == volume and volume is not None and float(volume) > 0
+        has_daily_file = getattr(prices, "has_daily_file", None)
+        return _MISSING_BAR if has_daily_file is not None and not has_daily_file(day) else None
+    volume = _finite_number(bar.get("vol"))
+    if volume == 0:
+        return None
+    if volume is None or volume < 0:
+        return _MISSING_BAR
+    for key in (price_field, "pre_close"):
+        value = _finite_number(bar.get(key))
+        if value is None or value <= 0:
+            return _MISSING_BAR
+    return bar
 
 
 def make_m_outcome(prices: RawPrices, days: Sequence[str], *, slippage: float = M_SLIPPAGE) -> Callable[[str, str], Any]:
-    """M买入日开盘买（开盘已涨停或停牌则买不进），之后第一个收盘没跌停的交易日收盘卖。"""
+    """M 买入日开盘买，之后第一个可卖出的收盘卖。已买未卖和数据未知分别记录。"""
 
-    position = {str(day): i for i, day in enumerate(days)}
+    day_list = [str(day) for day in days]
+    position = {day: i for i, day in enumerate(day_list)}
 
     def outcome(code: str, buy_date: str):
-        bar = prices.bar(buy_date, code)
-        if not _traded(bar):
+        buy_date = str(buy_date)
+        if buy_date not in position:
+            return UnsettledReplayOutcome("ENTRY_DATA_MISSING")
+        bar = _trade_bar(prices, buy_date, code, "open")
+        if bar is _MISSING_BAR:
+            return UnsettledReplayOutcome("ENTRY_DATA_MISSING")
+        if bar is None:
             return None
         pct = price_limit_pct(code, trade_date=buy_date)
+        opening_price = float(bar["open"])
         if not fixed_open_buy_executable(pre_close=round(float(bar["pre_close"]), 2),
-                                         open_price=round(float(bar["open"]), 2), limit_pct=pct):
+                                         open_price=round(opening_price, 2), limit_pct=pct):
             return None
+        entry = opening_price * (1 + slippage)
         adj_buy = prices.adj(buy_date, code)
-        if adj_buy is None or position.get(str(buy_date)) is None:
-            return None
-        # 卖出日停牌或跌停就一直顺延到第一个能卖的收盘（2026-12-10起不再只找60天：超过60天原来返回None，
-        # 会被回放当成“买不进”跳过）；数据到头还卖不掉才返回None（到这一天还看不到结果）。
-        start = position[str(buy_date)] + 1
-        for day in list(days)[start:]:
-            later = prices.bar(day, code)
-            if not _traded(later):
+        if adj_buy is None:
+            return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+        for day in day_list[position[buy_date] + 1:]:
+            later = _trade_bar(prices, day, code, "close")
+            if later is _MISSING_BAR:
+                return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+            if later is None:
                 continue
             if fixed_close_sell_executable(pre_close=round(float(later["pre_close"]), 2),
                                            close_price=round(float(later["close"]), 2),
                                            limit_pct=price_limit_pct(code, trade_date=day)):
                 adj_exit = prices.adj(day, code)
                 if adj_exit is None:
-                    return None
-                entry = float(bar["open"])
+                    return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
                 stock_return = (float(later["close"]) * adj_exit * (1 - slippage)
-                                / (entry * adj_buy * (1 + slippage)) - 1)
-                return str(day), entry * (1 + slippage), stock_return
-        return None
+                                / (opening_price * adj_buy * (1 + slippage)) - 1)
+                return day, entry, stock_return
+        return UnsettledReplayOutcome("SELL_UNRESOLVED", entry)
 
     return outcome
 
@@ -293,19 +363,10 @@ def make_l_outcome(prices: "RawPrices", days: Sequence[str], *, name_on: Callabl
                    list_dates: Mapping[str, str], slippage: float = L_SLIPPAGE) -> Callable[[str, str], Any]:
     """L 买入日开盘买（停牌、ST、上市前 5 个交易日、开盘涨停都买不进），之后第一个有成交且收盘高于跌停价的交易日收盘卖。"""
 
-    from src.market_rules import is_st_name, limit_down_price, limit_up_price
-    from src.strategy_l import listing_day_number
+    from src.market_rules import is_st_name
 
     day_list = [str(d) for d in days]
     position = {d: i for i, d in enumerate(day_list)}
-
-    def valid(bar: Mapping[str, Any] | None) -> bool:
-        if not bar:
-            return False
-        try:
-            return float(bar.get("vol") or 0) > 0 and float(bar.get("open") or 0) > 0 and float(bar.get("close") or 0) > 0
-        except (TypeError, ValueError):
-            return False
 
     def pct(code: str, day: str) -> float | None:
         return price_limit_pct(code, name=name_on(code, day), trade_date=day,
@@ -313,32 +374,41 @@ def make_l_outcome(prices: "RawPrices", days: Sequence[str], *, name_on: Callabl
 
     def outcome(code: str, buy_date: str):
         buy_date = str(buy_date)
-        bar = prices.bar(buy_date, code)
-        if not valid(bar) or buy_date not in position:
-            return None
+        if buy_date not in position:
+            return UnsettledReplayOutcome("ENTRY_DATA_MISSING")
         name = name_on(code, buy_date)
         ld = listing_day_number(list_dates.get(code, ""), buy_date, day_list)
-        if is_st_name(name) or ld is None or ld <= 5:
+        if is_st_name(name) or (ld is not None and ld <= 5):
             return None
-        op = round(float(bar["open"]), 2)
-        up = limit_up_price(round(float(bar["pre_close"]), 2), pct(code, buy_date))
-        if up is not None and op >= up - 1e-6:
+        if ld is None:
+            return UnsettledReplayOutcome("ENTRY_DATA_MISSING")
+        bar = _trade_bar(prices, buy_date, code, "open")
+        if bar is _MISSING_BAR:
+            return UnsettledReplayOutcome("ENTRY_DATA_MISSING")
+        if bar is None:
             return None
+        opening_price = round(float(bar["open"]), 2)
+        if not fixed_open_buy_executable(pre_close=round(float(bar["pre_close"]), 2),
+                                         open_price=opening_price, limit_pct=pct(code, buy_date)):
+            return None
+        entry = opening_price * (1 + slippage)
         adj_buy = prices.adj(buy_date, code)
         if adj_buy is None:
-            return None
-        for day in day_list[position[buy_date] + 1:]:   # 同M：一直顺延到第一个能卖的收盘（2026-12-10起不限60天）
-            later = prices.bar(day, code)
-            if not valid(later):
+            return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+        for day in day_list[position[buy_date] + 1:]:
+            later = _trade_bar(prices, day, code, "close")
+            if later is _MISSING_BAR:
+                return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+            if later is None:
                 continue
-            dn = limit_down_price(round(float(later["pre_close"]), 2), pct(code, day))
             close = round(float(later["close"]), 2)
-            if dn is None or close > dn + 1e-6:
+            if fixed_close_sell_executable(pre_close=round(float(later["pre_close"]), 2),
+                                           close_price=close, limit_pct=pct(code, day)):
                 adj_exit = prices.adj(day, code)
-                ratio = (adj_exit / adj_buy) if adj_exit is not None else 1.0
-                entry = op * (1 + slippage)
-                return day, entry, close * (1 - slippage) * ratio / entry - 1
-        return None
+                if adj_exit is None:
+                    return UnsettledReplayOutcome("RETURN_DATA_MISSING", entry)
+                return day, entry, close * (1 - slippage) * (adj_exit / adj_buy) / entry - 1
+        return UnsettledReplayOutcome("SELL_UNRESOLVED", entry)
 
     return outcome
 
@@ -374,7 +444,7 @@ def replay_ace_m_l(
         day = str(day)
         still = []
         for position in positions:
-            if day > position["until"]:
+            if day > position["until"] and position["proceeds"] is not None:
                 cash += position["proceeds"]
                 if position["cost"] > 0:
                     closed.append(position["proceeds"] / position["cost"] - 1)
@@ -390,7 +460,7 @@ def replay_ace_m_l(
         def holds(family: str) -> bool:
             return any(p["family"] == family for p in positions)
 
-        def buy(family: str, leg: str, code: str, entry: float, stock_return: float, exit_date: str,
+        def buy(family: str, leg: str, code: str, entry: float, stock_return: float | None, exit_date: str,
                 weight: float) -> bool:
             nonlocal cash
             quantity = orderable_buy_quantity(ts_code=code, available_amount=min(base * weight, cash),
@@ -403,10 +473,14 @@ def replay_ace_m_l(
                 return False
             gross = quantity * entry
             cost = gross + commission(gross) + gross * transfer_rate
+            cash -= cost
+            if stock_return is None:
+                positions.append({"family": family, "code": code, "until": last_day, "cost": cost,
+                                  "proceeds": None})
+                return True
             sell = gross * (1 + stock_return)
             proceeds = (sell - commission(sell) - sell * transfer_rate
                         - sell * stamp_tax_rate_for_date(exit_date, stamp_schedule))
-            cash -= cost
             positions.append({"family": family, "code": code, "until": exit_date, "cost": cost, "proceeds": proceeds})
             trades.append({"action_date": day, "exit_date": exit_date, "family": family, "leg": leg,
                            "ts_code": code, "ret": proceeds / cost - 1, "weight": cost / base})
@@ -433,8 +507,10 @@ def replay_ace_m_l(
         if not holds("L") and picks:
             code = str(picks[0])
             if code not in ({p["code"] for p in positions} | ace_planned_codes):
-                result = l_outcome(code, day)
-                if result is not None:
+                result = replay_outcome_as_of(l_outcome(code, day), day, last_day)
+                if result is not None and not (
+                    isinstance(result, UnsettledReplayOutcome) and result.entry_price is None
+                ):
                     scale = 1.0 if l_allowed.get(day, True) else L_SELF_STOP_SCALE
                     if ace_allowed.get(day, True):
                         target = min(L_PCT_WHEN_ACE_NORMAL, L_PCT_WHEN_ACE_HALTED * scale)
@@ -442,8 +518,7 @@ def replay_ace_m_l(
                         target = L_PCT_WHEN_ACE_HALTED * scale
                     weight = min(target * mult, TOTAL_WEIGHT_CAP - used("ACE", "M"))
                     if weight > 0.001:
-                        exit_date, entry, stock_return = result
-                        buy("L", "L", code, float(entry), float(stock_return), str(exit_date), weight)
+                        buy("L", "L", code, *_buy_terms(result), weight)
         if not holds("M") and m_candidates.get(day):
             held = {p["code"] for p in positions if p["family"] in ("ACE", "L")}
             if not ace_today and not holds("ACE"):
@@ -455,11 +530,12 @@ def replay_ace_m_l(
                 for code in m_candidates[day]:
                     if code in held:
                         continue
-                    result = m_outcome(code, day)
-                    if result is None:
+                    outcome = replay_outcome_as_of(m_outcome(code, day), day, last_day)
+                    if outcome is None:
                         continue
-                    exit_date, entry, stock_return = result
-                    if buy("M", "M", code, float(entry), float(stock_return), str(exit_date), weight):
+                    if isinstance(outcome, UnsettledReplayOutcome) and outcome.entry_price is None:
+                        break  # 首选是否能买未知，不能记录成开盘买不进并递补。
+                    if buy("M", "M", code, *_buy_terms(outcome), weight):
                         break
         equity.append(cash + sum(p["cost"] for p in positions))
     return pd.Series(equity, index=[str(d) for d in days], dtype=float), pd.DataFrame(

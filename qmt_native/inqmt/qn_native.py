@@ -84,8 +84,7 @@ def qmt_download_daily(C, g, code, start, end):
     """One code per call: QMT's download can block for a second or more, so the caller issues
     one job per code and the callback thread keeps serving the engine between them."""
     try:
-        g['download_history_data'](code, '1d', start, end)
-        return True
+        return g['download_history_data'](code, '1d', start, end) is not False
     except Exception:
         return False
 

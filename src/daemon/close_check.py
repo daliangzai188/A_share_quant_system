@@ -28,7 +28,9 @@ from src.close_data_check import (
     check_against_reference,
     load_reference,
     read_status,
+    reference_digest,
     settings_from_config,
+    verified_plan_generation,
     write_status,
 )
 from src.utils.config import load_json_config
@@ -62,7 +64,8 @@ def _pipeline_running() -> bool:
 
 def _data_signature(reference: dict[str, Any]) -> str:
     """参考数据生成时间 + 参与比对的QMT文件内容：都没变就不必重比（QMT里少读几千行）。"""
-    digest = hashlib.sha1(str(reference.get("generated_at", "")).encode("utf-8"))
+    digest = hashlib.sha1(reference_digest(reference).encode("ascii"))
+    digest.update(str(reference.get("generated_at", "")).encode("utf-8"))
     raw = PROJECT_ROOT / "data" / "raw"
     paths = [raw / "limit_list" / ("%s.csv" % d) for d in sorted(reference.get("limit_lists") or {})]
     paths += [raw / "daily" / ("%s.csv" % d) for d in sorted(reference.get("daily") or {})]
@@ -114,7 +117,7 @@ def _repair_note_text(signal_date: str) -> str:
     return "；".join(bits) or "已重跑收盘流水线"
 
 
-def _push_stale_note(now: datetime.datetime) -> None:
+def _push_stale_note(now: datetime.datetime, settings: dict[str, Any]) -> None:
     try:
         note = json.loads((PROJECT_ROOT / STALE_NOTE_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -122,8 +125,8 @@ def _push_stale_note(now: datetime.datetime) -> None:
     day = str(note.get("trade_date", ""))
     if day != now.strftime("%Y%m%d") or day in _STALE_PUSHED:
         return
-    if pipeline.post_market_marker_path(now.date()).exists():
-        return                       # 流水线已经走完（例如换版重启后）：不再推已经解决的警告，结果由下面的“已补齐”说明
+    if _stale_pipeline_generation(now, settings):
+        return                       # 流水线已经走完（例如换版重启后），由下方补齐结果说明
     head = "收盘采集时有%s只股票的行情快照停在%s以前（最早%s，最晚%s），行情线路可能落后。系统没有用过时快照，" % (
         note.get("first_count", note.get("count")), note.get("min_clock"), note.get("earliest"), note.get("latest"))
     title = "⚠️ %s行情快照落后，改从QMT服务器下载当天日线" % _mmdd(day)
@@ -163,28 +166,35 @@ def _daily_source_text(day: str, stale: dict[str, Any]) -> str:
     return "，".join(bits) or "当天日线来自QMT"
 
 
-def _reference_text(day: str) -> str:
+def _reference_text(day: str, generation: str) -> str:
     reference = load_reference(PROJECT_ROOT)
-    status = str((read_status(PROJECT_ROOT).get(day) or {}).get("status") or "")
-    if status in VERIFIED:
+    entry = read_status(PROJECT_ROOT).get(day) or {}
+    if entry.get("status") in VERIFIED and entry.get("plan_generation") == generation:
         return "已和Tushare逐只核对一致"
     if reference and str(reference.get("signal_date")) == day:
         return "Tushare核对数据已收到，正在逐只核对，核对通过才开仓（ACE、M）"
     return "Tushare核对数据还没发布，发布后自动逐只核对，核对通过才开仓（ACE、M）"
 
 
-def _push_stale_followup(now: datetime.datetime) -> None:
+def _stale_pipeline_generation(now: datetime.datetime, settings: dict[str, Any]) -> str | None:
+    if _pipeline_running() or not pipeline.post_market_marker_path(now.date()).exists():
+        return None
+    action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
+    return verified_plan_generation(PROJECT_ROOT, now.strftime("%Y%m%d"), action_date, settings)
+
+
+def _push_stale_followup(now: datetime.datetime, settings: dict[str, Any]) -> None:
     """行情快照落后的日子：流水线走完推“已补齐”，到17:30还没走完推“仍在等”。各推一次。"""
     day = now.strftime("%Y%m%d")
     note = _stale_note_for(day)
     if note is None or "done:" + day in _STALE_FOLLOWUP_PUSHED:
         return
-    done = pipeline.post_market_marker_path(now.date()).exists() and not _pipeline_running()
-    if done:
+    generation = _stale_pipeline_generation(now, settings)
+    if generation:
+        action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
         title = "✅ %s收盘数据已补齐，明日计划已生成" % _mmdd(day)
         body = ("15:10行情快照落后的问题已经处理完：收盘流水线%s走完，%s；%s。明日开仓计划已另行推送：%s。" % (
-            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day), _plan_brief(
-                next_n_trade_days(now.date(), 1).strftime("%Y%m%d"))))
+            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day, generation), _plan_brief(action_date)))
         if _notify_once_per("close_snapshot_stale_done:%s" % day, 24 * 3600, title, body, level="active"):
             _STALE_FOLLOWUP_PUSHED.add("done:" + day)
         return
@@ -200,7 +210,7 @@ def _push_stale_followup(now: datetime.datetime) -> None:
                 "已收到" if has_reference else "还没发布（Tushare当天的涨停池或日线还没出全）",
                 "系统正在用Tushare数据补当天日线，流水线每5分钟重跑。" if has_reference
                 else "Tushare发布后系统会自动用它补当天日线，不用处理。",
-                settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))["repair_cutoff"]))
+                settings["repair_cutoff"]))
     if _notify_once_per("close_snapshot_stale_waiting:%s" % day, 24 * 3600, title, body, level="active"):
         _STALE_FOLLOWUP_PUSHED.add("waiting:" + day)
 
@@ -228,6 +238,10 @@ def _fail(signal_date: str, action_date: str, entry: dict[str, Any], status: str
         body = ("到%s %s还没收到%s收盘后的Tushare核对数据（虚拟机转发程序或Tushare出了问题），没法确认QMT采的涨停池和日线"
                 "没漏、没算错。按规则%s ACE、M不开新仓，L照常。" % (
                     _mmdd(action_date), entry.get("cutoff", ""), _mmdd(signal_date), _mmdd(action_date)))
+    elif entry.get("plan_pending"):
+        title = "⛔ %s收盘计划未就绪：ACE、M不开新仓" % _mmdd(action_date)
+        body = ("%s收盘原始数据已和Tushare一致，但未取得对应批次的开仓计划和停手判定。"
+                "按规则%s ACE、M不开新仓，L照常。" % (_mmdd(signal_date), _mmdd(action_date)))
     else:
         title = "⛔ %s收盘数据核对未通过：ACE、M不开新仓" % _mmdd(action_date)
         body = ("%s收盘后QMT采的数据和Tushare不一致，自动重算%d次后仍不一致：%s。按规则%s ACE、M不开新仓，L照常。" % (
@@ -244,8 +258,8 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     settings = settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))
     if not settings["enabled"]:
         return "disabled"
-    _push_stale_note(now)
-    _push_stale_followup(now)
+    _push_stale_note(now, settings)
+    _push_stale_followup(now, settings)
     if _pipeline_running():
         return "pipeline_running"
     signal = _expected_signal_date()
@@ -259,34 +273,47 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     past_cutoff = now >= cutoff
     if status in TERMINAL and past_cutoff:
         return status                                   # 截止后不再翻案，和已推送的“不开新仓”一致
+    generation = verified_plan_generation(PROJECT_ROOT, signal_date, action_date, settings)
     reference = load_reference(PROJECT_ROOT)
     if not reference or str(reference.get("signal_date")) != signal_date:
-        if status in VERIFIED:
+        if status in VERIFIED and generation and entry.get("plan_generation") == generation:
             return status
+        # QMT启动时会补建没有持久化的raw和计划。既有批准保持可恢复，
+        # 但交易门禁在原始输入和计划有效且重新对应前始终不放行。
+        if past_cutoff and status in VERIFIED:
+            return "plan_pending"
         if past_cutoff:
             return _fail(signal_date, action_date, entry, "unavailable", now)
         if status != "pending":
             entry["status"] = "pending"
             _write(signal_date, entry, now)
         return "pending"
+    if past_cutoff and status in VERIFIED and not generation:
+        return "plan_pending"            # 计划或原始文件尚未恢复，等启动补采，交易门禁仍闭合
     generated = str(reference.get("generated_at", ""))
     signature = _data_signature(reference)
-    if entry.get("checked_sig") == signature and status in VERIFIED + TERMINAL:
-        return status
+    if entry.get("checked_sig") == signature:
+        if status in VERIFIED and generation and entry.get("plan_generation") == generation:
+            return status
+        if status in TERMINAL and not generation:
+            return status
     if entry.get("reference_generated_at") not in (None, generated):
         entry["attempts"] = 0                            # Tushare数据更新过：按新数据重新核对、重新给重算机会
     result = check_against_reference(PROJECT_ROOT, reference, settings)
     entry["reference_generated_at"] = generated
-    if result["ok"]:
+    if result["ok"] and generation:
+        only_plan = entry.pop("plan_pending", False)
         corrected = status in ("repairing",) + TERMINAL or int(entry.get("attempts", 0)) > 0
-        entry.update({"status": "corrected" if corrected else "confirmed", "checked_sig": signature})
+        entry.update({"status": "corrected" if corrected else "confirmed", "checked_sig": signature,
+                      "plan_generation": generation})
         if corrected:
             entry["plan_after"] = _plan_brief(action_date)
             entry["repair_note"] = _repair_note_text(signal_date)
         _write(signal_date, entry, now)
         if corrected and status != "corrected":
-            title = "✅ %s收盘数据已改正，计划已重算" % _mmdd(signal_date)
-            body = "原来和Tushare不一致：%s。%s，重算后逐只核对一致。计划：%s → %s。" % (
+            title = ("✅ %s收盘计划已重算" if only_plan
+                     else "✅ %s收盘数据已改正，计划已重算") % _mmdd(signal_date)
+            body = "%s。%s，数据与Tushare逐只核对一致。计划：%s → %s。" % (
                 entry.get("summary", ""), entry["repair_note"], entry.get("plan_before", "未知"), entry["plan_after"])
             logger().warning("收盘数据核对：%s；%s", title, body)
             _notify("system_error", title, body, level="timeSensitive")
@@ -294,7 +321,10 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
         else:
             logger().info("收盘数据核对：%s 收盘数据已与Tushare逐只核对一致（%s生成的参考数据）", signal_date, generated)
         return entry["status"]
-    entry["summary"] = result["summary"]
+    entry["plan_pending"] = bool(result["ok"] and not generation)
+    entry.pop("plan_generation", None)
+    entry["summary"] = ("原始数据核对一致，缺本批次有效开仓计划和停手判定"
+                        if entry["plan_pending"] else result["summary"])
     entry["checked_sig"] = signature
     if past_cutoff:
         return _fail(signal_date, action_date, entry, "failed", now)
@@ -308,18 +338,20 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     entry["status"] = "repairing"
     _write(signal_date, entry, now)
     started = pipeline._start_post_market_pipeline(
-        signal_date, reason="收盘数据和Tushare不一致，自动重算（第%d次）" % entry["attempts"],
+        signal_date, reason="收盘数据或计划未通过核验，自动重算（第%d次）" % entry["attempts"],
         retry_until=cutoff - datetime.timedelta(minutes=REPAIR_LEAD_MINUTES))
     if not started:
         entry["attempts"] = int(entry["attempts"]) - 1
         _write(signal_date, entry, now)
         return "repair_deferred"
-    logger().warning("收盘数据核对：%s 和Tushare不一致（%s），已启动第%d次自动重算", signal_date, result["summary"],
+    logger().warning("收盘数据核对：%s 未通过（%s），已启动第%d次自动重算", signal_date, entry["summary"],
                      entry["attempts"])
     if first:
-        _notify("system_error", "⚠️ %s收盘数据和Tushare不一致，正在自动重算" % _mmdd(signal_date),
-                "%s。系统已自动重跑收盘流水线（不一致的日子重新生成，仍不一致就改用Tushare数据），重算完再推送改正后的计划；"
-                "核对通过前ACE、M不开新仓。原计划：%s。不用处理。" % (result["summary"], entry["plan_before"]),
+        title = ("⚠️ %s收盘计划未就绪，正在自动重算" if entry["plan_pending"]
+                 else "⚠️ %s收盘数据和Tushare不一致，正在自动重算")
+        _notify("system_error", title % _mmdd(signal_date),
+                "%s。系统已自动重跑收盘流水线，重算完再推送改正后的计划；"
+                "核对通过前ACE、M不开新仓。原计划：%s。不用处理。" % (entry["summary"], entry["plan_before"]),
                 level="timeSensitive")
     return "repairing"
 

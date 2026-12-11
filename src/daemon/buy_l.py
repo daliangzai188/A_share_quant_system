@@ -63,6 +63,7 @@ from src.daemon.qmt import (
     _qmt_lock,
     _strategy_only_market_value,
 )
+from src.quote_freshness import auction_open_quote_block
 from src.daemon.orders import _confirm_fill, _try_cancel_order
 
 L_SIGNAL_RECENT_PATH = PROJECT_ROOT / "reports" / "strategy_l" / "l_signals_recent.json"
@@ -315,7 +316,7 @@ def _l_check(signal: dict[str, Any], quotes: dict[str, Any], avoid: set[str], *,
     if upper <= 0:
         return None, "算不出涨停价"
     if require_open:
-        open_px = float(getattr(quote, "open_price", 0.0) or 0.0) or float(getattr(quote, "last_price", 0.0) or 0.0)
+        open_px = float(getattr(quote, "open_price", 0.0) or 0.0)
         if open_px <= 0 or open_px >= upper - 1e-6:
             return None, "开盘涨停或无开盘价（按回测口径买不进）"
     return {"ts_code": code, "name": name, "upper_limit": upper,
@@ -489,6 +490,7 @@ def job_l_after_auction() -> None:
                 )
                 item["auction_filled_qty"] = filled
                 item["auction_cost"] = filled * price
+                item["auction_open_price"] = avg
                 _notify("buy_result", "✅ L竞价成交",
                         f"策略=L {item['ts_code']} {item.get('name', '')} 成交{filled}股 @{price:.2f}，"
                         f"金额{_fmt_wan(filled * price)}；计划{str(item.get('exit_date', ''))[4:]}收盘卖出。")
@@ -519,9 +521,14 @@ def _l_check_auction_open(item: dict[str, Any], broker_cfg: dict) -> None:
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
         quote = adapter.get_full_tick([code]).get(code)
-    limit_up, open_px, _upper = _l_opened_limit_up(quote, code, name)
-    if open_px > 0:
+    blocked_quote = auction_open_quote_block(quote, now_beijing())
+    if blocked_quote is not None:
+        logger().warning("[L] %s %s；留到首轮POV检查当日开盘价。", code, blocked_quote.detail)
+        return
+    limit_up, open_px, upper = _l_opened_limit_up(quote, code, name)
+    if open_px > 0 and upper > 0:
         item["open_checked"] = True
+        item["open_price"] = open_px
     if limit_up:
         item["done"], item["done_reason"] = True, "L首选开盘涨停（按回测口径买不进），不递补"
         logger().info("[L] %s %s %s", code, name, item["done_reason"])
@@ -586,22 +593,27 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         ctx = _l_context(today_str, positions_live, float(getattr(account, "total_asset", 0.0) or 0.0), streak)
         budget = _l_budget(config, account, ctx, signal, today_str, streak)
         # 行情过时不拿旧行情判断开盘涨停（判成涨停就当天放弃L），下一片再查（2026-12-11起）。
-        if buy_quote_stale_skip("L开盘补仓", code, str(signal.get("name", "")), quotes.get(code), L_STALE_RESUME,
+        quote = quotes.get(code)
+        name = str(signal.get("name", ""))
+        if buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME,
                                 item) is not None:
             _l_note_slice(item, "stale_quote")
+            return
+        _, open_px, upper = _l_opened_limit_up(quote, code, name)
+        if not bool(getattr(quote, "suspended", False)) and (open_px <= 0 or upper <= 0):
+            _l_note_slice(item, "no_quote")
             return
         cand, why = _l_check(signal, quotes, ctx["avoid"], require_open=True)
         if cand is None:
             item["done"], item["done_reason"] = True, "L首选今日买不进（%s），不递补" % why
             log.info("[L] %s", item["done_reason"])
             return
-        quote = quotes.get(code)
         item.update({"ts_code": code, "name": str(cand.get("name", "")),
                      "reference_price": float(cand.get("close", 0.0) or 0.0), "auction_qty": 0,
                      "signal_date": str(signal.get("signal_date", "")), "exit_date": _l_exit_date(today_str),
                      "target_amount": budget["amount"], "budget": budget, "streak_mult": streak,
                      "total_asset": float(getattr(account, "total_asset", 0.0) or 0.0),
-                     "open_price": float(getattr(quote, "open_price", 0.0) or getattr(quote, "last_price", 0.0) or 0.0),
+                     "open_price": open_px,
                      "stage": "pov"})
         item.pop("signal", None)
         _l_register_plan(item, today_str, "L开盘后POV买入")
@@ -619,18 +631,17 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     if buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item) is not None:
         _l_note_slice(item, "stale_quote")
         return
-    if not item.get("open_checked") and not int(item.get("auction_filled_qty", 0) or 0):
-        # 竞价没成交的 L 09:26 没确认过开盘价（重启、取不到行情）时在这里补查：开盘涨停按回测口径今天不买（2026-12-02）
-        limit_up, first_open, _upper = _l_opened_limit_up(quote, code, name)
-        if first_open > 0:
+    limit_up, first_open, upper = _l_opened_limit_up(quote, code, name)
+    if not int(item.get("auction_filled_qty", 0) or 0):
+        # 竞价没有成交时，以通过时效校验的当日开盘价判断是否开盘涨停。
+        if first_open > 0 and upper > 0:
             item["open_checked"] = True
         if limit_up:
             item["done"], item["done_reason"] = True, "L首选开盘涨停（按回测口径买不进），不递补"
             log.info("[L] %s %s %s", code, name, item["done_reason"])
             return
-    open_px = float(item.get("open_price", 0.0) or 0.0) or float(getattr(quote, "open_price", 0.0) or 0.0)
+    open_px = first_open or float(item.get("auction_open_price", 0.0) or 0.0)
     item["open_price"] = open_px
-    upper = _l_upper_limit(quote, code, name)
     last = float(getattr(quote, "last_price", 0.0) or 0.0)
     filled_amount = float(item.get("auction_cost", 0.0) or 0.0) + float(item.get("cost_amt", 0.0) or 0.0)
     remaining = float(item.get("target_amount", 0.0) or 0.0) - filled_amount

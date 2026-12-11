@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,6 +10,8 @@ import pytest
 
 from src.daemon import buy, reports
 from src.strategy_m import M_VERSION
+from src.utils.time_utils import BEIJING_TZ
+from tests.daemon_testing import patch_daemon
 
 
 BUY = {"strategy": "E", "ts_code": "001393.SZ", "name": "维通利", "shares": 300}
@@ -199,12 +202,15 @@ def test_pov_stopped_one_lot_short_of_target_is_a_success_notice():
 
 def test_auction_already_within_one_lot_first_slice_stops_with_a_success_notice():
     item = {**TODAY, "filled_qty": 0, "cost_amt": 0.0, "slice_no": 1, "prev_cum_amount": 0.0}
+    now = datetime(2026, 11, 24, 9, 30, 10, tzinfo=BEIJING_TZ)
     adapter = Mock()
     adapter.query_account.return_value = SimpleNamespace(total_asset=98705.0, available_cash=79000.0)
     adapter.query_positions.return_value = []
     adapter.get_full_tick.return_value = {"002173.SZ": SimpleNamespace(
-        last_price=14.70, open_price=14.66, upper_limit=15.84, amount=5.0e7)}
+        last_price=14.70, open_price=14.66, upper_limit=15.84, amount=5.0e7,
+        raw={"time": int(now.timestamp() * 1000)})}
     with patch.object(buy, "_has_pending_buy_for_code", return_value=False), \
+         patch_daemon("now_beijing", return_value=now), \
          patch.object(buy, "_qmt_get", return_value=adapter), \
          patch.object(buy, "_confirmed_entry_actual_amount", return_value=19060.0), \
          patch.object(buy, "_pov_log_slice"):

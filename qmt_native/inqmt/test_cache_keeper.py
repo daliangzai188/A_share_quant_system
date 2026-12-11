@@ -121,7 +121,45 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 5000, "resolved": true}' % today)
         print('4. today, snapshots refused, step 1 running: done=%s downloads=%d -> %s' % (
             host.cache_done, seen.count('qmt_download_daily'), 'ok' if four else 'FAIL'))
-        ok = one and two and three and four and not errors
+        # 5. A returned failure and a normal return without a traded bar both keep the
+        # pass open. Symbols filled on a previous pass are not downloaded again.
+        choice['target'] = past
+        host.cache_done = ''
+        cached = {'000001.SZ': past}
+        attempts = []
+
+        def retrying_call(fn, *args, **kwargs):
+            name = getattr(fn, '__name__', '')
+            if name == 'qmt_universe':
+                return ['000001.SZ', '000002.SZ', '000003.SZ']
+            if name == 'qmt_daily_bars':
+                codes, start, end = args
+                return dict((c, [{'date': cached[c]}]) for c in codes if c in cached)
+            if name == 'qmt_download_daily':
+                code, start, end = args
+                attempts.append(code)
+                if code == '000002.SZ':
+                    if attempts.count(code) == 1:
+                        return False
+                    if attempts.count(code) == 2:
+                        return True
+                cached[code] = end
+                return True
+            raise AssertionError(name)
+
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 1, "sample": ["000002.SZ"]}' % past)
+        service.call = retrying_call
+        host._cache_keeper_pass()
+        explicit_failure_retried = host.cache_done == '' and attempts == ['000002.SZ', '000003.SZ']
+        host._cache_keeper_pass()
+        missing_bar_retried = host.cache_done == '' and attempts == ['000002.SZ', '000003.SZ', '000002.SZ']
+        host._cache_keeper_pass()
+        five = (explicit_failure_retried and missing_bar_retried and host.cache_done == past
+                and attempts == ['000002.SZ', '000003.SZ', '000002.SZ', '000002.SZ'])
+        vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 1, "resolved": true}' % past)
+        print('5. explicit failure and missing traded bar followed by retry: done=%s attempts=%s -> %s' % (
+            host.cache_done, attempts, 'ok' if five else 'FAIL'))
+        ok = one and two and three and four and five and not errors
         msgs = [m for m in host.messages if 'collect' in m and 'cache keeper' in m]
         print('   keeper lines:', [m.encode('ascii', 'backslashreplace').decode()[-70:] for m in msgs[-4:]])
         if errors:

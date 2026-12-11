@@ -3,6 +3,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -290,7 +291,7 @@ def test_factor_union_consumes_earliest_signal_without_later_substitution(
 
 
 def test_dynamic_entry_gate_blocks_buy_selection_but_not_monitor_lifecycle(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch,
 ) -> None:
     """上游候选占用资金时只跳过BUY选择，D监控对象和路径状态继续保留。"""
 
@@ -315,6 +316,9 @@ def test_dynamic_entry_gate_blocks_buy_selection_but_not_monitor_lifecycle(
     )
     monitor.scan_round = 12
     monitor.states = {"sentinel": StockState(ts_code="sentinel")}
+    now = dt.datetime(2026, 12, 11, 10, 0, tzinfo=dt.timezone(dt.timedelta(hours=8)))
+    monkeypatch_d_monitor(monkeypatch, "now_beijing", lambda: now)
+    monitor._update_quote_freshness([SimpleNamespace(raw={"time": now.timestamp()})])
     factor_check = MagicMock()
     monitor._check_and_fire_factor_union = factor_check  # type: ignore[method-assign]
 

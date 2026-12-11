@@ -143,6 +143,7 @@ class LExecutionTests(unittest.TestCase):
 
     def _patches(self, adapter, *, now, decisions=None, positions=None):
         tz = td.BEIJING_TZ
+        adapter.quote_clock = lambda: td.now_beijing()
         return [
             patch_daemon("L_EXEC_STATE_PATH", self.l_state),
             patch_daemon("M_EXEC_STATE_PATH", self.m_state),

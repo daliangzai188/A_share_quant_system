@@ -237,16 +237,23 @@ def m_solo_trades(
     印花税；按比例扣、不计最低佣金（与本金无关）。
     """
 
+    from src.ace_m_replay import UnsettledReplayOutcome, replay_outcome_as_of
+
     rows: list[tuple[str, float]] = []
     held_until = ""
+    cutoff = str(days[-1]) if len(days) else ""
     for day in days:
         day = str(day)
         if held_until and day <= held_until:
             continue
         for code in m_candidates.get(day, []) or []:
-            result = m_outcome(str(code), day)
+            result = replay_outcome_as_of(m_outcome(str(code), day), day, cutoff)
             if result is None:
                 continue
+            if isinstance(result, UnsettledReplayOutcome):
+                if result.entry_price is not None:
+                    held_until = cutoff
+                break
             exit_date, _entry, stock_return = result
             buy_cost = 1.0 + commission_rate + transfer_rate
             sell = (1.0 + float(stock_return)) * (
@@ -530,9 +537,11 @@ def _cached_m_inputs(reference: Callable[[str], Mapping[str, Any]], outcome: Cal
                      open_days: Sequence[str], days: Sequence[str], cache_path: Path | str | None):
     """成功结果复用缓存；新日、近期日和历史失败日重算，避免补好数据后永久沿用旧错误。
 
-    买卖结果只复用算出来的；没结果的（买不进，或停牌、跌停到今天还没卖掉）每次重算（2026-12-10起：卖出改为一直顺延到
-    能卖为止，长期停牌的那笔复牌后要能算出结果，不能一直当成买不进；没结果的历史上只有几条，重算开销可以忽略）。
+    买卖只持久化已经结算的三元组，兼容原缓存的三元组和空值。未结算和数据未知的下次回放重新查，
+    同一轮只算一次，停牌复牌或补数据后能得到结果。晚于本次截止日的历史缓存卖出不入账。
     """
+
+    from src.ace_m_replay import UnsettledReplayOutcome, replay_outcome_as_of
 
     cache: dict[str, Any] = {}
     path = Path(cache_path) if cache_path else None
@@ -563,14 +572,19 @@ def _cached_m_inputs(reference: Callable[[str], Mapping[str, Any]], outcome: Cal
         if codes:
             candidates[day] = codes
 
+    cutoff = str(days[-1]) if len(days) else ""
+    calculated: dict[str, Any] = {}
+
     def cached_outcome(code: str, day: str):
         key = "%s|%s" % (code, day)
-        if cache["outcomes"].get(key) is not None:
-            value = cache["outcomes"][key]
-            return (str(value[0]), float(value[1]), float(value[2]))
-        value = outcome(code, day)
-        cache["outcomes"][key] = None if value is None else [value[0], value[1], value[2]]
-        return value
+        value = cache["outcomes"].get(key)
+        if value is not None:
+            return replay_outcome_as_of(value, day, cutoff)
+        if key not in calculated:
+            value = replay_outcome_as_of(outcome(code, day), day, cutoff)
+            calculated[key] = value
+            cache["outcomes"][key] = None if value is None or isinstance(value, UnsettledReplayOutcome) else list(value)
+        return calculated[key]
 
     def save() -> None:
         if path is None:
@@ -618,8 +632,9 @@ def run_strategy_warnings(
     if cache_path and sort_by == M_SORT_RET5:   # 新框架M排序不同，候选缓存分开存，不和现行混用
         cache_path = Path(cache_path).with_name(Path(cache_path).stem + "_ret5" + Path(cache_path).suffix)
     open_days = reference.open_days()
+    replay_days = [str(d) for d in open_days if str(d) <= str(today)]
     candidates, errors, outcome, save = _cached_m_inputs(
-        reference, make_m_outcome(RawPrices(raw_dir), open_days), open_days, days, cache_path)
+        reference, make_m_outcome(RawPrices(raw_dir), replay_days), open_days, days, cache_path)
     analysis = dict(config.get("analysis", {}) or {})
     fees = {
         "commission_rate": float(analysis.get("commission_rate", 0.0003)),
@@ -677,6 +692,7 @@ def _l_replay_inputs(project_root: Path, raw_dir: Path, open_days: Sequence[str]
     picks = LReference(project_root, raw_dir).all_picks()
     names, list_dates = load_name_history(raw_dir / "stock_basic" / "stock_basic_all.csv",
                                           raw_dir / "namechange" / "namechange_all.csv")
-    outcome = make_l_outcome(RawPrices(raw_dir), list(open_days), name_on=names.name_on, list_dates=list_dates)
-    nav = l_shadow_nav([d for d in open_days if str(d) <= today], picks, outcome)
+    days = [str(d) for d in open_days if str(d) <= today]
+    outcome = make_l_outcome(RawPrices(raw_dir), days, name_on=names.name_on, list_dates=list_dates)
+    nav = l_shadow_nav(days, picks, outcome)
     return picks, outcome, l_allowed_by_day(nav)

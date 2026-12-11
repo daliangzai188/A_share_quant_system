@@ -27,6 +27,7 @@ from src.daemon.common import (
     _notify,
     _notify_once_per,
     logger,
+    next_n_trade_days,
     prev_n_trade_days,
     run_script,
 )
@@ -38,6 +39,12 @@ from src.daemon.plans import (
     _has_signal_for_date,
 )
 from src.daemon.qmt import _qmt_get, _qmt_lock
+from src.close_data_check import (
+    close_plan_input_signature,
+    invalidate_close_plan_generation,
+    mark_close_plan_generation,
+    settings_from_config,
+)
 from src.daemon.reports import (
     _log_abc_strategy_brief,
     _log_cleaning_brief,
@@ -403,7 +410,8 @@ def _closing_holdings_text(open_positions: list[dict[str, Any]], broker_position
     return f"持仓{len(grouped)}只：" + "；".join(parts)
 
 
-def _post_market_finish(offline, target_str, failed_steps, target_date, live_fill_scored_path):
+def _post_market_finish(offline, target_str, failed_steps, target_date, live_fill_scored_path,
+                        close_settings=None, collected_input=None):
     """流水线步骤跑完后：检查停手判定新鲜度、统计候选产物、核对数据入库与兜底观察计划、播报并通知（从 job_post_market 拆出，语句原样）。"""
     _alert_if_stop_decision_stale(target_str, failed_steps)
 
@@ -458,12 +466,25 @@ def _post_market_finish(offline, target_str, failed_steps, target_date, live_fil
         report_signal_readiness_summary(target_str)
         return False
 
-    if offline:
+    verified_run = bool(close_settings and close_settings["enabled"])
+    if verified_run:
         fresh, _ = _equity_curve_stop_decision_fresh(target_str)
-        report_signal_readiness_summary(target_str)
-        if failed_steps or not fresh or not report_next_trade_factor_readiness(target_str):
-            logger().warning("离线数据维护未完成：失败步骤=%s，最新停手判定=%s；交易门禁保持关闭。", failed_steps, fresh)
+        if (not fresh or (offline and failed_steps)
+                or not report_next_trade_factor_readiness(target_str)
+                or not mark_close_plan_generation(
+                    PROJECT_ROOT, target_str, next_n_trade_days(target_date, 1).strftime("%Y%m%d"),
+                    close_settings, collected_input)):
+            logger().warning("收盘计划批次尚未就绪：失败步骤=%s，停手判定=%s；本次不标记收盘完成，等待重跑。",
+                             failed_steps, fresh)
             return False
+
+    if offline:
+        report_signal_readiness_summary(target_str)
+        if not verified_run:
+            fresh, _ = _equity_curve_stop_decision_fresh(target_str)
+            if failed_steps or not fresh or not report_next_trade_factor_readiness(target_str):
+                logger().warning("离线数据维护未完成：失败步骤=%s，最新停手判定=%s；交易门禁保持关闭。", failed_steps, fresh)
+                return False
         mark_post_market_done(target_date)
         logger().info("离线数据维护完成：%s 数据/影子停手判定已更新；账户未验证，不生成真实定仓播报，不启动交易。", target_str)
         return True
@@ -475,7 +496,7 @@ def _post_market_finish(offline, target_str, failed_steps, target_date, live_fil
     _log_decision_chain_summary(target_str)
     push_open_plan_notification("收盘")   # 收盘流水线完成→推明日开仓计划(有则详细/无则明示)
     report_signal_readiness_summary(target_str)
-    if not report_next_trade_factor_readiness(target_str):
+    if not verified_run and not report_next_trade_factor_readiness(target_str):
         logger().warning("⚠️ 明日开盘因子尚未完全就绪，本次不标记收盘完成；5分钟后自动重试")
         return False
     logger().info("===== 收盘流水线完成 =====")
@@ -521,9 +542,17 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
     target_date = datetime.datetime.strptime(target_str, "%Y%m%d").date()
     logger().info("===== 收盘流水线（目标日期 %s）=====", target_str)
 
+    cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
+    close_settings = settings_from_config(cfg)
+    collected_input = None
+    if close_settings["enabled"]:
+        invalidate_close_plan_generation(PROJECT_ROOT, target_str)
+        try:
+            post_market_marker_path(target_date).unlink()
+        except FileNotFoundError:
+            pass  # 可以忽略：这一天还没有收盘完成标记。
     snapshot_realized_strategy_equity(target_str, allow_broker_bootstrap=not offline)
 
-    cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
     live_window_days = max(1, int(cfg.get("cleaning", {}).get("live_signal_window_trade_days", 3)))
     # 实盘只维护策略判断所需的最近N个交易日缓存。
     # 1天策略从窗口里读目标日；市场状态需要前两日上下文，所以默认N=3。
@@ -602,6 +631,8 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
         "update_equity_curve_stop.py",
     }
 
+    required_plan_steps = signal_retry_scripts | {"build_dynamic_features.py"}
+    plan_step_failed = False
     failed_steps: list[str] = []
     total_steps = len(steps)
     for step_index, (script, desc, timeout, eta) in enumerate(steps, 1):
@@ -631,8 +662,11 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
                 if not ok:
                     logger().error("%s 失败，继续后续步骤", desc)
                     failed_steps.append(desc)
+                    plan_step_failed = plan_step_failed or script in required_plan_steps
                     _log_post_market_step_brief(script, target_str)
                     continue
+            if script == "collect_all_data.py" and close_settings["enabled"]:
+                collected_input = close_plan_input_signature(PROJECT_ROOT, target_str, close_settings)
             logger().info("收盘流水线进度：%d/%d %s 完成", step_index, total_steps, desc)
             _log_post_market_step_brief(script, target_str)
         except Exception as e:
@@ -641,7 +675,15 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
                 return False
             logger().error("%s 异常：%s，继续后续步骤", desc, e)
             failed_steps.append(desc)
+            plan_step_failed = plan_step_failed or script in required_plan_steps
 
+    if close_settings["enabled"]:
+        if plan_step_failed:
+            _alert_if_stop_decision_stale(target_str, failed_steps)
+            logger().warning("本次关键计划步骤失败，不采用已有旧计划：%s", failed_steps)
+            return False
+        return _post_market_finish(offline, target_str, failed_steps, target_date, live_fill_scored_path,
+                                   close_settings, collected_input)
     return _post_market_finish(offline, target_str, failed_steps, target_date, live_fill_scored_path)
 
 
