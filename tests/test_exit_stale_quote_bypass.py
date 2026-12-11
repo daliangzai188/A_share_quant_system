@@ -1,14 +1,4 @@
-"""14:55收盘平仓遇到行情过时，自动改走收盘集合竞价（2026-12-09起）。
-
-起因（12-09实盘）：QMT里华宝股份300741、世纪鼎利300050的行情落后，14:40~14:59每分钟都和真实
-成交价对不上（华宝QMT 20.43~20.49、真实20.29~20.43；世纪鼎利QMT 5.22~5.24、真实5.30~5.32）。
-14:55按旧盘口买五价挂单：华宝20.38挂高了不成交，世纪鼎利5.18低于创业板价格笼子下限成了废单；
-14:56看门狗补挂过了连续竞价最晚提交时间，推送“请立即人工手动平仓”；最后靠14:57:05看门狗按
-跌停限价进收盘集合竞价，按收盘价20.32、5.32卖出。
-
-这里把当天的情况原样重放，检查：行情过时就不在连续竞价挂单，14:57:05按跌停限价申报，看门狗
-14:56/14:57:05岗让路；行情正常、拿不到行情时间、模拟券商收盘时间戳时行为和以前完全一样。
-"""
+"""尾盘平仓行情时效、单股旁路与收盘竞价容量回归。"""
 from __future__ import annotations
 
 import datetime
@@ -28,7 +18,7 @@ from scripts import trading_daemon  # noqa: E402
 from tests.daemon_testing import patch_daemon  # noqa: E402
 from src.broker_adapter import QuoteSnapshot  # noqa: E402
 from src.daemon import close as close_module  # noqa: E402
-from src.daemon import sell_pov  # noqa: E402
+from src.daemon import sell, sell_pov  # noqa: E402
 
 BJ = trading_daemon.BEIJING_TZ
 NOW_1455 = datetime.datetime(2026, 12, 9, 14, 55, 2, tzinfo=BJ)
@@ -48,6 +38,7 @@ def _quote(ts_code, last, lower_limit, bids, raw, pre_close=0.0):
         last_price=last,
         pre_close=pre_close,
         lower_limit=lower_limit,
+        upper_limit=last * 1.2,
         amount=1.0e9,
         bid_prices=bids,
         ask_prices=[round(bids[0] + 0.01, 2)] if bids else [],
@@ -109,106 +100,86 @@ class StaleQuoteBypassDecisionTest(unittest.TestCase):
             decided = sell_pov._exit_auction_bypass_decision()
         return decided, notify, adapter
 
-    def test_1209下午原样重放_行情落后自动改走收盘集合竞价(self) -> None:
-        """正式配置旁路开关是关的；行情过时不看开关，照样改走收盘集合竞价。"""
-        quotes = _quotes_1209({"time": _ms(14, 41, 0)}, {"timetag": "20261209 13:56:00"})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-
-        self.assertTrue(decided)
-        notify.assert_called_once()
-        self.assertEqual(notify.call_args.args[0], "sell_result")
-        self.assertIn("行情过时", notify.call_args.args[1])
-        body = notify.call_args.args[2]
-        self.assertIn("300741.SZ 华宝股份", body)
-        self.assertIn("300050.SZ 世纪鼎利", body)
-        self.assertIn("14:57:05", body)
-        self.assertNotIn("手动", body)
-
-    def test_只有一只过时也整体改走收盘集合竞价(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 55, 0)}, {"timetag": "20261209 13:56:00"})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-        self.assertTrue(decided)
-        self.assertNotIn("华宝股份", notify.call_args.args[2])
-
-    def test_行情正常且开关关闭_行为不变(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 55, 0)}, {"timetag": "20261209 14:54:59"})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-        self.assertFalse(decided)
-        notify.assert_not_called()
-
-    def test_刚好30秒不算过时(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 54, 32)}, {"time": _ms(14, 54, 32)})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-        self.assertFalse(decided)
-        notify.assert_not_called()
-
-    def test_拿不到行情时间_行为不变(self) -> None:
-        quotes = _quotes_1209({}, {})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-        self.assertFalse(decided)
-        notify.assert_not_called()
-
-    def test_模拟券商15点时间戳不误触发(self) -> None:
-        """QMT回归的模拟券商把行情时间写成当天15:00:00，14:55时是未来时间，不算过时。"""
-        quotes = _quotes_1209({"timetag": "20261209 15:00:00"}, {"timetag": "20261209 15:00:00"})
-        decided, notify, _ = self._decide(_config(bypass_enabled=False), quotes)
-        self.assertFalse(decided)
-        notify.assert_not_called()
-
-    def test_设为0且开关关闭_不查行情(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 41, 0)}, {"timetag": "20261209 13:56:00"})
-        decided, notify, adapter = self._decide(_config(bypass_enabled=False, stale_seconds=0), quotes)
-        self.assertFalse(decided)
+    def test_关闭可选旁路时不发批量行情请求(self) -> None:
+        deferred, notify, adapter = self._decide(_config(), _quotes_1209({}, {}))
+        self.assertFalse(deferred)
         notify.assert_not_called()
         adapter.get_full_tick.assert_not_called()
 
-    def test_没配置时默认30秒(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 41, 0)}, {"timetag": "20261209 13:56:00"})
-        decided, _, _ = self._decide(_config(bypass_enabled=False, stale_seconds=None), quotes)
-        self.assertTrue(decided)
-
-    def test_开关打开且行情正常_仍按原来的容量判断(self) -> None:
-        quotes = _quotes_1209({"time": _ms(14, 55, 0)}, {"time": _ms(14, 55, 0)})
-        decided, notify, _ = self._decide(_config(bypass_enabled=True), quotes)
-        # 7400×20.43≈15.1万 ≤ 成交额10亿×0.8%×20%=160万，按原规则走旁路，且不发行情过时推送。
-        self.assertTrue(decided)
+    def test_单股过时不排斥其他健康标的的可选旁路(self) -> None:
+        quotes = _quotes_1209({"time": _ms(14, 55)}, {"timetag": "20261209 13:56:00"})
+        deferred, notify, _ = self._decide(_config(bypass_enabled=True), quotes)
+        self.assertEqual(deferred, frozenset({"300741.SZ"}))
         notify.assert_not_called()
 
-    def test_查行情出错退回原来的1455路径(self) -> None:
-        adapter = MagicMock()
-        adapter.get_full_tick.side_effect = RuntimeError("Full tick query failed")
-        with patch_daemon("load_json_config", return_value=_config()), \
-             patch_daemon("load_positions", return_value=_positions()), \
-             patch_daemon("_qmt_get", return_value=adapter), \
-             patch_daemon("today_beijing", return_value=TODAY), \
-             patch_daemon("_notify") as notify:
-            self.assertFalse(sell_pov._exit_auction_bypass_decision())
+    def test_可选旁路只让合计仓位过容量检查的标的延后(self) -> None:
+        from dataclasses import replace
+
+        quotes = _quotes_1209({"time": _ms(14, 55)}, {"time": _ms(14, 55)})
+        quotes["300741.SZ"] = replace(quotes["300741.SZ"], amount=80_000_000)
+        decided, notify, _ = self._decide(_config(bypass_enabled=True), quotes)
+        self.assertEqual(decided, frozenset({"300050.SZ"}))
         notify.assert_not_called()
 
 
 class StaleQuoteCloseFlowTest(unittest.TestCase):
-    def test_走旁路时等到14点57分05秒才平仓(self) -> None:
+    def test_存在竞价旁路时其余标的立即平仓(self) -> None:
         fake_thread = SimpleNamespace(start=lambda: None)
         sleeps: list[float] = []
+        code = _positions()[1]["ts_code"]
         with patch_daemon("_wait_for_exit_close_submit_clock_guard", return_value=0.0), \
              patch_daemon("_has_due_close_plan_now", return_value=True), \
              patch_daemon("_pause_pipeline_for_trade"), \
              patch_daemon("_resume_pipeline_after_trade"), \
-             patch_daemon("load_json_config", return_value={}), \
+             patch_daemon("load_json_config", return_value=_config()), \
+             patch_daemon("load_positions", return_value=_positions()), \
              patch_daemon("now_beijing", return_value=NOW_1455), \
              patch_daemon("today_beijing", return_value=TODAY), \
-             patch_daemon("check_and_close_positions") as close, \
+             patch_daemon("market_is_open", return_value=True), \
+             patch_daemon("_cancel_active_exit_pov_orders", return_value=True), \
+             patch_daemon("_do_sell") as do_sell, \
              patch_daemon("_notify"), \
-             patch_daemon("_exit_auction_bypass_decision", return_value=True), \
+             patch_daemon("_exit_auction_bypass_decision", return_value=frozenset({code})), \
              patch.object(close_module.time, "sleep", side_effect=sleeps.append), \
              patch.object(trading_daemon.threading, "Thread", return_value=fake_thread), \
-             patch.object(close_module, "_exit_bypass_day", ""):
+             patch.object(close_module, "_exit_auction_deferred", ("", frozenset())):
             trading_daemon.job_afternoon()
-            bypass_day = close_module._exit_bypass_day
 
-        self.assertEqual(bypass_day, "20261209")
-        self.assertEqual(sleeps, [123.0])
-        close.assert_called_once_with(in_close_window=True)
+        do_sell.assert_called_once_with(_positions()[0], True)
+        self.assertEqual(sleeps, [])
+
+    def test_旧价不用于连续竞价_收盘竞价按同票合计数量查容量(self) -> None:
+        from dataclasses import replace
+
+        quote = _quotes_1209({}, {"time": _ms(13, 56)})["300050.SZ"]
+        quote = replace(quote, amount=30_000_000)
+        code = quote.ts_code
+        pos = _positions()[1]
+        with patch.object(sell, "_stale_close_quotes_by_day", ("", set())), \
+             patch_daemon("now_beijing", return_value=NOW_1455), patch_daemon("_notify") as push:
+            self.assertEqual(sell._close_sell_price(quote, code, _config(), MagicMock())[0], 0)
+            self.assertEqual(sell._close_sell_price(quote, code, _config(), MagicMock())[0], 0)
+            push.assert_called_once()
+            stale_today = sell._stale_close_quotes_by_day
+        auction = NOW_1455.replace(minute=57, second=5)
+        with patch_daemon("now_beijing", return_value=auction), \
+             patch_daemon("load_positions", return_value=[pos]):
+            self.assertEqual(sell._close_sell_price(quote, code, _config(), MagicMock())[0], 4.5)
+        with patch_daemon("now_beijing", return_value=auction), \
+             patch.object(sell, "_stale_close_quotes_by_day", stale_today), \
+             patch_daemon("load_positions", return_value=[pos, {**pos, "order_id": "L-2"}]):
+            self.assertEqual(sell._close_sell_price(quote, code, _config(), MagicMock())[0], 0)
+            fresh = replace(quote, raw={"time": _ms(14, 56, 55)})
+            self.assertEqual(sell._close_sell_price(fresh, code, _config(), MagicMock())[0], 0)
+            self.assertEqual(
+                sell._close_sell_price(replace(quote, raw={}), code, _config(), MagicMock())[0], 0,
+            )
+
+    def test_正常行情在收盘竞价冻结不算过时(self) -> None:
+        quote = _quotes_1209({}, {"time": _ms(14, 56, 55)})["300050.SZ"]
+        with patch_daemon("now_beijing", return_value=NOW_1455.replace(minute=59)):
+            self.assertEqual(sell._close_sell_price(quote, quote.ts_code, _config(), MagicMock())[0], 4.5)
+
 
     def test_收盘集合竞价按跌停限价_不用落后的盘口(self) -> None:
         quotes = _quotes_1209({"time": _ms(14, 41, 0)}, {"timetag": "20261209 13:56:00"})
@@ -242,23 +213,29 @@ class StaleQuoteCloseFlowTest(unittest.TestCase):
             (5.18, "买5"),
         )
 
-    def test_看门狗14点56和14点57分05秒岗让路(self) -> None:
+    def test_看门狗只对旁路标的跳过14点56连续竞价(self) -> None:
+        adapter = MagicMock()
+        adapter.query_orders.return_value = []
+        adapter.query_positions.return_value = [
+            {"stock_code": p["ts_code"], "volume": p["shares"]} for p in _positions()
+        ]
+        fired: set[str] = set()
         log = MagicMock()
-        for t in (datetime.time(14, 56, 1), datetime.time(14, 57, 6)):
-            with self.subTest(t=t):
-                fired: set[str] = set()
-                with patch.object(close_module, "_exit_bypass_day", "20261209"), \
-                     patch_daemon("load_positions") as load_positions, \
-                     patch_daemon("_watchdog_rescue_sell") as rescue, \
-                     patch_daemon("_notify") as notify:
-                    close_module._watchdog_cover_positions(CHECKPOINTS, t, "20261209", fired, log)
-                load_positions.assert_not_called()
-                rescue.assert_not_called()
-                notify.assert_not_called()
+        with patch.object(close_module, "_exit_auction_deferred", ("20261209", frozenset({"300050.SZ"}))), \
+             patch_daemon("load_positions", return_value=_positions()), \
+             patch_daemon("load_json_config", return_value=_config()), \
+             patch_daemon("_qmt_get", return_value=adapter), \
+             patch_daemon("_watchdog_rescue_sell", return_value=[]) as rescue, \
+             patch_daemon("_notify"):
+            close_module._watchdog_cover_positions(CHECKPOINTS, datetime.time(14, 56, 1), "20261209", fired, log)
+            self.assertEqual([call.args[0]["ts_code"] for call in rescue.call_args_list], ["300741.SZ"])
+            rescue.reset_mock()
+            close_module._watchdog_cover_positions(CHECKPOINTS, datetime.time(14, 57, 6), "20261209", fired, log)
+            self.assertEqual({call.args[0]["ts_code"] for call in rescue.call_args_list}, {"300741.SZ", "300050.SZ"})
 
 
 class WatchdogRescueFailureNoticeTest(unittest.TestCase):
-    def _run(self, t: datetime.time):
+    def _run(self, t: datetime.time, accepted=()):
         # 只跑当前这个检查点：更早的检查点按真实运行情况已经做过。
         current = max(chk for chk in CHECKPOINTS if chk <= t)
         fired: set[str] = {f"20261209-{chk}" for chk in CHECKPOINTS if chk < current}
@@ -267,11 +244,11 @@ class WatchdogRescueFailureNoticeTest(unittest.TestCase):
         adapter.query_positions.return_value = [
             {"stock_code": "300050.SZ", "volume": 4800},
         ]
-        with patch.object(close_module, "_exit_bypass_day", ""), \
+        with patch.object(close_module, "_exit_auction_deferred", ("", frozenset())), \
              patch_daemon("load_positions", return_value=[_positions()[1]]), \
              patch_daemon("load_json_config", return_value=_config()), \
              patch_daemon("_qmt_get", return_value=adapter), \
-             patch_daemon("_watchdog_rescue_sell", return_value=[]), \
+             patch_daemon("_watchdog_rescue_sell", return_value=accepted), \
              patch_daemon("_notify") as notify:
             close_module._watchdog_cover_positions(CHECKPOINTS, t, "20261209", fired, MagicMock())
         return notify
@@ -282,7 +259,7 @@ class WatchdogRescueFailureNoticeTest(unittest.TestCase):
         self.assertEqual(notify.call_args.args[0], "sell_fail")
         body = notify.call_args.args[2]
         self.assertIn("14:57:05", body)
-        self.assertIn("收盘集合竞价兜底", body)
+        self.assertIn("收盘竞价委托", body)
         self.assertNotIn("手动平仓", body)
         self.assertNotIn("call", notify.call_args.kwargs)
 
@@ -290,6 +267,12 @@ class WatchdogRescueFailureNoticeTest(unittest.TestCase):
         notify = self._run(datetime.time(14, 57, 41))
         notify.assert_called_once()
         self.assertIn("手动平仓", notify.call_args.args[2])
+        self.assertTrue(notify.call_args.kwargs.get("call"))
+
+    def test_竞价拆单部分受理仍报告准确未覆盖股数(self) -> None:
+        notify = self._run(datetime.time(14, 59, 1), accepted=[("order-1", 100)])
+        self.assertEqual(notify.call_count, 2)
+        self.assertIn("未确认覆盖4700股", notify.call_args.args[2])
         self.assertTrue(notify.call_args.kwargs.get("call"))
 
 
