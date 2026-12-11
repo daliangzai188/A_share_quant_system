@@ -130,6 +130,21 @@ def test_limit_compare_names_missing_stock_and_field_differences():
     assert C.compare_limit_rows([dict(r) for r in ref], ref, fd_tolerance=0.02)["ok"]
 
 
+@pytest.mark.parametrize("invalid", [None, "", "nan", "inf", -1, 0])
+def test_limit_compare_rejects_unavailable_or_zero_seal_amount(invalid):
+    valid = LIMITS[S][0]
+    bad = dict(valid, fd_amount=invalid)
+    assert not C.compare_limit_rows([bad], [valid], fd_tolerance=0.02)["ok"]
+    assert not C.compare_limit_rows([valid], [bad], fd_tolerance=0.02)["ok"]
+    if invalid != 0:
+        assert not C.compare_limit_rows([bad], [bad], fd_tolerance=0.02)["ok"]
+
+
+def test_limit_compare_accepts_two_known_zero_seal_amounts():
+    zero = dict(LIMITS[S][0], fd_amount=0)
+    assert C.compare_limit_rows([zero], [zero], fd_tolerance=0.02)["ok"]
+
+
 def test_daily_compare_prices_exact_volume_tolerance_and_beijing_volume_skipped():
     ref = daily_rows(10)
     qmt = [dict(r) for r in ref]

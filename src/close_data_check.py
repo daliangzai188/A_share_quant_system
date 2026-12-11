@@ -29,6 +29,7 @@ import datetime as _dt
 import hashlib
 import io
 import json
+import math
 import zlib
 from pathlib import Path
 from typing import Any
@@ -232,7 +233,7 @@ def _num(value: Any) -> float | None:
         number = float(value)
     except (TypeError, ValueError):
         return None
-    return None if number != number else number
+    return number if math.isfinite(number) else None
 
 
 def _int(value: Any) -> int | None:
@@ -259,7 +260,8 @@ def compare_limit_rows(qmt_rows: list[dict[str, Any]] | None, ref_rows: list[dic
         if _int(q.get("limit_times")) != _int(r.get("limit_times")):
             diffs.append([code, "limit_times", q.get("limit_times"), r.get("limit_times")])
         qf, rf = _num(q.get("fd_amount")), _num(r.get("fd_amount"))
-        if qf and rf and qf > 0 and rf > 0 and abs(qf / rf - 1.0) > fd_tolerance:
+        if (qf is None or rf is None or qf < 0 or rf < 0
+                or (qf != rf and (not qf or not rf or abs(qf / rf - 1.0) > fd_tolerance))):
             diffs.append([code, "fd_amount", q.get("fd_amount"), r.get("fd_amount")])
     names = {code: str(ref[code].get("name") or "") for code in missing}
     names.update({code: str(qmt[code].get("name") or "") for code in extra})
