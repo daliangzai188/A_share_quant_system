@@ -79,6 +79,30 @@ class StepTimeoutTests(unittest.TestCase):
         summary.assert_not_called()
         done.assert_not_called()
 
+    def test_enabled_pipeline_does_not_mark_a_failed_plan_run_complete(self):
+        from tempfile import TemporaryDirectory
+        from src.daemon import pipeline
+
+        for script in ("run_paper_ab_filtered_daily_ops.py", "run_strategy_e_signal.py",
+                       "run_strategy_m_signal.py", "update_equity_curve_stop.py"):
+            with self.subTest(script=script), TemporaryDirectory() as directory:
+                root = Path(directory)
+                previous_marker = root / "logs/post_market_done_20261123.marker"
+                previous_marker.parent.mkdir()
+                previous_marker.write_text("done", encoding="utf-8")
+                with patch.object(pipeline, "PROJECT_ROOT", root), \
+                     patch.object(pipeline, "load_json_config", return_value={"close_data_check": {"enabled": True}}), \
+                     patch.object(pipeline, "snapshot_realized_strategy_equity"), \
+                     patch.object(pipeline, "prev_n_trade_days", return_value=datetime.date(2026, 11, 19)), \
+                     patch.object(pipeline, "run_script", side_effect=lambda name, *_a, **_k: name != script), \
+                     patch.object(pipeline, "_log_post_market_step_brief"), \
+                     patch.object(pipeline, "_alert_if_stop_decision_stale"), \
+                     patch.object(pipeline, "_post_market_finish") as finish, \
+                     patch("time.sleep"):
+                    self.assertFalse(pipeline.job_post_market("20261123"))
+                    finish.assert_not_called()
+                    self.assertFalse(previous_marker.exists())
+
     def test_collect_limit_constant(self):
         self.assertEqual(daemon.TIMEOUT_COLLECT_STEP, 1800)
         self.assertEqual(daemon.TIMEOUT_DATA_STEP, 600)

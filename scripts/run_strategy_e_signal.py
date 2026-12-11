@@ -50,6 +50,7 @@ from src.rolling_signal_store import (
     SIGNAL_READY,
     cleanup_legacy_daily_signal_files,
     migrate_legacy_daily_signal_files,
+    discard_recent_signal,
     save_recent_signal,
     save_recent_signal_run,
 )
@@ -357,6 +358,8 @@ def save_run_status(
 
     if dry_run:
         return
+    if status in (NO_CANDIDATE, NO_SIGNAL_OCCUPIED):
+        discard_recent_signal(ROLLING_SIGNAL_PATH, signal_date, strategy_leg="E")
     run: dict[str, Any] = {
         "signal_date": signal_date,
         "status": status,

@@ -73,6 +73,23 @@ def save_recent_signal(
     return path
 
 
+def discard_recent_signal(path: Path, signal_date: str, *, strategy_leg: str, max_trade_days: int = 10) -> None:
+    """撤下一次成功重算后已失效的同日计划，保留其他交易日。"""
+    signals = load_recent_signals(path)
+    kept = [signal for signal in signals if str(signal.get("signal_date", "")) != signal_date]
+    if len(kept) == len(signals):
+        return
+    payload = {
+        "strategy_leg": strategy_leg,
+        "max_trade_days": max_trade_days,
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "signals": kept,
+    }
+    temp = path.with_suffix(".tmp")
+    temp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    temp.replace(path)
+
+
 def latest_signal_for_buy_date(path: Path, today: str) -> dict[str, Any] | None:
     """Return the latest signal whose planned_buy_date equals ``today``."""
     matches = [
