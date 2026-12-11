@@ -63,3 +63,34 @@ def test_new_day_resets_state(pushes):
     assert len(pushes) == 1
     assert QW.quote_watch_tick(at("0931"), quotes("09:30:59")) == "ok"
     assert QW._state["alerted"] is False and QW._state["day"] == "20261211"
+
+
+def test_still_sixty_seconds_old_does_not_send_recovery(pushes):
+    QW.quote_watch_tick(at("1426"), quotes("14:23:00"))
+    assert QW.quote_watch_tick(at("1427"), quotes("14:23:00")) == "alerted"
+    for now, clock in (("1430", "14:29:00"), ("1431", "14:30:00")):
+        assert QW.quote_watch_tick(at(now), quotes(clock)) == "lagging"
+    assert len(pushes) == 1
+
+
+def test_missing_old_and_future_times_trigger_unknown_alert(pushes):
+    assert QW.quote_watch_tick(at("1426"), quotes("14:25:00", day="20261210")) == "unknown"
+    assert QW.quote_watch_tick(at("1427"), quotes("14:28:00", stale_other="14:29:00")) == "alerted"
+    assert "无法核验" in pushes[0][0]
+
+
+def test_retries_alert_and_recovery_when_push_fails(monkeypatch, pushes):
+    results = iter((False, True, False, True))
+
+    def push(_event, title, body, **kwargs):
+        pushes.append((title, body))
+        return next(results)
+
+    monkeypatch.setattr(QW, "_notify", push)
+    assert QW.quote_watch_tick(at("1426"), {}) == "unknown"
+    assert QW.quote_watch_tick(at("1427"), {}) == "unknown"
+    assert QW.quote_watch_tick(at("1428"), {}) == "alerted"
+    assert QW.quote_watch_tick(at("1430"), quotes("14:29:50")) == "ok"
+    assert QW.quote_watch_tick(at("1431"), quotes("14:30:50")) == "ok"
+    assert QW.quote_watch_tick(at("1432"), quotes("14:31:50")) == "recovered"
+    assert len(pushes) == 4
