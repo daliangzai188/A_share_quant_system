@@ -117,7 +117,7 @@ def _repair_note_text(signal_date: str) -> str:
     return "；".join(bits) or "已重跑收盘流水线"
 
 
-def _push_stale_note(now: datetime.datetime) -> None:
+def _push_stale_note(now: datetime.datetime, settings: dict[str, Any]) -> None:
     try:
         note = json.loads((PROJECT_ROOT / STALE_NOTE_PATH).read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -125,8 +125,8 @@ def _push_stale_note(now: datetime.datetime) -> None:
     day = str(note.get("trade_date", ""))
     if day != now.strftime("%Y%m%d") or day in _STALE_PUSHED:
         return
-    if pipeline.post_market_marker_path(now.date()).exists():
-        return                       # 流水线已经走完（例如换版重启后）：不再推已经解决的警告，结果由下面的“已补齐”说明
+    if _stale_pipeline_generation(now, settings):
+        return                       # 流水线已经走完（例如换版重启后），由下方补齐结果说明
     head = "收盘采集时有%s只股票的行情快照停在%s以前（最早%s，最晚%s），行情线路可能落后。系统没有用过时快照，" % (
         note.get("first_count", note.get("count")), note.get("min_clock"), note.get("earliest"), note.get("latest"))
     title = "⚠️ %s行情快照落后，改从QMT服务器下载当天日线" % _mmdd(day)
@@ -166,28 +166,35 @@ def _daily_source_text(day: str, stale: dict[str, Any]) -> str:
     return "，".join(bits) or "当天日线来自QMT"
 
 
-def _reference_text(day: str) -> str:
+def _reference_text(day: str, generation: str) -> str:
     reference = load_reference(PROJECT_ROOT)
-    status = str((read_status(PROJECT_ROOT).get(day) or {}).get("status") or "")
-    if status in VERIFIED:
+    entry = read_status(PROJECT_ROOT).get(day) or {}
+    if entry.get("status") in VERIFIED and entry.get("plan_generation") == generation:
         return "已和Tushare逐只核对一致"
     if reference and str(reference.get("signal_date")) == day:
         return "Tushare核对数据已收到，正在逐只核对，核对通过才开仓（ACE、M）"
     return "Tushare核对数据还没发布，发布后自动逐只核对，核对通过才开仓（ACE、M）"
 
 
-def _push_stale_followup(now: datetime.datetime) -> None:
+def _stale_pipeline_generation(now: datetime.datetime, settings: dict[str, Any]) -> str | None:
+    if _pipeline_running() or not pipeline.post_market_marker_path(now.date()).exists():
+        return None
+    action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
+    return verified_plan_generation(PROJECT_ROOT, now.strftime("%Y%m%d"), action_date, settings)
+
+
+def _push_stale_followup(now: datetime.datetime, settings: dict[str, Any]) -> None:
     """行情快照落后的日子：流水线走完推“已补齐”，到17:30还没走完推“仍在等”。各推一次。"""
     day = now.strftime("%Y%m%d")
     note = _stale_note_for(day)
     if note is None or "done:" + day in _STALE_FOLLOWUP_PUSHED:
         return
-    done = pipeline.post_market_marker_path(now.date()).exists() and not _pipeline_running()
-    if done:
+    generation = _stale_pipeline_generation(now, settings)
+    if generation:
+        action_date = next_n_trade_days(now.date(), 1).strftime("%Y%m%d")
         title = "✅ %s收盘数据已补齐，明日计划已生成" % _mmdd(day)
         body = ("15:10行情快照落后的问题已经处理完：收盘流水线%s走完，%s；%s。明日开仓计划已另行推送：%s。" % (
-            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day), _plan_brief(
-                next_n_trade_days(now.date(), 1).strftime("%Y%m%d"))))
+            now.strftime("%H:%M"), _daily_source_text(day, note), _reference_text(day, generation), _plan_brief(action_date)))
         if _notify_once_per("close_snapshot_stale_done:%s" % day, 24 * 3600, title, body, level="active"):
             _STALE_FOLLOWUP_PUSHED.add("done:" + day)
         return
@@ -203,7 +210,7 @@ def _push_stale_followup(now: datetime.datetime) -> None:
                 "已收到" if has_reference else "还没发布（Tushare当天的涨停池或日线还没出全）",
                 "系统正在用Tushare数据补当天日线，流水线每5分钟重跑。" if has_reference
                 else "Tushare发布后系统会自动用它补当天日线，不用处理。",
-                settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))["repair_cutoff"]))
+                settings["repair_cutoff"]))
     if _notify_once_per("close_snapshot_stale_waiting:%s" % day, 24 * 3600, title, body, level="active"):
         _STALE_FOLLOWUP_PUSHED.add("waiting:" + day)
 
@@ -251,8 +258,8 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     settings = settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))
     if not settings["enabled"]:
         return "disabled"
-    _push_stale_note(now)
-    _push_stale_followup(now)
+    _push_stale_note(now, settings)
+    _push_stale_followup(now, settings)
     if _pipeline_running():
         return "pipeline_running"
     signal = _expected_signal_date()

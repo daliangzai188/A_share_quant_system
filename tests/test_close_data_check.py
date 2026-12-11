@@ -459,15 +459,21 @@ def test_stale_day_reports_waiting_at_1730_then_result_when_pipeline_finishes(da
     assert not any("已补齐" in p[0] for p in daemon.pushes), "流水线还在跑（例如核对重算）不算走完"
     daemon.running = False
     daemon.tick("1812")
+    assert not any("已补齐" in p[0] for p in daemon.pushes), "旧完成标记不能单独证明已经补齐"
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     daemon.tick("1814")
+    daemon.tick("1816")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
-    assert len(done) == 1 and "18:12" in done[0][1] and "当天日线来自QMT" in done[0][1]
+    assert len(done) == 1 and "18:14" in done[0][1] and "当天日线来自QMT" in done[0][1]
     assert "Tushare核对数据还没发布" in done[0][1]
 
 
 def test_stale_result_reports_tushare_patch_and_skips_old_warning_after_restart(daemon):
     _write_stale_note(daemon.root)
     _mark_done(daemon.root)            # 流水线已经走完后重启（换版）：旧的“快照落后”警告不再推
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     (daemon.root / C.REPAIR_NOTE_PATH).parent.mkdir(parents=True, exist_ok=True)
     (daemon.root / C.REPAIR_NOTE_PATH).write_text(json.dumps(
         {"signal_date": S, "daily_patched": {S: 5580}}), encoding="utf-8")
@@ -692,6 +698,8 @@ def test_stale_note_wording_follows_how_the_collector_got_todays_bars(daemon):
     daemon.tick("1530")
     assert "改从QMT服务器下载当天日线" in daemon.pushes[0][0] and "已从QMT服务器取到当天日线" in daemon.pushes[0][1]
     _mark_done(daemon.root)
+    write_qmt(daemon.root)
+    put_plan_generation(daemon.root)
     daemon.tick("1545")
     done = [p for p in daemon.pushes if "已补齐" in p[0]]
     assert len(done) == 1 and "5580只是收盘后从QMT服务器下载的" in done[0][1]
