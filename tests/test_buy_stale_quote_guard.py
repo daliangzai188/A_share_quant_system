@@ -245,12 +245,12 @@ def test_m_close_push_says_how_many_slices_were_skipped():
 
 # ---------- L ----------
 
-def _l_round(item: dict, quotes: dict, **patches) -> tuple[Mock, Mock]:
+def _l_round(item: dict, quotes: dict, now: datetime.datetime = at(9, 45), **patches) -> tuple[Mock, Mock]:
     adapter = Mock()
     adapter.query_account.return_value = SimpleNamespace(total_asset=1.0e6, available_cash=5.0e5)
     adapter.query_positions.return_value = []
     adapter.get_full_tick.side_effect = lambda codes: {c: quotes[c] for c in codes if c in quotes}
-    with patch_daemon("now_beijing", return_value=at(9, 45)), patch_daemon("today_beijing", return_value=DAY), \
+    with patch_daemon("now_beijing", return_value=now), patch_daemon("today_beijing", return_value=DAY), \
          patch_daemon("_notify", return_value=True) as notify, \
          patch.object(buy_l, "_qmt_get", return_value=adapter), \
          patch.multiple(buy_l, **patches) if patches else patch.object(buy_l, "L_STALE_RESUME", buy_l.L_STALE_RESUME):
@@ -279,6 +279,35 @@ def test_l_does_not_judge_open_limit_up_with_stale_quote():
              _l_budget=Mock(return_value={"amount": 1.0e5}), _l_check=check)
     check.assert_not_called()
     assert item["stage"] == "select" and not item.get("done")
+
+
+@pytest.mark.parametrize("run_round", [_m_round, _l_round])
+def test_first_opening_pov_does_not_trade_from_the_0925_auction_tick(run_round):
+    item = {"stage": "pov", "ts_code": "300001.SZ", "name": "模拟", "target_amount": 100_000.0,
+            "auction_filled_qty": 400, "auction_open_price": 10.0, "auction_cost": 4000.0,
+            "last_market_amount": 50_000.0}
+    quotes = {"300001.SZ": quote(ms(9, 25), last_price=10.0, open_price=10.0, upper_limit=12.0, amount=2.0e7)}
+    adapter, _ = run_round(item, quotes, now=at(9, 30, 10))
+    adapter.place_order.assert_not_called()
+    assert item["last_market_amount"] == 50_000.0
+    assert item["stale_skips"] == 1 and not item.get("done")
+
+
+@pytest.mark.parametrize("tick, expected_done", [
+    (None, False),
+    (ms(14, 55) - 86_400_000, False),
+    (ms(9, 24, 59), False),
+    (ms(9, 25), True),
+])
+def test_l_checks_only_confirmed_auction_open_at_0926(tick, expected_done):
+    item = {"ts_code": "688203.SH", "name": "海正生材"}
+    market_quote = quote(tick, last_price=12.0, open_price=12.0, upper_limit=12.0)
+    adapter = Mock()
+    adapter.get_full_tick.return_value = {"688203.SH": market_quote}
+    with patch_daemon("now_beijing", return_value=at(9, 26)), patch.object(buy_l, "_qmt_get", return_value=adapter):
+        buy_l._l_check_auction_open(item, {})
+    assert bool(item.get("done")) is expected_done
+    assert bool(item.get("open_checked")) is expected_done
 
 
 # ---------- E延迟开仓 ----------
