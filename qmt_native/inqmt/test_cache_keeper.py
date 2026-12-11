@@ -74,7 +74,7 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         col.join()
         th.join(20)
         one = (during == [] and not th.is_alive() and host.cache_done == today
-               and seen.count('qmt_download_daily') == 4)
+               and seen.count('qmt_download_daily') == 2)
         print('1. today, step 1 running: calls while it ran %d; after it ended done=%s downloads=%d -> %s' % (
             len(during), host.cache_done, seen.count('qmt_download_daily'), 'ok' if one else 'FAIL'))
         # 2. a past day: no waiting even while step 1 runs (the collector may need those bars)
@@ -115,7 +115,7 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         th.start()
         th.join(20)
         four = (not th.is_alive() and col.is_alive() and host.cache_done == today
-                and seen.count('qmt_download_daily') == 4)
+                and seen.count('qmt_download_daily') == 2)
         gate.set()
         col.join()
         vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 5000, "resolved": true}' % today)
@@ -159,7 +159,9 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "count": 1, "resolved": true}' % past)
         print('5. explicit failure and missing traded bar followed by retry: done=%s attempts=%s -> %s' % (
             host.cache_done, attempts, 'ok' if five else 'FAIL'))
-        ok = one and two and three and four and five and not errors
+        choice['target'] = today
+        probe_ok = checks_today_probe(host, service, vfs, today)
+        ok = one and two and three and four and five and probe_ok and not errors
         msgs = [m for m in host.messages if 'collect' in m and 'cache keeper' in m]
         print('   keeper lines:', [m.encode('ascii', 'backslashreplace').decode()[-70:] for m in msgs[-4:]])
         if errors:
@@ -169,6 +171,55 @@ def yields_to_collector(ns, host, host_cls, service, vfs):
         del host._cache_target
         host_cls.CACHE_WINDOWS = ()
     return ok
+
+
+def checks_today_probe(host, service, vfs, today):
+    """A partial cache bypasses the probe, and an empty cache checks traded stocks first."""
+    already, known = 'TEST01.SZ', 'TEST05.SZ'
+    no_trades = ['TEST02.SZ', 'TEST03.SZ', 'TEST04.SZ']
+    universe = [already] + no_trades + [known]
+    available = {already, known}
+    cached = {already}
+    attempts = []
+
+    def call(fn, *args):
+        name = fn.__name__
+        if name == 'qmt_universe':
+            return universe
+        if name == 'qmt_daily_bars':
+            return dict((code, [{'date': today}]) for code in args[0] if code in cached)
+        if name == 'qmt_download_daily':
+            code = args[0]
+            attempts.append(code)
+            if code in available:
+                cached.add(code)
+            return True
+        if name == 'qmt_full_ticks':
+            return {}
+        raise AssertionError(name)
+
+    vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "sample": ["%s"]}' % (today, known))
+    service.call = call
+    host.cache_done = ''
+    host._cache_keeper_pass()
+    partial_cache = host.cache_done == today and attempts == no_trades + [known]
+    print('6. partial today cache, traded stock after three suspended stocks -> %s' % (
+        'ok' if partial_cache else 'FAIL'))
+
+    host.cache_done = ''
+    available.clear()
+    cached.clear()
+    del attempts[:]
+    host._cache_keeper_pass()
+    unavailable = host.cache_done == '' and attempts == [known, already, no_trades[0]]
+    available.add(known)
+    del attempts[:]
+    host._cache_keeper_pass()
+    ready = host.cache_done == today and attempts[:1] == [known] and attempts.count(known) == 1
+    vfs.put_text(host.STALE_NOTE, '{"trade_date": "%s", "resolved": true}' % today)
+    print('7. empty cache limits unavailable downloads, then reads known traded stock once -> %s' % (
+        'ok' if unavailable and ready else 'FAIL'))
+    return partial_cache and unavailable and ready
 
 
 def main():

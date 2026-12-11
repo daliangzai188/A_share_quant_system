@@ -1994,19 +1994,26 @@ class QnHost(object):
                 return
             part = universe[i:i + 200]
             bars = QN_NATIVE_SERVICE.call(native.qmt_daily_bars, part, start, target)
-            stale.extend(c for c in part if not bars.get(c) or bars[c][-1]['date'] < target)
+            stale.extend(c for c in part if not bars.get(c) or bars[c][-1]['date'] != target)
         self.log('daily cache keeper: %d of %d stocks lack %s in QMT\'s cache' % (len(stale), len(universe), target))
-        if target == today and stale:
-            # today's bars only exist on QMT's data server some time after the close: try a few first
-            probe = stale[:3]
+        known_traded = self._cache_expected_bars(target) if stale else set()
+        t0 = _htime.time()
+        probe_count = 0
+        if target == today and stale and len(stale) == len(universe):
+            # Until any same-day bar is available, limit downloads to a small probe of traded stocks first.
+            probe = sorted(stale, key=lambda code: code not in known_traded)[:3]
             for code in probe:
+                if (self.stopped or QN_SHUTDOWN[0] or not self._cache_allowed()
+                        or (yielding and not self._yield_to_collector())):
+                    return
                 QN_NATIVE_SERVICE.call(native.qmt_download_daily, code, start, target)
+                probe_count += 1
             again = QN_NATIVE_SERVICE.call(native.qmt_daily_bars, probe, start, target)
-            if not any(again.get(c) and again[c][-1]['date'] >= target for c in probe):
+            filled_probe = {c for c in probe if again.get(c) and again[c][-1]['date'] == target}
+            if not filled_probe:
                 self.log('daily cache keeper: QMT has no %s daily bars yet; trying again in 10 minutes' % target)
                 return
-        t0 = _htime.time()
-        known_traded = self._cache_expected_bars(target) if stale else set()
+            stale = [c for c in stale if c not in filled_probe]
         failures = set()
         not_traded_or_unknown = set()
         attempted = 0
@@ -2042,7 +2049,7 @@ class QnHost(object):
             return
         self.cache_done = target
         self.log('daily cache keeper: %s pass complete (%d downloads, %d without confirmed trades, %.0fs)' % (
-            target, len(stale), len(not_traded_or_unknown), _htime.time() - t0))
+            target, probe_count + attempted, len(not_traded_or_unknown), _htime.time() - t0))
 
     def _persist_inventory(self):
         out = {}
