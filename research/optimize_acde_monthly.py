@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""每月用最新36个完整自然月优化ACDE并停在用户审核点。"""
+"""每月用最新36个完整自然月优化ACE并停在用户审核点。"""
 
 from __future__ import annotations
 
@@ -25,7 +25,7 @@ DEFAULT_CONFIG = ROOT / "config/acde_rolling_optimization.json"
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ACDE月度最近三年精确现金研究")
+    parser = argparse.ArgumentParser(description="ACE月度最近三年精确现金研究")
     parser.add_argument("--cutoff", "--as-of", dest="cutoff", help="自然月末，格式YYYYMMDD")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output-dir", type=Path)

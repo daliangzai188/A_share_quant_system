@@ -371,7 +371,7 @@ def main() -> None:
                        f"{stale_desc}，守护器将重启守护进程。",
                        level="timeSensitive")
                 # 不能调用 stop_windows.py：它会先停止 keeper 自己，导致执行不到后续拉起。
-                # start_windows.py --no-tail 会只清理旧 daemon/D 子进程，保留当前 keeper。
+                # start_windows.py --no-tail 会只清理旧 daemon 子进程，保留当前 keeper。
                 was_down = True
                 consecutive_restarts += 1
                 if start_daemon():

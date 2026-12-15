@@ -2,9 +2,9 @@
 策略S研究脚本 - SZ/创业板动量补充策略（V2）
 
 策略定位：
-  - 独立于ABCDE2涨停板机制之外
+  - 独立于ABCE2涨停板机制之外
   - 仅限深圳股票（.SZ：深主板 sz_main + 创业板 chi_next）
-  - 在ABCDE2无可用SZ候选时，作为补充信号
+  - 在ABCE2无可用SZ候选时，作为补充信号
   - 基于3大假设体系，穷举参数找最优配置
 
 假设体系：
@@ -20,7 +20,7 @@
   - 每次持仓1只，不并发（正确的"卖出后才能开新仓"逻辑）
 
 回测窗口：
-  - 主窗口：20240612 ~ 20260617（recent_2y，与ABCD对齐）
+  - 主窗口：20240612 ~ 20260617（recent_2y，与历史样本窗口对齐）
   - 热身期：从20231101加载（用于滚动指标计算）
 
 输出：
@@ -273,7 +273,7 @@ def apply_conditions(pool: pd.DataFrame, params: dict) -> pd.DataFrame:
     elif universe == "sz_main":
         df = df[df["segment"] == "sz_main"]
 
-    # 排除今日涨停（已被ABCDE2覆盖）
+    # 排除今日涨停（已被ABCE2覆盖）
     df = df[~df["is_limitup"]]
 
     # 市值过滤

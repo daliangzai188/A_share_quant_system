@@ -82,47 +82,6 @@ class AceHaltDayTests(unittest.TestCase):
         self.assertIn("alignment:stop_day:20261113:000001.SZ", _keys(legacy))
 
 
-class DLegTests(unittest.TestCase):
-    def test_d_not_started_on_halt_ace_plan_m_position_or_m_plan_days(self) -> None:
-        replay = _replay([("20261117", "000001.SZ", "A")])
-        live = _live([
-            ("20261116", "300001.SZ", "D", "d1", "已平仓", "20261117", 30000.0),   # 停手日
-            ("20261117", "000001.SZ", "A", "a1", "持仓中", "", 50000.0),
-            ("20261117", "300002.SZ", "D", "d2", "已平仓", "20261118", 30000.0),   # A有计划
-            ("20261117", "301001.SZ", "M", "m1", "已平仓", "20261118", 40000.0),
-            ("20261118", "300003.SZ", "D", "d3", "已平仓", "20261119", 30000.0),   # 账户里还有M
-            ("20261119", "301002.SZ", "M", "m2", "已平仓", "20261120", 40000.0),
-            ("20261119", "300004.SZ", "D", "d4", "已平仓", "20261120", 30000.0),   # M当天买入
-            ("20261123", "300005.SZ", "D", "d5", "已平仓", "20261124", 30000.0),   # M当天有候选
-            ("20261124", "300006.SZ", "D", "d6", "已平仓", "20261125", 30000.0),   # 候选单没算出来
-            ("20261125", "300007.SZ", "D", "d7", "持仓中", "", 30000.0),           # 可以开
-        ])
-        reference = FakeReference({
-            "20261117": [_cand("301001.SZ")],
-            "20261118": [],
-            "20261119": [_cand("301002.SZ")],
-            "20261123": [_cand("301003.SZ"), _cand("301004.SZ")],
-            "20261125": [],
-        })
-        triggers = _check(live, reference, replay=replay, stops={"20261116"})
-        self.assertEqual(_keys(triggers), [
-            "alignment:stop_day:20261116:300001.SZ",
-            "alignment:d_conflict:20261117:300002.SZ",
-            "alignment:d_m_position:20261118:300003.SZ",
-            "alignment:d_m_position:20261119:300004.SZ",
-            "alignment:d_m_plan:20261123:300005.SZ",
-            "alignment:d_unchecked:20261124:300006.SZ",
-        ])
-        by_key = {t.key: t for t in triggers}
-        self.assertIn("301001.SZ", by_key["alignment:d_m_position:20261118:300003.SZ"].detail)
-        self.assertIn("301003.SZ、301004.SZ", by_key["alignment:d_m_plan:20261123:300005.SZ"].detail)
-        self.assertIn("重算", by_key["alignment:d_m_plan:20261123:300005.SZ"].detail)
-        unchecked = by_key["alignment:d_unchecked:20261124:300006.SZ"]
-        self.assertEqual(unchecked.category, "检查失效")
-        self.assertEqual(unchecked.action, CHECK_REPAIR_ACTION)
-        self.assertIn("涨停池缺失", unchecked.detail)
-
-
 class MLegTests(unittest.TestCase):
     def test_first_buyable_candidate_or_a_reason_to_skip_every_one_ahead(self) -> None:
         ahead = [
@@ -281,7 +240,7 @@ class GatedReplayTests(unittest.TestCase):
         self.assertGreaterEqual(len(halted), 4)
         cut = halted[2]
         plans = pd.DataFrame({"action_date": halted, "ts_code": ["%06d.SZ" % i for i in range(len(halted))]})
-        shadow = {"nav": pd.Series(values, index=dates), "legs": {"A": plans, "D": pd.DataFrame()},
+        shadow = {"nav": pd.Series(values, index=dates), "legs": {"A": plans},
                   "action_dates": dates, "execution": {}}
         seen = []
 
@@ -300,7 +259,6 @@ class RunAlignmentTests(unittest.TestCase):
         legs = {
             "A": pd.DataFrame({"action_date": ["20261112", "20261113"], "ts_code": ["000001.SZ", "000002.SZ"]}),
             "C": pd.DataFrame({"action_date": ["20261113"], "ts_code": ["000003.SZ"]}),
-            "D": pd.DataFrame(),
         }
         self.assertEqual(plan_codes_by_date(legs, "20261113", "20261130"),
                          {"20261113": {"000002.SZ", "000003.SZ"}})
@@ -311,7 +269,7 @@ class RunAlignmentTests(unittest.TestCase):
         halted = {d for d, ok in zip(dates, allowed_flags(values, ma_window=60, lag=6)) if not ok}
         cut = sorted(halted)[2]
         shadow = {"nav": pd.Series(values, index=dates), "action_dates": dates, "execution": {},
-                  "legs": {"A": pd.DataFrame({"action_date": [cut], "ts_code": ["000001.SZ"]}), "D": pd.DataFrame()}}
+                  "legs": {"A": pd.DataFrame({"action_date": [cut], "ts_code": ["000001.SZ"]})}}
         seen = []
 
         def fake_gated(_shadow, *, ma_window, lag, ungated_from=""):

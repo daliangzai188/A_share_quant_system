@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成当前A>C>E>D唯一正式的真实开仓日严格as-of机械复利证书。
+"""生成当前A>C>E研究窗口的真实开仓日严格as-of机械复利证书。
 
 本脚本固定当前规则，不优化参数；只从逐日as-of成交评分源重建候选，并按
 单账户真实开仓日与占仓顺序执行 ``equity *= 1 + account_return``。输出只用于研究统计，
@@ -30,10 +30,6 @@ if str(ROOT) not in sys.path:
 
 from research import certify_current_executable_portfolio as legacy  # noqa: E402
 from research import validate_other_live_strategies_strict as strict  # noqa: E402
-from research.optimize_strategy_d_factor_union import (  # noqa: E402
-    build_incumbent_and_other_legs,
-    load_events as load_d_events,
-)
 from research.live_certification import (  # noqa: E402
     certification_config_sha256,
     certification_file_sha256,
@@ -44,45 +40,31 @@ from src.mechanical_compound import (  # noqa: E402
     MECHANICAL_COMPOUND_STANDARD_ID,
     mechanical_compound_frame,
 )
-from src.strategy_d_factor_rules import (  # noqa: E402
-    add_factor_values as add_d_factor_values,
-    load_factor_release as load_d_factor_release,
-)
 from src.strict_asof import (  # noqa: E402
     STRICT_ASOF_STANDARD_ID,
     STRICT_DISCOVERY,
 )
 
 
-OUTPUT_DIR = ROOT / "reports" / "current_portfolio_alignment"
-CERTIFICATION_PATH = OUTPUT_DIR / "live_certification.json"
+OUTPUT_DIR = ROOT / "reports" / "current_portfolio_alignment" / "ace_strict_research"
+CERTIFICATION_PATH = OUTPUT_DIR / "research_summary.json"
 AUDIT_PATH = OUTPUT_DIR / "strict_asof_audit.json"
 REPORT_PATH = OUTPUT_DIR / "strict_asof_portfolio_report.md"
 MANIFEST_PATH = OUTPUT_DIR / "strict_asof_input_manifest.json"
 DAILY_DIR = ROOT / "data" / "raw" / "daily"
 DAILY_BASIC_DIR = ROOT / "data" / "raw" / "daily_basic"
-EXPECTED_PRIORITY = ["A", "C", "E", "D"]
-EXPECTED_TRADE_COUNT = 143
-EXPECTED_EQUITY_MULTIPLE = 2280.9020459698163
-EXPECTED_MAX_DRAWDOWN = -0.14119813241960621
-EXPECTED_LEG_COUNTS = {"A": 53, "C": 45, "E": 35, "D": 10}
+EXPECTED_PRIORITY = ["A", "C", "E"]
 LOGGER = logging.getLogger("strict_portfolio_certifier")
 # 2026-06-30 信号的 C/E T+3 退出在极端跌停时最多继续检查 4 个交易日；
 # 输入清单保守锁到 2026-07-10，覆盖正常退出和延期卖出行情。
 INPUT_END_BUFFER = "20260710"
-D_EVENT_PATH = ROOT / "reports/strategy_d_reseal_combinations/all_reseal_signal_events.csv"
-D_RELEASE_PATH = ROOT / "config/strategy_d_factor_release.json"
 
 CODE_FILES = [
     "research/certify_strict_asof_portfolio.py",
     "research/validate_other_live_strategies_strict.py",
     "research/certify_current_executable_portfolio.py",
-    "research/backtest_strategy_d.py",
     "research/build_ac_daily_candidates.py",
-    "research/optimize_strategy_d_factor_union.py",
     "research/optimize_strict_acde_from_official_baseline.py",
-    "research/research_strategy_d_explosion_features.py",
-    "research/research_strategy_d_reseal_combinations.py",
     "scripts/run_paper_ab_filtered_daily_ops.py",
     "scripts/run_strategy_e_signal.py",
     "research/verify_strategy_e_alignment.py",
@@ -91,8 +73,6 @@ CODE_FILES = [
     "src/market_rules.py",
     "src/mechanical_compound.py",
     "src/paper_candidate_generator.py",
-    "src/strategy_d_spec.py",
-    "src/strategy_d_factor_rules.py",
     "src/strategy_e.py",
     "src/strategy_optimizer.py",
     "src/strict_asof.py",
@@ -116,10 +96,10 @@ def _write_strict_report(
     """输出与正式JSON同口径的可读报告，禁止复用旧身份回放Markdown。"""
 
     lines = [
-        "# A>C>E>D 真实开仓日严格 as-of 组合证书",
+        "# A>C>E 真实开仓日严格 as-of 组合证书",
         "",
         f"- 锚点窗口：{certification['input_start_date']}～{certification['input_end_date']}",
-        "- 复利口径：单账户逐笔机械复利，真实开仓日按A>C>E>D裁决，占仓82.5%",
+        "- 复利口径：单账户逐笔机械复利，真实开仓日按A>C>E裁决，占仓82.5%",
         "- 研究口径：STRICT_DISCOVERY（只作统计审计，不参与实盘BUY控制）",
         f"- 组合成交：{certification['executed_trade_count']}笔",
         f"- 组合复利：{certification['equity_multiple']:.12f}倍",
@@ -146,9 +126,9 @@ def _write_strict_report(
             "## 口径与限制",
             "",
             "- 2024-06-30为非交易日，首个可用信号日自然为2024-07-01；自然日边界未改写。",
-            "- A/C/E使用上一交易日收盘后计划并在buy_date开仓；三腿都无计划时D才在action_date盘中运行。",
+            "- A/C/E使用上一交易日收盘后计划并在buy_date开仓。",
             "- 持仓在退出日收盘后才释放，退出日不允许同一账户再开新仓。",
-            "- 费用、滑点、涨跌停、T+1、跌停延期卖出和D成交压力折扣均已保留。",
+            "- 费用、滑点、涨跌停、T+1、跌停延期卖出均已保留。",
             "- 用户于2026-08-24明确要求：在逐笔收益、费用、T+1、成交与占仓口径核对无计算错误后，将A的1%-2%封单非一字板空缺日补位规则落地。",
             "- 本窗口参与规则研究，属于STRICT_DISCOVERY；尚未完成冻结样本外或walk-forward发布认证。",
             "- 历史机械复利不等于大资金可成交收益，也不代表未来收益。",
@@ -163,8 +143,6 @@ def _input_files() -> list[Path]:
         strict.STRICT_SOURCE,
         ROOT / "config" / "config.json",
         strict.STRATEGY_CONFIG,
-        D_RELEASE_PATH,
-        D_EVENT_PATH,
         legacy.E_SPEC_PATH,
         legacy.TRADE_CALENDAR_PATH,
         legacy.STOCK_BASIC_PATH,
@@ -210,20 +188,9 @@ def write_or_verify_input_manifest(*, refresh: bool) -> Path:
 
 
 def build_strict_snapshot() -> tuple[dict[str, Any], pd.DataFrame, dict[str, pd.DataFrame]]:
-    # D已经发布为固定因子版本，不能再用旧D条件重建正式证书。这里与D/C研究
-    # 的逐腿替换口径共用同一发布读取器，并由下方143笔/2280.9020倍锚点锁死。
-    d_events, _d_event_audit = load_d_events(
-        D_EVENT_PATH, strict.START, strict.END
-    )
-    strategy_d, other_legs, source_audit = build_incumbent_and_other_legs(
-        load_d_factor_release(D_RELEASE_PATH),
-        add_d_factor_values(d_events),
-        strict.START,
-        strict.END,
-    )
+    legs, source_audit = strict.build_ace_legs()
     if not bool(source_audit.get("passed")):
         raise RuntimeError("严格as-of源审计未通过，拒绝生成组合证书")
-    legs = {"D": strategy_d, **other_legs}
     daily = strict.replay_by_action_date(legs, EXPECTED_PRIORITY)
     metrics = strict.combo_metrics(daily)
     trades = daily[
@@ -233,22 +200,13 @@ def build_strict_snapshot() -> tuple[dict[str, Any], pd.DataFrame, dict[str, pd.
     mechanical = mechanical_compound_frame(trades)
     if metrics["compound_standard_id"] != mechanical.standard_id:
         raise RuntimeError("严格组合没有使用统一机械复利标准")
-    if int(metrics["trade_count"]) != EXPECTED_TRADE_COUNT:
-        raise RuntimeError(
-            f"严格组合成交数漂移：期望{EXPECTED_TRADE_COUNT}，实际{metrics['trade_count']}"
-        )
-    if abs(float(metrics["equity_multiple"]) - EXPECTED_EQUITY_MULTIPLE) > 1e-9:
-        raise RuntimeError(
-            "严格组合机械复利漂移："
-            f"期望{EXPECTED_EQUITY_MULTIPLE}，实际{metrics['equity_multiple']}"
-        )
-    if abs(float(metrics["max_drawdown"]) - EXPECTED_MAX_DRAWDOWN) > 1e-9:
-        raise RuntimeError("严格组合最大回撤漂移，拒绝静默改写正式口径")
-    actual_counts = {leg: int(metrics["leg_counts"].get(leg, 0)) for leg in EXPECTED_PRIORITY}
-    if actual_counts != EXPECTED_LEG_COUNTS:
-        raise RuntimeError(
-            f"严格组合分腿样本漂移：期望{EXPECTED_LEG_COUNTS}，实际{actual_counts}"
-        )
+    if set(metrics["leg_counts"]) - set(EXPECTED_PRIORITY):
+        raise RuntimeError("研究回放中出现非 A/C/E 的交易")
+    if not mechanical.trade_count or mechanical.trade_count != sum(metrics["leg_counts"].values()):
+        raise RuntimeError("组合样本数异常")
+    # 旧版四腿统计不得作为新组合收益锚点。以独立信号日回放交叉核对逐笔结果。
+    by_signal = strict.replay({leg: strict.candidate_map(frame) for leg, frame in legs.items()}, set(legs))
+    strict.assert_replay_identity(daily, by_signal)
     return source_audit, daily, legs
 
 
@@ -265,7 +223,7 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         CERTIFICATION_PATH,
         {
             "schema_version": 2,
-            "scenario": "current_a_c_e_d",
+            "scenario": "research_a_c_e",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "note": "严格as-of研究统计重建中；不参与实盘程序启停或BUY控制。",
         },
@@ -274,7 +232,7 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
     LOGGER.info("输入清单校验通过：%s", manifest_path)
     source_audit, daily, legs = build_strict_snapshot()
     # 日账本必须保留NO_CANDIDATE与SKIP_OCCUPIED，不能再用signal_date筛掉；
-    # 组合候选本身已在build_incumbent_and_other_legs中锁定研究窗口。
+    # 组合候选本身已在strict.build_ace_legs中锁定研究窗口。
     sample = daily.copy()
     trades = sample[sample["status"].eq("EXECUTED")].copy()
     metrics = strict.combo_metrics(sample)
@@ -319,13 +277,13 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "window": f"{strict.START}~{strict.END}",
         "source_audit": source_audit,
-        "selection_policy": "固定当前A/C/E/D规则；候选只读各自决策时点可见字段，不按结果回头选规则",
+        "selection_policy": "固定当前A/C/E规则；候选只读各自决策时点可见字段，不按结果回头选规则",
         "execution_policy": (
-            "A/C/E为上一交易日收盘计划、buy_date开盘；三腿均无计划时D才在当日盘中运行；"
-            "D按信号日涨停价；跌停卖出延期；前复权链接；"
+            "A/C/E为上一交易日收盘计划、buy_date开盘；"
+            "跌停卖出延期；前复权链接；"
             "双边滑点、佣金、过户费、日期化印花税"
         ),
-        "portfolio_policy": "真实开仓日按A>C>E>D单账户占仓；每天最多一笔实际成交；退出日收盘后才释放资金",
+        "portfolio_policy": "真实开仓日按A>C>E单账户占仓；每天最多一笔实际成交；退出日收盘后才释放资金",
         "mechanical_compound_formula": "equity_t = equity_(t-1) * (1 + account_return_t)",
         "strict_combo": metrics,
         "strict_leg_candidate_metrics": leg_candidate_metrics,
@@ -343,7 +301,9 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
     audit_rel = AUDIT_PATH.relative_to(ROOT).as_posix()
     certification = {
         "schema_version": 2,
-        "scenario": "current_a_c_e_d",
+        "release_eligible": False,
+        "current_executable": False,
+        "scenario": "research_a_c_e",
         "metric_scope": "STRICT_ASOF_MECHANICAL_COMPOUND",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "input_start_date": strict.START,
@@ -353,7 +313,6 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         "executed_trade_count": int(metrics["trade_count"]),
         "a_trade_count": int(metrics["leg_counts"].get("A", 0)),
         "c_trade_count": int(metrics["leg_counts"].get("C", 0)),
-        "d_trade_count": int(metrics["leg_counts"].get("D", 0)),
         "e_trade_count": int(metrics["leg_counts"].get("E", 0)),
         "strategy_priority_order": EXPECTED_PRIORITY,
         "equity_multiple": mechanical.equity_multiple,
@@ -383,12 +342,9 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
             "reports/current_portfolio_alignment/legacy_identity_alignment.json"
         ),
         "note": (
-            "这是当前组合唯一正式统计口径：严格as-of、单账户、逐笔机械复利。"
-            "A/C/E按上一交易日收盘计划映射到真实buy_date，三腿均无计划才启动D。"
-            "用户已明确接受在逐笔回放口径无计算错误的前提下，将A空缺日的"
-            "1%-2%封单非一字板补位规则纳入A>C>E>D，当前窗口为2280.902046倍。"
+            "这是A/C/E研究窗口的统计口径：严格as-of、单账户、逐笔机械复利。"
+            "A/C/E按上一交易日收盘计划映射到真实buy_date。"
             "当前协议仍是STRICT_DISCOVERY；研究结果不参与实盘程序启停或BUY控制，"
-            "旧信号日排序1375.623853倍与同日重排1463.912878倍不得用于正式收益或比较。"
         ),
     }
     _atomic_json(CERTIFICATION_PATH, certification)
@@ -407,7 +363,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    parser = argparse.ArgumentParser(description="生成当前组合严格as-of机械复利正式证书")
+    parser = argparse.ArgumentParser(description="生成A/C/E严格as-of机械复利研究报告")
     parser.add_argument(
         "--refresh-input-manifest",
         action="store_true",

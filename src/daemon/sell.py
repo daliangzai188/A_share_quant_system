@@ -1,5 +1,5 @@
 """卖出状态机：限价与价格笼子、退出批次与保护底线、委托意图（PREPARED→SUBMITTED）、在途覆盖计算、
-A/C/D/E 直接卖出（含尾盘待确认登记）。
+A/C/E/M/L 直接卖出（含尾盘待确认登记）。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
 """
@@ -332,7 +332,7 @@ def _abc_place_sell_order_direct(
     ts_code: str, name: str, shares: int, order_id: str,
     confirm: str, config: dict, broker_cfg: dict, strategy_leg: str = ""
 ) -> bool:
-    """串行化A/C/D/E整段卖出生命周期；RLock允许14:55主任务重入。"""
+    """串行化A/C/E/M/L整段卖出生命周期；RLock允许14:55主任务重入。"""
     resolved_leg = str(strategy_leg or "").upper()
     if not resolved_leg:
         for row in load_positions():
@@ -483,7 +483,7 @@ def _abc_place_sell_order_direct_locked(
     ts_code: str, name: str, shares: int, order_id: str,
     confirm: str, config: dict, broker_cfg: dict, strategy_leg: str = ""
 ) -> bool:
-    """A/C/D/E按交易阶段有效限价卖实际余仓，不走旧CSV卖出数量。
+    """A/C/E/M/L按交易阶段有效限价卖实际余仓，不走旧CSV卖出数量。
 
     超过交易所单笔股数上限时先拆成多张委托；成交按所有子单聚合，全成回写
     closed，部成只回写真实剩余股数。返回True仅表示本轮已全部成交。
@@ -690,7 +690,6 @@ def _ensure_exit_batch(
     broker_total: int,
     trade_date: str,
     log: Any,
-    target_qty_override: int = 0,
 ) -> dict[str, Any] | None:
     """建立不可变的当日退出目标与非目标仓保护底线。
 
@@ -726,27 +725,13 @@ def _ensure_exit_batch(
                 f"{ts_code} 当日退出批次与当前QMT账户不一致；请人工核对并重建安全批次。",
             )
             return None
-        requested_override = max(int(target_qty_override or 0), 0)
-        if requested_override > 0 and int(existing.get("target_qty", 0) or 0) != requested_override:
-            log.error(
-                "🛑 [退出安全账本] %s 已有批次目标%d股，与D接力锁定目标%d股不一致，禁止复用。",
-                ts_code,
-                int(existing.get("target_qty", 0) or 0),
-                requested_override,
-            )
-            return None
         return existing
 
-    due_qty, all_open_qty = _local_exit_quantities(ts_code, date_key)
-    # D接力发生在默认T+2到期日前，因此不能用“今日到期股数”建退出批次。
-    # 调用方只能在已经锁定D本地订单、并核对券商同代码总仓等于本地全部策略仓后，
-    # 显式传入接力目标。普通平仓调用不传值，继续沿用原来的到期股数口径。
-    relay_target = max(int(target_qty_override or 0), 0)
-    target_qty = relay_target if relay_target > 0 else due_qty
+    target_qty, all_open_qty = _local_exit_quantities(ts_code, date_key)
     if target_qty <= 0 or all_open_qty <= 0 or target_qty > all_open_qty:
         log.error(
-            "[退出安全账本] %s 本地今日到期%d股/接力目标%d股/全部未平%d股，无法建立退出批次。",
-            ts_code, due_qty, relay_target, all_open_qty,
+            "[退出安全账本] %s 本地今日到期%d股/全部未平%d股，无法建立退出批次。",
+            ts_code, target_qty, all_open_qty,
         )
         return None
     if max(int(broker_total or 0), 0) != all_open_qty:
@@ -772,7 +757,7 @@ def _ensure_exit_batch(
         "target_qty": target_qty,
         "non_target_floor": max(all_open_qty - target_qty, 0),
         "verified_broker_total": all_open_qty,
-        "target_source": "D_RELAY" if relay_target > 0 else "DUE_EXIT",
+        "target_source": "DUE_EXIT",
         "account_fingerprint": account_fingerprint,
         "created_at": now_beijing().isoformat(),
     }
@@ -1156,7 +1141,6 @@ def _safe_new_exit_order_quantity(
     trade_date: str,
     log: Any,
     phase: str,
-    target_qty_override: int = 0,
 ) -> int:
     """计算本轮最多可新发数量；归属、订单状态或账本不明确即返回0。"""
     requested = max(int(requested_qty or 0), 0)
@@ -1167,7 +1151,6 @@ def _safe_new_exit_order_quantity(
         broker_total=max(int(broker_total or 0), 0),
         trade_date=trade_date,
         log=log,
-        target_qty_override=target_qty_override,
     )
     if batch is None:
         return 0

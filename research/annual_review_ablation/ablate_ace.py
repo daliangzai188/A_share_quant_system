@@ -19,15 +19,13 @@ from src.equity_curve_stop import shadow_nav_from_detail
 
 t0 = time.time()
 monthly = load_monthly_config(FROZEN / "config/acde_rolling_optimization.json")
-empty = OUT / "empty_d_events.csv"
-pd.DataFrame(columns=["trade_date", "ts_code"]).to_csv(empty, index=False)
 calendar_path = FROZEN / "data/raw/trade_calendar.csv"
 calendar = pd.read_csv(calendar_path, dtype={"cal_date": str}, low_memory=False)
 opened = sorted(calendar[pd.to_numeric(calendar["is_open"], errors="coerce").eq(1)]["cal_date"].astype(str))
 eligible = [d for d in opened[1:] if d >= "20190101"]
 context = _context(window=ResearchWindow("ABLATION", eligible[0], END, "shadow", False),
                    feature_path=DS / "strict_feature_pool.csv", sentiment_path=DS / "market_sentiment.csv",
-                   d_event_path=empty, calendar_path=calendar_path,
+                   calendar_path=calendar_path,
                    minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]))
 baselines, _ = _variant_sets()
 cache = StaticOutcomeCache()
@@ -36,11 +34,11 @@ POOL = context["signal_pool"]
 EMPTY = pd.DataFrame()
 
 def plan(variant, pool=None):
-    return build_variant_plan(variant, signal_pool=POOL if pool is None else pool, d_events=context["d_events"],
-                              allowed_action_dates=context["allowed_actions"], cutoff=END, outcome_cache=cache)
+    return build_variant_plan(variant, signal_pool=POOL if pool is None else pool,
+                              cutoff=END, outcome_cache=cache)
 
 def nav_of(legs):
-    full = {leg: legs.get(leg, EMPTY) for leg in ("A", "C", "E", "D")}
+    full = {leg: legs.get(leg, EMPTY) for leg in ("A", "C", "E")}
     detail = replay_action_date_cash_portfolio(full, action_dates=context["action_dates"], priority=FIXED_PRIORITY, **execution)
     return shadow_nav_from_detail(detail, context["action_dates"], initial_cash=float(execution["initial_cash"]))
 

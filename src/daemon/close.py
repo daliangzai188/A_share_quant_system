@@ -77,7 +77,7 @@ from src.daemon.sell_pov import (
 )
 
 
-# ── 卖出端执行引擎（普通D只在容量不足时加入，接力D仍走09:23）──────────
+# ── 卖出端执行引擎（按到期持仓与实际成交容量执行）──────────
 # 目标不是预测精确盘口冲击，而是避免1000万级仓位全部挤在14:55：
 #   ① 13:00/14:30按5分钟真实流量×25%拆单；
 #   ② 14:45复查最近15分钟流速，容量不足则14:46~14:52切1分钟×35%；
@@ -206,10 +206,8 @@ def _do_sell(pos: dict[str, Any], qmt_enabled: bool) -> None:
             broker_cfg = config.get("broker", {})
             strategy_leg = str(pos.get("strategy_leg", "")).upper()
             if strategy_leg in T2_CLOSE_STRATEGY_LEGS:
-                # A/C/D/E 均存在 T+N 收盘卖出口径：
+                # A/C/E/M/L 均存在 T+N 收盘卖出口径：
                 # planned_orders 文件通常只负责买入计划，平仓时直接按买10/买5挂限价卖出。
-                # 普通D同样必须复用该链路；只有状态机明确给出接力动作时，D才会
-                # 在T+1的09:23提前卖出，不能把普通D误认为已经在早盘平仓。
                 # E也必须走这里：早晨combined SELL保留的是分批前原始股数，POV部成后
                 # 再执行会超卖并触发SELL_VOLUME_NOT_AVAILABLE。直接链路每次从QMT校准余量。
                 _abc_place_sell_order_direct(

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import datetime as dt
-import json
 from copy import deepcopy
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -87,12 +86,9 @@ def notices(tmp_path, monkeypatch):
         elif leg == "E":
             path = tmp_path / "reports/strategy_e" / f"e_signal_{signal_day}_candidates.csv"
         else:
-            path = tmp_path / "reports/strategy_d" / f"intraday_signals_{signal_day}.csv"
+            raise ValueError(leg)
         path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame(list(rows), columns=(
-            ["signal_type", "ts_code", "name"] if leg == "D"
-            else ["candidate_rank", "ts_code", "name"]
-        )).to_csv(path, index=False)
+        pd.DataFrame(list(rows), columns=["candidate_rank", "ts_code", "name"]).to_csv(path, index=False)
         return path
 
     def orders(candidate=None, signal_day=SIGNAL_DAY):
@@ -117,15 +113,8 @@ def notices(tmp_path, monkeypatch):
         assert env.notify.call_count == 1
         return env.notify.call_args.args[2]
 
-    def d_decision(signal_day, reason):
-        path = tmp_path / "reports/live_trade/combined" / f"combined_decisions_{signal_day}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame([{"action": "BLOCK_D_INTRADAY_MONITOR", "strategy_leg": "D", "reason": reason}]).to_csv(
-            path, index=False,
-        )
-
     env.artifacts, env.orders, env.publish = artifacts, orders, publish
-    env.close_summary, env.d_decision = close_summary, d_decision
+    env.close_summary = close_summary
     for leg in "ACE":
         artifacts(leg)
     orders()
@@ -220,7 +209,7 @@ def test_original_nonholding_block_reason_is_not_lost(notices, failure, expected
     assert "北鼎" in title + body
     assert "均无符合条件" not in body
     if failure == "expired":
-        assert "阻断D" in body and "不扫描" in body
+        assert "系统不追买原候选" in body and "阻断D" not in body
     notices.sizing.assert_not_called()
 
 
@@ -233,93 +222,22 @@ def test_close_candidate_m_writing_matches_current_framework(notices, monkeypatc
     config_loader = Mock(return_value=config) if config is not None else Mock(side_effect=FileNotFoundError)
     monkeypatch.setattr(reports, "load_json_config", config_loader)
     monkeypatch.setattr(reports, "_m_close_summary", lambda _day: "已计算｜候选1只｜第一名 神宇股份(300563.SZ)")
-    notices.d_decision(SIGNAL_DAY, "方案甲停手期，D本日不启动。")
     body = notices.close_summary()
     logged = reports.logger().info.call_args.args[0]
     for text in (body, logged):
-        assert "⑤ M 20cm强势接力：已计算｜候选1只｜第一名 神宇股份(300563.SZ)" in text
+        assert "④ M 20cm强势接力：已计算｜候选1只｜第一名 神宇股份(300563.SZ)" in text
+        assert "D盘中兜底" not in text and "A>C>E>D" not in text
         assert expected in text
         assert "与ACE资金分开" not in text
         if config != {"portfolio_framework": "ace_m"}:
             assert "M可与ACE并行" not in text
 
 
-@pytest.mark.parametrize("reason", [
-    "方案甲停手期，D本日不启动。",
-    "已有ACE持仓，D本日不启动。",
-])
-def test_d_with_exact_dated_block_record_is_not_reported_as_unfinished(notices, reason):
-    notices.d_decision(SIGNAL_DAY, reason)
-    body = notices.close_summary()
-    line = next(line for line in body.splitlines() if "④ D盘中兜底" in line)
-    assert "未启动" in line or "不启动" in line
-    assert "停手" in line if "停手" in reason else "持仓" in line
-    assert "未完成统计" not in line
-
-
-def test_d_current_holding_explains_why_no_intraday_file_is_required(notices):
-    notices.positions = _e_holdings()
-    body = notices.close_summary()
-    line = next(line for line in body.splitlines() if "④ D盘中兜底" in line)
-    assert "持仓" in line and ("未启动" in line or "不启动" in line)
-    assert "未完成统计" not in line
-
-
-def test_real_d_artifact_keeps_its_buy_and_watch_records_even_when_gate_is_blocked(notices):
-    notices.positions = _e_holdings()
-    notices.d_decision(SIGNAL_DAY, "方案甲停手期，D本日不启动。")
-    notices.artifacts("D", [
-        {"signal_type": "BUY", "ts_code": "600001.SH", "name": "D真实记录"},
-        {"signal_type": "WATCH", "ts_code": "600002.SH", "name": "D观察记录"},
-    ])
-    line = next(line for line in notices.close_summary().splitlines() if "④ D盘中兜底" in line)
-    assert "已计算" in line and "候选1只" in line and "600001.SH" in line
-    assert "BUY记录=1" in line and "WATCH记录=1" in line
-    assert "未启动" not in line
-
-
-@pytest.mark.parametrize("signal_day, with_current_holding", [("20261113", True), (SIGNAL_DAY, False)])
-def test_d_without_dated_evidence_remains_unknown_instead_of_using_current_or_next_day_gate(
-    notices, signal_day, with_current_holding,
-):
-    if with_current_holding:
-        notices.positions = _e_holdings()
-        notices.d_decision(SIGNAL_DAY, "当前日有ACE持仓，D不启动。")
-    for leg in "ACE":
-        notices.artifacts(leg, signal_day=signal_day)
-    # REDUCED是次日开仓判定；缺少该信号日的D记录时不能据此编造历史禁用原因。
-    line = next(line for line in notices.close_summary(signal_day).splitlines() if "④ D盘中兜底" in line)
-    assert "未完成统计" in line or "未知" in line
-    assert "不能据此断言D无候选" in line
-    assert "未启动" not in line and "已有ACE持仓" not in line
-
-
-def test_tomorrow_stop_decision_cannot_explain_today_missing_d_artifact(notices, monkeypatch):
-    decision = notices.root / "data/state/equity_curve_stop_decision.json"
-    decision.parent.mkdir(parents=True, exist_ok=True)
-    decision.write_text(json.dumps({
-        "signal_date": SIGNAL_DAY, "action_date": ACTION_DAY, "allowed": False,
-    }), encoding="utf-8")
-    monkeypatch.setattr(reports, "load_json_config", lambda *_args, **_kwargs: {
-        "equity_curve_stop": {"enabled": True, "decision_path": "data/state/equity_curve_stop_decision.json"},
-    })
-    gate = Mock(side_effect=AssertionError("不能把明日判定套到今日D统计"))
-    monkeypatch.setattr("src.equity_curve_stop.live_gate", gate)
-    line = next(line for line in notices.close_summary().splitlines() if "④ D盘中兜底" in line)
-    assert "未完成统计" in line or "未知" in line
-    assert "不能据此断言D无候选" in line
-    assert "未启动" not in line and "不启动" not in line
-    gate.assert_not_called()
-
-
-def test_unreadable_positions_keeps_other_candidate_statistics_and_d_unknown(notices, monkeypatch):
+def test_unreadable_positions_keeps_candidate_statistics(notices, monkeypatch):
     notices.artifacts("A", [{"candidate_rank": 1, **A_STOCK}])
     monkeypatch.setattr(reports, "load_positions", Mock(side_effect=RuntimeError("TEST_POSITION_READ_ERROR")))
     body = notices.close_summary()
     assert "A主策略：已计算｜候选1只" in body and "北鼎股份" in body
     assert "C强势龙头：已计算｜候选0只" in body
     assert "E策略：已计算｜候选0只" in body
-    line = next(line for line in body.splitlines() if "④ D盘中兜底" in line)
-    assert "未完成统计" in line or "未知" in line
-    assert "不能据此断言D无候选" in line
-    assert "未启动" not in line and "不启动" not in line
+    assert "④ M " in body and "D盘中兜底" not in body

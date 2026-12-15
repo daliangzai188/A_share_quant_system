@@ -15,7 +15,6 @@ scripts.install_windows_runtime_guard
 scripts.live_execution_audit
 scripts.mac_monthly_maintenance_reminder
 scripts.mac_vm_watchdog
-scripts.monitor_strategy_d_intraday
 scripts.open_sync_status
 scripts.qmt_client_guard
 scripts.qmt_win32_login
@@ -70,7 +69,6 @@ src.daemon.scheduler
 src.daemon.sell
 src.daemon.sell_pov
 src.daemon.state
-src.daemon.strategy_d
 src.daemon.takeprofit
 src.daily_report
 src.data_cleaner
@@ -119,17 +117,6 @@ src.runtime_stop_state
 src.secret_config
 src.shadow_candidate_ledger
 src.strategy_c_exit
-src.strategy_d_checkpoint
-src.strategy_d_factor_rules
-src.strategy_d_intraday_ledger
-src.strategy_d_minute_alignment
-src.strategy_d_monitor.checkpoint
-src.strategy_d_monitor.market
-src.strategy_d_monitor.orders
-src.strategy_d_monitor.signals
-src.strategy_d_monitor.support
-src.strategy_d_relay_execution
-src.strategy_d_spec
 src.strategy_e
 src.strategy_equity_ledger
 src.strategy_identity

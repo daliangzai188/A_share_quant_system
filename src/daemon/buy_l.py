@@ -6,7 +6,7 @@
 - 仓位按 src/portfolio_ace_m.py：ACE 停手期 60%、正常期 25%，L 自身停手 ×20/82.5，连亏降仓 ×0.3，
   不超过 99.5% − ACE − M（给 ACE 今日未成交目标留足）；
 - 不买 ACE、M 持有或今日计划买入的股票；ST/上市前5日不买；开盘涨停不买（09:20 按“涨停价−0.01”预挂，开盘涨停不成交）；
-- 卖出：planned_exit_date（买入后下一个交易日）随 A/C/D/E/M 同一收盘平仓链路。
+- 卖出：planned_exit_date（买入后下一个交易日）随 A/C/E/M 同一收盘平仓链路。
 只在 portfolio_framework=ace_m_l 且实盘时执行；现行框架下所有入口直接返回。
 """
 from __future__ import annotations

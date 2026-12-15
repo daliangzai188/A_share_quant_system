@@ -452,12 +452,11 @@ class CombinedEngineLTests(unittest.TestCase):
         engine = make_engine(allowed=True, positions=positions, ac_leg=ac_leg)
         engine.equity_curve_stop_check = lambda _today: SimpleNamespace(
             allowed=True, reason="正常开仓", source="test", halt_valid=False)
-        engine.has_m_plan_today = lambda _today: False
         if framework:
             engine.config["portfolio_framework"] = framework
         return engine
 
-    def test_l_plan_blocks_d_only_in_new_framework(self) -> None:
+    def test_l_plan_never_enables_retired_monitor_in_either_framework(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             save_recent_signal(root / "reports" / "strategy_l" / "l_signals_recent.json",
@@ -466,24 +465,24 @@ class CombinedEngineLTests(unittest.TestCase):
             engine = self._engine()
             engine.project_root = root
             _s, decisions, _o = engine.build_mode1_plan("20260921")
-            self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
-            self.assertTrue(any("M/L" in str(r) for r in decisions["reason"]))
+            self.assertFalse(any("_D_" in a for a in decisions["action"]))
+            self.assertTrue(_o.empty)
             engine = self._engine(framework=None)
             engine.project_root = root
             _s, decisions, _o = engine.build_mode1_plan("20260921")
-            self.assertIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
+            self.assertFalse(any("_D_" in a for a in decisions["action"]))
+            self.assertTrue(_o.empty)
 
-    def test_l_position_does_not_block_ace_but_blocks_d(self) -> None:
+    def test_l_position_does_not_block_ace(self) -> None:
         l_pos = {"strategy_leg": "L", "status": "open", "ts_code": "300001.SZ", "planned_exit_date": "20260921",
                  "shares": 100}
         engine = self._engine(positions=[l_pos], ac_leg="A")
-        engine.has_l_plan_today = lambda _today: False
         _s, decisions, _o = engine.build_mode1_plan("20260921")
         self.assertIn("ALLOW_ABC_BUY_PREVIEW", set(decisions["action"]))
         engine = self._engine(positions=[l_pos])
-        engine.has_l_plan_today = lambda _today: False
         _s, decisions, _o = engine.build_mode1_plan("20260921")
-        self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
+        self.assertFalse(any("_D_" in a for a in decisions["action"]))
+        self.assertTrue(_o.empty)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""ACDE月度最近三年研究执行器；只产出研究建议，不修改正式策略。"""
+"""ACE月度最近三年研究执行器；只产出研究建议，不修改正式策略。"""
 
 from __future__ import annotations
 
@@ -79,10 +79,6 @@ def monthly_paths(config: Mapping[str, Any], cutoff: str) -> dict[str, Path]:
         "strict_daily_source": base / "limit_up_fill_scored_asof.csv",
         "strict_feature_pool": base / "strict_feature_pool.csv",
         "market_sentiment": base / "market_sentiment.csv",
-        "d_event_source": base / "strategy_d_three_year/all_reseal_signal_events.csv",
-        "d_target_ledger": base / "strategy_d_three_year/event_ledger_full_window.csv",
-        "d_target_summary": base / "strategy_d_three_year/event_ledger_summary.json",
-        "d_known_gaps": base / "strategy_d_three_year/known_data_gaps.json",
         "dataset_manifest": base / "dataset_manifest.json",
         "trade_calendar": ROOT / str(config["data"]["trade_calendar"]),
         "raw_daily_dir": ROOT / str(config["data"]["raw_daily_dir"]),
@@ -205,36 +201,6 @@ def data_quality_gate(
             hard_failures.append(f"DERIVED_{name.upper()}")
         derived[name] = audit
 
-    d_ledger = pd.read_csv(
-        paths["d_target_ledger"], dtype={"trade_date": str, "ts_code": str}, low_memory=False
-    )
-    d_ledger["trade_date"] = d_ledger["trade_date"].map(normalize_date)
-    d_ledger["target_key"] = d_ledger["trade_date"] + "|" + d_ledger["ts_code"].astype(str)
-    abnormal = d_ledger[~d_ledger["minute_status"].astype(str).eq("READY_1M_PATH_NO_QUEUE_DEPTH")]
-    gaps_payload = json.loads(paths["d_known_gaps"].read_text(encoding="utf-8"))
-    registered = {
-        str(item.get("target_key", ""))
-        for item in [*gaps_payload.get("gaps", []), *gaps_payload.get("price_mismatches", [])]
-    }
-    abnormal_keys = set(abnormal["target_key"].astype(str))
-    fail_closed = bool(
-        abnormal_keys == registered
-        and not abnormal.empty
-        and abnormal["execution_status"].astype(str).eq("NO_PATH_SIGNAL").all()
-        and pd.to_numeric(abnormal["event_count"], errors="coerce").fillna(-1).eq(0).all()
-    )
-    d_events = pd.read_csv(paths["d_event_source"], dtype={"trade_date": str, "ts_code": str})
-    d_events["trade_date"] = d_events["trade_date"].map(normalize_date)
-    d_passed = bool(
-        d_ledger["target_key"].duplicated().sum() == 0
-        and set(action_dates) == set(d_ledger["trade_date"].unique())
-        and set(action_dates) == set(d_events["trade_date"].unique())
-        and fail_closed
-        and not d_events["event_id"].duplicated().any()
-    )
-    if not d_passed:
-        hard_failures.append("D_FAIL_CLOSED_FULL_WINDOW")
-
     return {
         "schema_version": 2,
         "status": "PASS" if not hard_failures else "FAIL",
@@ -254,14 +220,6 @@ def data_quality_gate(
             "note": "仅用于冻结成交模型的信号日前历史；候选与指标仍只按最近36个月action_date。",
         },
         "derived_audits": derived,
-        "d_audit": {
-            "passed": d_passed,
-            "target_count": int(len(d_ledger)),
-            "event_count": int(len(d_events)),
-            "abnormal_count": int(len(abnormal)),
-            "registered_abnormal_count": int(len(registered)),
-            "fail_closed": fail_closed,
-        },
         "hard_failures": hard_failures,
     }
 
@@ -374,7 +332,7 @@ def _stress_plans(legs: Mapping[str, pd.DataFrame], slippage: float) -> dict[str
             current_exit = float(frame.at[index, "exit_price"])
             entry_reference = float(frame.at[index, "entry_reference_price"])
             exit_reference = float(frame.at[index, "exit_reference_price"])
-            stressed_entry = current_entry if leg == "D" else entry_reference * (1.0 + slippage)
+            stressed_entry = entry_reference * (1.0 + slippage)
             stressed_exit = exit_reference * (1.0 - slippage)
             current_return = float(frame.at[index, "stock_return_before_fees"])
             stressed_return = (
@@ -743,7 +701,7 @@ def _anomaly_review(
         "window_effect_ratio": window_ratio,
         "top3_positive_log_gain_share": top3_share,
         "top5_removed_ratio_vs_baseline": top5_ratio,
-        "explanation": "所有变化均来自冻结候选规则、窗口滚动和A>C>E>D让路账本；命中阈值时仍需用户逐笔审核。",
+        "explanation": "所有变化均来自冻结候选规则、窗口滚动和A>C>E让路账本；命中阈值时仍需用户逐笔审核。",
     }
 
 
@@ -763,7 +721,7 @@ def _metric_row(label: str, metric: Mapping[str, Any]) -> str:
 
 def render_decision_report(result: Mapping[str, Any]) -> str:
     lines = [
-        f"# ACDE {result['cutoff']} 月度研究决策报告",
+        f"# ACE {result['cutoff']} 月度研究决策报告",
         "",
         f"结论：`{result['status']}`。本轮未修改正式策略、实盘BUY开关，也未提交代码。",
         "",
@@ -877,7 +835,7 @@ def run_monthly_research(
         }
         _write_json(output_dir / "pipeline_status.json", result)
         return result
-    pipeline[2].update(status="PASS", reason="原始、复权、as-of与D失败关闭门禁通过")
+    pipeline[2].update(status="PASS", reason="原始数据、复权与as-of门禁通过")
 
     paths = monthly_paths(config, cutoff)
     fingerprint_inputs = {
@@ -918,7 +876,6 @@ def run_monthly_research(
         window=window,
         feature_path=paths["strict_feature_pool"],
         sentiment_path=paths["market_sentiment"],
-        d_event_path=paths["d_event_source"],
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=int(controller["minimum_limit_up_count"]) if controller["hard_gate_enabled"] else 0,
     )
@@ -956,7 +913,7 @@ def run_monthly_research(
     if not baseline_reproduced:
         pipeline[4].update(status="FAIL", reason="基线两次重建不一致")
         raise RuntimeError("当前正式基线无法确定性复现")
-    pipeline[4].update(status="PASS", reason="当前正式ACDE计划与精确现金账本两次一致")
+    pipeline[4].update(status="PASS", reason="当前正式ACE计划与精确现金账本两次一致")
 
     catalog = variant_catalog_payload(
         [*baselines.values(), *(item for leg in FIXED_PRIORITY for item in candidates[leg])]
@@ -1006,8 +963,6 @@ def run_monthly_research(
             plan = build_variant_plan(
                 variant,
                 signal_pool=context["signal_pool"],
-                d_events=context["d_events"],
-                allowed_action_dates=context["allowed_actions"],
                 cutoff=cutoff,
                 outcome_cache=cache,
             )
@@ -1201,7 +1156,6 @@ def run_monthly_research(
         window=old_window,
         feature_path=ROOT / str(config["data"]["strict_feature_pool"]),
         sentiment_path=ROOT / str(config["data"]["market_sentiment"]),
-        d_event_path=ROOT / str(config["data"]["d_event_source"]),
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=0,
     )

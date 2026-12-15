@@ -35,7 +35,6 @@ OUTPUT_DIR = PROJECT_ROOT / "reports" / "first_board_style_research"
 
 INITIAL_CASH = 500_000.0
 POSITION_PCT = 0.8
-ABCD_EQUITY_MULTIPLE = 408.3792
 DEFAULT_ALLOWED_SEGMENTS = {"sh_main", "sz_main", "chi_next", "star", "bj", "other"}
 
 FACTOR_COLUMNS = [
@@ -66,7 +65,7 @@ SORT_RULES = [
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="研究近两年首板风格是否优于 A+B+C+D。")
+    parser = argparse.ArgumentParser(description="研究近两年首板风格收益与回撤。")
     parser.add_argument("--start-date", default="20240612", help="开始日期，默认最近两年窗口。")
     parser.add_argument("--end-date", default="20260611", help="结束日期。")
     parser.add_argument("--min-fill-probability", type=float, default=0.6, help="最低成交概率。")
@@ -276,7 +275,6 @@ def simulate(selected: pd.DataFrame, scenario: str, sort_rule: str) -> tuple[dic
         "executed_trade_count": int(len(trades)),
         "final_equity": float(equity),
         "equity_multiple": float(equity / INITIAL_CASH),
-        "beats_abcd": bool(equity / INITIAL_CASH > ABCD_EQUITY_MULTIPLE),
         "win_rate": float((returns > 0).mean()),
         "avg_account_return": float(returns.mean()),
         "median_account_return": float(returns.median()),
@@ -393,7 +391,7 @@ def build_style_baselines(df: pd.DataFrame, min_trades: int) -> tuple[pd.DataFra
             summary_rows.append(summary)
             trade_frames.append(trades)
     summary = pd.DataFrame(summary_rows).sort_values(
-        ["beats_abcd", "equity_multiple", "max_drawdown"], ascending=[False, False, True]
+        ["equity_multiple", "max_drawdown"], ascending=[False, True]
     )
     trades = pd.concat(trade_frames, ignore_index=True) if trade_frames else pd.DataFrame()
     return summary, trades
@@ -449,7 +447,7 @@ def run_search(df: pd.DataFrame, min_trades: int, top_single: int, top_pair: int
         return pd.DataFrame(), pd.DataFrame()
 
     summary = pd.DataFrame([item[0] for item in scored]).sort_values(
-        ["beats_abcd", "equity_multiple", "max_drawdown"], ascending=[False, False, True]
+        ["equity_multiple", "max_drawdown"], ascending=[False, True]
     ).reset_index(drop=True)
     top_keys = set(summary.head(50)[["scenario", "sort_rule"]].apply(tuple, axis=1))
     trades = pd.concat(
@@ -492,7 +490,6 @@ def main() -> None:
 
     print("近两年首板风格研究完成")
     print(f"窗口: {args.start_date}-{args.end_date}")
-    print(f"A+B+C+D 对照倍数: {ABCD_EQUITY_MULTIPLE:.4f}")
     print("\n数据体检:")
     print(audit.to_string(index=False))
     print("\n风格基准 TOP:")
@@ -512,7 +509,6 @@ def main() -> None:
                     "max_drawdown",
                     "profit_loss_ratio",
                     "max_consecutive_losses",
-                    "beats_abcd",
                 ]
             ].head(10).to_string(index=False)
         )
@@ -533,7 +529,6 @@ def main() -> None:
                     "max_drawdown",
                     "profit_loss_ratio",
                     "max_consecutive_losses",
-                    "beats_abcd",
                 ]
             ].head(20).to_string(index=False)
         )

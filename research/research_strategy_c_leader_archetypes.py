@@ -6,7 +6,7 @@
 2. 主搜索只枚举至少包含一个强势环境因子和一个龙头地位因子的AND组合；
    同时单列“现有C核心+1～2个确认因子”的保守精修，二者不可混称。
 3. 完全复现正式C的筛选、排序、风险过滤、顺位递补、T+1买入和固定收盘退出。
-4. 先验证C独立单账户复利，再按D>A>E>C只替换C执行完整组合回放。
+4. 先验证C独立单账户复利，再按A>C>E只替换C执行完整组合回放。
 5. 默认只生成研究报告；本脚本没有--apply，也不写实盘配置。
 """
 
@@ -34,35 +34,21 @@ if str(ROOT) not in sys.path:
 
 from research import validate_other_live_strategies_strict as strict  # noqa: E402
 from src.fixed_rule_execution import trade_return_details  # noqa: E402
-from research.optimize_strategy_d_factor_union import (  # noqa: E402
-    build_incumbent_and_other_legs,
-    load_events as load_d_events,
-    natural_window_start,
-)
 from src.ac_rules import (  # noqa: E402
     condition_strategy_config,
     reject_strategy_risk_mask,
 )
 from src.mechanical_compound import mechanical_compound  # noqa: E402
 from src.paper_candidate_generator import PaperCandidateGenerator  # noqa: E402
-from src.strategy_d_factor_rules import (  # noqa: E402
-    add_factor_values as add_d_factor_values,
-    load_factor_release as load_d_factor_release,
-)
 from src.strict_asof import STRICT_DISCOVERY, assert_selection_columns_strict  # noqa: E402
 
 
 LOGGER = logging.getLogger("research_strategy_c_leader_archetypes")
 STRATEGY_CONFIG = ROOT / "config/strategy_config.json"
-D_EVENT_PATH = ROOT / "reports/strategy_d_reseal_combinations/all_reseal_signal_events.csv"
-D_RELEASE_PATH = ROOT / "config/strategy_d_factor_release.json"
 CURRENT_START = "20240630"
 CURRENT_END = "20260630"
 CURRENT_C_TRADES = 35
 CURRENT_C_MULTIPLE = 3.1108307989904436
-CURRENT_ACDE_TRADES = 129
-CURRENT_ACDE_MULTIPLE = 486.3661434308374
-CURRENT_ACDE_LEGS = {"A": 47, "C": 21, "D": 17, "E": 44}
 TOLERANCE = 1e-12
 MISSING = "MISSING"
 
@@ -190,6 +176,15 @@ RANK_RULES: tuple[dict[str, Any], ...] = (
         "ascending": (True, True, False),
     },
 )
+
+
+def natural_window_start(end: str, years: int) -> str:
+    value = dt.datetime.strptime(str(end), "%Y%m%d").date()
+    try:
+        start = value.replace(year=value.year - int(years))
+    except ValueError:
+        start = value.replace(year=value.year - int(years), day=28)
+    return start.strftime("%Y%m%d")
 
 
 def date_text(series: pd.Series) -> pd.Series:
@@ -490,7 +485,7 @@ def fast_metrics(selected: pd.DataFrame, start: str) -> dict[str, Any]:
 
 
 def standalone_metrics(outcomes: pd.DataFrame, start: str, end: str) -> tuple[pd.DataFrame, dict[str, Any]]:
-    maps = {leg: {} for leg in ("D", "A", "E", "C")}
+    maps = {leg: {} for leg in ("A", "C", "E")}
     maps["C"] = strict.candidate_map(outcomes)
     with strict_window(start, end):
         detail = strict.replay(maps, {"C"})
@@ -501,14 +496,13 @@ def standalone_metrics(outcomes: pd.DataFrame, start: str, end: str) -> tuple[pd
 
 
 def portfolio_metrics(
-    d: pd.DataFrame,
     a: pd.DataFrame,
     e: pd.DataFrame,
     c: pd.DataFrame,
     start: str,
     end: str,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
-    frames = {"D": d, "A": a, "E": e, "C": c}
+    frames = {"A": a, "C": c, "E": e}
     maps = {leg: strict.candidate_map(frame) for leg, frame in frames.items()}
     with strict_window(start, end):
         detail = strict.replay(maps, set(frames))
@@ -672,24 +666,23 @@ def candidate_signature(selected: pd.DataFrame, hold_days: int) -> str:
 
 def evaluate_candidate(
     selected: pd.DataFrame,
-    incumbent_d: pd.DataFrame,
     other_legs: Mapping[str, pd.DataFrame],
     start: str,
     end: str,
 ) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
     outcomes = outcome_frame(selected)
     c_detail, c_metrics = standalone_metrics(outcomes, start, end)
-    acde_detail, acde_metrics = portfolio_metrics(
-        incumbent_d, other_legs["A"], other_legs["E"], outcomes, start, end
+    ace_detail, ace_metrics = portfolio_metrics(
+        other_legs["A"], other_legs["E"], outcomes, start, end
     )
-    return {"c": c_metrics, "acde": acde_metrics}, c_detail, acde_detail
+    return {"c": c_metrics, "ace": ace_metrics}, c_detail, ace_detail
 
 
 def evaluate_exact_candidates(
     pool: pd.DataFrame,
     profiles: pd.DataFrame,
     conditions_by_id: Mapping[str, Mapping[str, str]],
-    incumbent_d: pd.DataFrame,
+    baseline_multiple: float,
     other_legs: Mapping[str, pd.DataFrame],
     start: str,
     end: str,
@@ -701,7 +694,7 @@ def evaluate_exact_candidates(
     seen: set[str] = set()
     current_rule = RANK_RULES[0]
 
-    # 全量语义组合先使用正式C当前排序；只有C独立复利过门者才进入ACDE回放。
+    # 全量语义组合先使用正式C当前排序；只有C独立复利过门者才进入ACE回放。
     ordered = profiles.sort_values(
         ["equity_multiple", "max_drawdown", "trade_count"],
         ascending=[False, False, False],
@@ -715,8 +708,8 @@ def evaluate_exact_candidates(
         if signature in seen:
             continue
         seen.add(signature)
-        metrics, c_detail, acde_detail = evaluate_candidate(
-            selected, incumbent_d, other_legs, start, end
+        metrics, c_detail, ace_detail = evaluate_candidate(
+            selected, other_legs, start, end
         )
         key = f"{item.profile_id}|{current_rule['id']}|H3"
         row = {
@@ -728,14 +721,14 @@ def evaluate_exact_candidates(
             "hold_days": 3,
             "selection_signature": signature,
             **{f"c_{name}": value for name, value in metrics["c"].items() if name != "leg_counts"},
-            **{f"acde_{name}": value for name, value in metrics["acde"].items() if name != "leg_counts"},
-            "acde_leg_counts": json.dumps(metrics["acde"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
+            **{f"ace_{name}": value for name, value in metrics["ace"].items() if name != "leg_counts"},
+            "ace_leg_counts": json.dumps(metrics["ace"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
         }
         row["c_gate"] = float(metrics["c"]["equity_multiple"]) > CURRENT_C_MULTIPLE + TOLERANCE
-        row["acde_gate"] = float(metrics["acde"]["equity_multiple"]) > CURRENT_ACDE_MULTIPLE + TOLERANCE
-        row["dual_gate"] = bool(row["c_gate"] and row["acde_gate"])
+        row["ace_gate"] = float(metrics["ace"]["equity_multiple"]) > baseline_multiple + TOLERANCE
+        row["dual_gate"] = bool(row["c_gate"] and row["ace_gate"])
         rows.append(row)
-        artifacts[key] = {"selected": selected, "c_detail": c_detail, "acde_detail": acde_detail, "profiles": [conditions]}
+        artifacts[key] = {"selected": selected, "c_detail": c_detail, "ace_detail": ace_detail, "profiles": [conditions]}
         if len(rows) % 100 == 0:
             LOGGER.info("C单组合严格复核：%d条", len(rows))
 
@@ -754,8 +747,8 @@ def evaluate_exact_candidates(
             if signature in seen:
                 continue
             seen.add(signature)
-            metrics, c_detail, acde_detail = evaluate_candidate(
-                selected, incumbent_d, other_legs, start, end
+            metrics, c_detail, ace_detail = evaluate_candidate(
+                selected, other_legs, start, end
             )
             key = f"{identifier}|{rule['id']}|H3"
             row = {
@@ -767,14 +760,14 @@ def evaluate_exact_candidates(
                 "hold_days": 3,
                 "selection_signature": signature,
                 **{f"c_{name}": value for name, value in metrics["c"].items() if name != "leg_counts"},
-                **{f"acde_{name}": value for name, value in metrics["acde"].items() if name != "leg_counts"},
-                "acde_leg_counts": json.dumps(metrics["acde"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
+                **{f"ace_{name}": value for name, value in metrics["ace"].items() if name != "leg_counts"},
+                "ace_leg_counts": json.dumps(metrics["ace"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
             }
             row["c_gate"] = float(metrics["c"]["equity_multiple"]) > CURRENT_C_MULTIPLE + TOLERANCE
-            row["acde_gate"] = float(metrics["acde"]["equity_multiple"]) > CURRENT_ACDE_MULTIPLE + TOLERANCE
-            row["dual_gate"] = bool(row["c_gate"] and row["acde_gate"])
+            row["ace_gate"] = float(metrics["ace"]["equity_multiple"]) > baseline_multiple + TOLERANCE
+            row["dual_gate"] = bool(row["c_gate"] and row["ace_gate"])
             rows.append(row)
-            artifacts[key] = {"selected": selected, "c_detail": c_detail, "acde_detail": acde_detail, "profiles": [conditions]}
+            artifacts[key] = {"selected": selected, "c_detail": c_detail, "ace_detail": ace_detail, "profiles": [conditions]}
     return pd.DataFrame(rows), artifacts
 
 
@@ -782,7 +775,7 @@ def evaluate_small_unions(
     pool: pd.DataFrame,
     exact: pd.DataFrame,
     artifacts: dict[str, dict[str, Any]],
-    incumbent_d: pd.DataFrame,
+    baseline_multiple: float,
     other_legs: Mapping[str, pd.DataFrame],
     start: str,
     end: str,
@@ -792,7 +785,7 @@ def evaluate_small_unions(
         return pd.DataFrame(), {}
     singles = exact[
         exact["candidate_type"].eq("single_profile") & exact["c_gate"]
-    ].sort_values(["acde_equity_multiple", "c_equity_multiple"], ascending=False)
+    ].sort_values(["ace_equity_multiple", "c_equity_multiple"], ascending=False)
     unique: list[tuple[str, Mapping[str, str]]] = []
     seen_profiles: set[str] = set()
     for row in singles.itertuples(index=False):
@@ -817,8 +810,8 @@ def evaluate_small_unions(
         if signature in signatures:
             continue
         signatures.add(signature)
-        metrics, c_detail, acde_detail = evaluate_candidate(
-            selected, incumbent_d, other_legs, start, end
+        metrics, c_detail, ace_detail = evaluate_candidate(
+            selected, other_legs, start, end
         )
         key = f"UNION2:{'+'.join(ids)}|{RANK_RULES[0]['id']}|H3"
         row = {
@@ -830,14 +823,14 @@ def evaluate_small_unions(
             "hold_days": 3,
             "selection_signature": signature,
             **{f"c_{name}": value for name, value in metrics["c"].items() if name != "leg_counts"},
-            **{f"acde_{name}": value for name, value in metrics["acde"].items() if name != "leg_counts"},
-            "acde_leg_counts": json.dumps(metrics["acde"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
+            **{f"ace_{name}": value for name, value in metrics["ace"].items() if name != "leg_counts"},
+            "ace_leg_counts": json.dumps(metrics["ace"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
         }
         row["c_gate"] = float(metrics["c"]["equity_multiple"]) > CURRENT_C_MULTIPLE + TOLERANCE
-        row["acde_gate"] = float(metrics["acde"]["equity_multiple"]) > CURRENT_ACDE_MULTIPLE + TOLERANCE
-        row["dual_gate"] = bool(row["c_gate"] and row["acde_gate"])
+        row["ace_gate"] = float(metrics["ace"]["equity_multiple"]) > baseline_multiple + TOLERANCE
+        row["dual_gate"] = bool(row["c_gate"] and row["ace_gate"])
         rows.append(row)
-        union_artifacts[key] = {"selected": selected, "c_detail": c_detail, "acde_detail": acde_detail, "profiles": profiles}
+        union_artifacts[key] = {"selected": selected, "c_detail": c_detail, "ace_detail": ace_detail, "profiles": profiles}
     return pd.DataFrame(rows), union_artifacts
 
 
@@ -845,7 +838,7 @@ def evaluate_exit_variants(
     pool_without_outcomes: pd.DataFrame,
     exact: pd.DataFrame,
     artifacts: dict[str, dict[str, Any]],
-    incumbent_d: pd.DataFrame,
+    baseline_multiple: float,
     other_legs: Mapping[str, pd.DataFrame],
     start: str,
     end: str,
@@ -854,7 +847,7 @@ def evaluate_exit_variants(
     if exact.empty:
         return pd.DataFrame(), {}
     leaders = exact[exact["c_gate"]].sort_values(
-        ["acde_equity_multiple", "c_equity_multiple"], ascending=False
+        ["ace_equity_multiple", "c_equity_multiple"], ascending=False
     ).head(top_exit_candidates)
     rows: list[dict[str, Any]] = []
     exit_artifacts: dict[str, dict[str, Any]] = {}
@@ -873,8 +866,8 @@ def evaluate_exit_variants(
             if signature in seen:
                 continue
             seen.add(signature)
-            metrics, c_detail, acde_detail = evaluate_candidate(
-                selected, incumbent_d, other_legs, start, end
+            metrics, c_detail, ace_detail = evaluate_candidate(
+                selected, other_legs, start, end
             )
             key = f"{row.profile_ids}|{row.rank_rule}|H{hold_days}"
             result = {
@@ -886,43 +879,39 @@ def evaluate_exit_variants(
                 "hold_days": hold_days,
                 "selection_signature": signature,
                 **{f"c_{name}": value for name, value in metrics["c"].items() if name != "leg_counts"},
-                **{f"acde_{name}": value for name, value in metrics["acde"].items() if name != "leg_counts"},
-                "acde_leg_counts": json.dumps(metrics["acde"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
+                **{f"ace_{name}": value for name, value in metrics["ace"].items() if name != "leg_counts"},
+                "ace_leg_counts": json.dumps(metrics["ace"].get("leg_counts", {}), ensure_ascii=False, sort_keys=True),
             }
             result["c_gate"] = float(metrics["c"]["equity_multiple"]) > CURRENT_C_MULTIPLE + TOLERANCE
-            result["acde_gate"] = float(metrics["acde"]["equity_multiple"]) > CURRENT_ACDE_MULTIPLE + TOLERANCE
-            result["dual_gate"] = bool(result["c_gate"] and result["acde_gate"])
+            result["ace_gate"] = float(metrics["ace"]["equity_multiple"]) > baseline_multiple + TOLERANCE
+            result["dual_gate"] = bool(result["c_gate"] and result["ace_gate"])
             rows.append(result)
-            exit_artifacts[key] = {"selected": selected, "c_detail": c_detail, "acde_detail": acde_detail, "profiles": profiles}
+            exit_artifacts[key] = {"selected": selected, "c_detail": c_detail, "ace_detail": ace_detail, "profiles": profiles}
     return pd.DataFrame(rows), exit_artifacts
 
 
 def anchor_metrics(
-    incumbent_d: pd.DataFrame,
     other_legs: Mapping[str, pd.DataFrame],
     start: str,
     end: str,
 ) -> tuple[dict[str, Any], dict[str, Any], pd.DataFrame, pd.DataFrame]:
     c_detail, c_metrics = standalone_metrics(other_legs["C"], start, end)
-    acde_detail, acde_metrics = portfolio_metrics(
-        incumbent_d, other_legs["A"], other_legs["E"], other_legs["C"], start, end
+    ace_detail, ace_metrics = portfolio_metrics(
+        other_legs["A"], other_legs["E"], other_legs["C"], start, end
     )
     if start == CURRENT_START and end == CURRENT_END:
-        actual_legs = {leg: int(acde_metrics.get("leg_counts", {}).get(leg, 0)) for leg in CURRENT_ACDE_LEGS}
         failures = []
         if int(c_metrics["trade_count"]) != CURRENT_C_TRADES:
             failures.append(f"C笔数={c_metrics['trade_count']}")
         if abs(float(c_metrics["equity_multiple"]) - CURRENT_C_MULTIPLE) > TOLERANCE:
             failures.append(f"C复利={c_metrics['equity_multiple']}")
-        if int(acde_metrics["trade_count"]) != CURRENT_ACDE_TRADES:
-            failures.append(f"ACDE笔数={acde_metrics['trade_count']}")
-        if abs(float(acde_metrics["equity_multiple"]) - CURRENT_ACDE_MULTIPLE) > TOLERANCE:
-            failures.append(f"ACDE复利={acde_metrics['equity_multiple']}")
-        if actual_legs != CURRENT_ACDE_LEGS:
-            failures.append(f"腿分布={actual_legs}")
+        with strict_window(start, end):
+            strict.assert_replay_identity(
+                strict.replay_by_action_date(dict(other_legs)), ace_detail
+            )
         if failures:
-            raise RuntimeError("当前正式C/ACDE锚点漂移，拒绝研究：" + "；".join(failures))
-    return c_metrics, acde_metrics, c_detail, acde_detail
+            raise RuntimeError("当前正式C/ACE锚点漂移，拒绝研究：" + "；".join(failures))
+    return c_metrics, ace_metrics, c_detail, ace_detail
 
 
 def current_semantics_identity(
@@ -971,7 +960,7 @@ def six_month_segments(start: str, end: str) -> list[tuple[str, str]]:
 
 def render_report(summary: Mapping[str, Any]) -> str:
     incumbent_c = summary["incumbent"]["c"]
-    incumbent_acde = summary["incumbent"]["acde"]
+    incumbent_ace = summary["incumbent"]["ace"]
     best = summary.get("best_candidate")
     near = summary.get("best_near_miss")
     lines = [
@@ -984,18 +973,18 @@ def render_report(summary: Mapping[str, Any]) -> str:
         lines.extend([
             f"找到双复利通过候选：{best['candidate_id']}",
             f"C复利：{incumbent_c['equity_multiple']:.10f}倍 → {best['c_equity_multiple']:.10f}倍",
-            f"ACDE复利：{incumbent_acde['equity_multiple']:.10f}倍 → {best['acde_equity_multiple']:.10f}倍",
+            f"ACE复利：{incumbent_ace['equity_multiple']:.10f}倍 → {best['ace_equity_multiple']:.10f}倍",
             "本脚本只做研究，尚未修改正式C。",
         ])
     else:
         lines.extend([
-            "没有候选同时提高C独立复利和ACDE总复利。",
+            "没有候选同时提高C独立复利和ACE总复利。",
             "正式C保持不变。",
         ])
         if near:
             lines.extend([
                 f"最接近候选：{near['candidate_id']}",
-                f"C复利：{near['c_equity_multiple']:.10f}倍；ACDE复利：{near['acde_equity_multiple']:.10f}倍。",
+                f"C复利：{near['c_equity_multiple']:.10f}倍；ACE复利：{near['ace_equity_multiple']:.10f}倍。",
             ])
     lines.extend([
         "",
@@ -1004,14 +993,14 @@ def render_report(summary: Mapping[str, Any]) -> str:
         f"决策窗口：{summary['window']['start']}～{summary['window']['end']}",
         f"更早6个月旁证：{summary['prior_validation']['start']}～{summary['prior_validation']['end']}（不参与选优）",
         f"发布后前向旁证：{summary['forward_validation']['start']}～{summary['forward_validation']['available_through']}（数据可用范围，不参与选优）",
-        "严格as-of、82.5%仓位、费用、滑点、涨跌停、T+1及D>A>E>C顺序不变。",
+        "严格as-of、82.5%仓位、费用、滑点、涨跌停、T+1及A>C>E顺序不变。",
         "研究分两族：纯强势环境×明确龙头；以及固定现有C核心后增加1～2个确认因子的保守精修。",
         "两族分别标记，不把现有C精修冒充为显式龙头条件。",
         "",
         "二、当前正式锚点",
         "",
         f"C：{incumbent_c['trade_count']}笔，胜率{incumbent_c['win_rate']:.2%}，平均{incumbent_c['avg_account_return']:.2%}，复利{incumbent_c['equity_multiple']:.10f}倍，最大回撤{incumbent_c['max_drawdown']:.2%}。",
-        f"ACDE：{incumbent_acde['trade_count']}笔，复利{incumbent_acde['equity_multiple']:.10f}倍，最大回撤{incumbent_acde['max_drawdown']:.2%}。",
+        f"ACE：{incumbent_ace['trade_count']}笔，复利{incumbent_ace['equity_multiple']:.10f}倍，最大回撤{incumbent_ace['max_drawdown']:.2%}。",
         f"正式C语义重建一致性：{json.dumps(summary['formal_c_identity'], ensure_ascii=False, sort_keys=True)}",
         "",
         "三、搜索范围",
@@ -1020,7 +1009,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
         f"实际观察取值组合：{summary['search_audit']['observed_value_group_count']:,}条。",
         f"满足最低{summary['parameters']['min_trades']}笔：{summary['search_audit']['support_passed_profile_count']:,}条。",
         f"当前C核心精修（最低{summary['parameters']['min_refinement_trades']}笔）：{summary['search_audit']['current_refinement_support_passed_count']:,}条。",
-        f"完成严格C/ACDE复核候选：{summary['search_audit']['exact_candidate_count']:,}条。",
+        f"完成严格C/ACE复核候选：{summary['search_audit']['exact_candidate_count']:,}条。",
         f"完成两分支小并集：{summary['search_audit']['small_union_count']:,}条。",
         f"完成持有期精修：{summary['search_audit']['exit_variant_count']:,}条。",
         f"双复利同时通过：{summary['search_audit']['dual_gate_count']:,}条。",
@@ -1036,7 +1025,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
             f"条件：{best['conditions_json']}",
             f"排序：{best['rank_rule']}；持有参数：H{best['hold_days']}",
             f"C：{best['c_trade_count']}笔，胜率{best['c_win_rate']:.2%}，平均{best['c_avg_account_return']:.2%}，中位数{best['c_median_account_return']:.2%}，复利{best['c_equity_multiple']:.10f}倍，最大回撤{best['c_max_drawdown']:.2%}。",
-            f"ACDE：{best['acde_trade_count']}笔，胜率{best['acde_win_rate']:.2%}，平均{best['acde_avg_account_return']:.2%}，复利{best['acde_equity_multiple']:.10f}倍，最大回撤{best['acde_max_drawdown']:.2%}。",
+            f"ACE：{best['ace_trade_count']}笔，胜率{best['ace_win_rate']:.2%}，平均{best['ace_avg_account_return']:.2%}，复利{best['ace_equity_multiple']:.10f}倍，最大回撤{best['ace_max_drawdown']:.2%}。",
             f"最佳候选分支审计：{json.dumps(summary['best_branch_audit'], ensure_ascii=False, sort_keys=True)}",
             f"更早6个月C旁证：{json.dumps(summary['prior_validation']['metrics'], ensure_ascii=False, sort_keys=True)}",
             f"发布后前向C旁证：{json.dumps(summary['forward_validation'], ensure_ascii=False, sort_keys=True)}",
@@ -1050,7 +1039,7 @@ def render_report(summary: Mapping[str, Any]) -> str:
         "2. 更早6个月只披露，不参与候选选择；未来6个月才是发布后的前向账本。",
         "3. 小并集最多两条可解释分支，不允许把所有历史达标条件无差别OR。",
         "4. 本次12个双门通过项全部是“现有C精修+显式龙头”两分支并集；纯强势×明确龙头没有单独通过。",
-        "5. 最佳两条分支单独替换C时均未提高ACDE，合并后的提升来自占仓路径交互，过拟合风险高于单条规则。",
+        "5. 最佳两条分支单独替换C时均未提高ACE，合并后的提升来自占仓路径交互，过拟合风险高于单条规则。",
         "6. 更早6个月只有5笔且复利略低于1倍，不能把两年窗口内的大幅提升当成已经样本外成立。",
         "7. 发布后前向账本当前只有1笔实际执行，虽为正收益但完全不足以证明稳定。",
         "8. 机械复利仅用于同口径相对比较，不代表未来收益或大资金容量。",
@@ -1111,15 +1100,11 @@ def main() -> int:
     # 不改变任何交易日期、占仓或收益逻辑。正式锚点复现会验证这一点。
     strict.baseline_dates = cached_baseline_dates
 
-    LOGGER.info("构建当前正式D/A/E/C锚点：%s~%s", start, end)
-    d_events, d_event_audit = load_d_events(D_EVENT_PATH, start, end)
-    d_factorized = add_d_factor_values(d_events)
-    d_release = load_d_factor_release(D_RELEASE_PATH)
-    incumbent_d, other_legs, strict_source_audit = build_incumbent_and_other_legs(
-        d_release, d_factorized, start, end
-    )
-    incumbent_c, incumbent_acde, incumbent_c_detail, incumbent_acde_detail = anchor_metrics(
-        incumbent_d, other_legs, start, end
+    LOGGER.info("构建当前正式A/C/E锚点：%s~%s", start, end)
+    with strict_window(start, end):
+        other_legs, strict_source_audit = strict.build_ace_legs()
+    incumbent_c, incumbent_ace, incumbent_c_detail, incumbent_ace_detail = anchor_metrics(
+        other_legs, start, end
     )
 
     LOGGER.info("构建C强势龙头母池并计算T+3执行结果")
@@ -1147,14 +1132,14 @@ def main() -> int:
         ascending=[False, False, False],
     ).reset_index(drop=True)
 
-    LOGGER.info("严格复核C独立复利过门候选并逐腿替换ACDE")
+    LOGGER.info("严格复核C独立复利过门候选并逐腿替换ACE")
     exact, artifacts = evaluate_exact_candidates(
-        mother, profile_search, conditions_by_id, incumbent_d, other_legs,
+        mother, profile_search, conditions_by_id, float(incumbent_ace["equity_multiple"]), other_legs,
         start, end, RANK_RULES, int(args.top_rank_refine),
     )
     LOGGER.info("搜索最多两条互补C子风格的小并集")
     unions, union_artifacts = evaluate_small_unions(
-        mother, exact, artifacts, incumbent_d, other_legs, start, end,
+        mother, exact, artifacts, float(incumbent_ace["equity_multiple"]), other_legs, start, end,
         int(args.top_union_profiles),
     )
     artifacts.update(union_artifacts)
@@ -1162,7 +1147,7 @@ def main() -> int:
 
     LOGGER.info("对最强候选测试T+2/T+4固定收盘退出")
     exits, exit_artifacts = evaluate_exit_variants(
-        mother_without_outcomes, combined, artifacts, incumbent_d, other_legs,
+        mother_without_outcomes, combined, artifacts, float(incumbent_ace["equity_multiple"]), other_legs,
         start, end, int(args.top_exit_candidates),
     )
     artifacts.update(exit_artifacts)
@@ -1176,7 +1161,7 @@ def main() -> int:
             )
         )
         all_candidates = all_candidates.sort_values(
-            ["dual_gate", "acde_equity_multiple", "c_equity_multiple", "c_max_drawdown"],
+            ["dual_gate", "ace_equity_multiple", "c_equity_multiple", "c_max_drawdown"],
             ascending=[False, False, False, False],
         ).reset_index(drop=True)
     passing = all_candidates[all_candidates["dual_gate"]].copy() if not all_candidates.empty else pd.DataFrame()
@@ -1184,7 +1169,7 @@ def main() -> int:
     near_pool = all_candidates[all_candidates["c_gate"]].copy() if not all_candidates.empty else pd.DataFrame()
     near_row = (
         near_pool.sort_values(
-            ["acde_equity_multiple", "c_equity_multiple"], ascending=False
+            ["ace_equity_multiple", "c_equity_multiple"], ascending=False
         ).iloc[0].to_dict()
         if not near_pool.empty else None
     )
@@ -1196,7 +1181,7 @@ def main() -> int:
     profile_search.to_csv(output_dir / "semantic_profile_search.csv", index=False, encoding="utf-8-sig")
     all_candidates.to_csv(output_dir / "strict_candidate_comparison.csv", index=False, encoding="utf-8-sig")
     incumbent_c_detail.to_csv(output_dir / "incumbent_c_detail.csv", index=False, encoding="utf-8-sig")
-    incumbent_acde_detail.to_csv(output_dir / "incumbent_acde_detail.csv", index=False, encoding="utf-8-sig")
+    incumbent_ace_detail.to_csv(output_dir / "incumbent_ace_detail.csv", index=False, encoding="utf-8-sig")
 
     prior_metrics: dict[str, Any] = {}
     forward_validation: dict[str, Any] = {
@@ -1261,7 +1246,7 @@ def main() -> int:
         output_dir.mkdir(parents=True, exist_ok=True)
         best_artifact["selected"].to_csv(output_dir / "best_candidate_picks.csv", index=False, encoding="utf-8-sig")
         best_artifact["c_detail"].to_csv(output_dir / "best_candidate_c_detail.csv", index=False, encoding="utf-8-sig")
-        best_artifact["acde_detail"].to_csv(output_dir / "best_candidate_acde_detail.csv", index=False, encoding="utf-8-sig")
+        best_artifact["ace_detail"].to_csv(output_dir / "best_candidate_ace_detail.csv", index=False, encoding="utf-8-sig")
 
         best_profile_ids = str(best_row["profile_ids"]).split(";")
         branch_rows: list[dict[str, Any]] = []
@@ -1285,7 +1270,7 @@ def main() -> int:
                 "individual_c_win_rate": float(exact_metrics.get("c_win_rate", 0.0)),
                 "individual_c_avg_account_return": float(exact_metrics.get("c_avg_account_return", 0.0)),
                 "individual_c_equity_multiple": float(exact_metrics.get("c_equity_multiple", 1.0)),
-                "individual_acde_equity_multiple": float(exact_metrics.get("acde_equity_multiple", 1.0)),
+                "individual_ace_equity_multiple": float(exact_metrics.get("ace_equity_multiple", 1.0)),
                 "individual_dual_gate": bool(exact_metrics.get("dual_gate", False)),
             })
         overlap = set.intersection(*branch_dates) if branch_dates else set()
@@ -1321,10 +1306,9 @@ def main() -> int:
             "top_exit_candidates": int(args.top_exit_candidates),
         },
         "strict_source_audit_passed": bool(strict_source_audit.get("passed")),
-        "d_event_audit": d_event_audit,
         "mother_pool_audit": mother_audit,
         "formal_c_identity": identity,
-        "incumbent": {"c": incumbent_c, "acde": incumbent_acde},
+        "incumbent": {"c": incumbent_c, "ace": incumbent_ace},
         "search_audit": search_audit,
         "best_candidate": best_row,
         "best_near_miss": near_row,
@@ -1343,7 +1327,7 @@ def main() -> int:
             "候选在同一24个月内发现，存在多重比较和过拟合风险。",
             "更早6个月只做旁证，不影响24个月决策。",
             "纯强势环境×明确龙头候选没有通过双复利闸门。",
-            "最佳并集的两条分支单独替换C均未提高ACDE，提升依赖组合占仓路径交互。",
+            "最佳并集的两条分支单独替换C均未提高ACE，提升依赖组合占仓路径交互。",
             "更早6个月只有5笔且复利略低于1倍，旁证不支持宣称策略已经样本外稳定。",
             "发布后前向数据当前只覆盖到可靠候选母表的最新日期，实际执行样本仍极少。",
             "未来6个月才是真正前向样本外。",

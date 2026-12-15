@@ -1,6 +1,6 @@
 """情绪周期 × 策略收益 研究脚本。
 
-目的：把每笔历史成交，按"入场当天的市场情绪阶段"分桶，统计 A/B/C、D、E2 三策略
+目的：把每笔历史成交，按"入场当天的市场情绪阶段"分桶，统计 A/B/C、E2 两组策略
 在不同情绪阶段下的胜率与平均收益，用数据回答"哪个阶段该重仓、哪个阶段该空仓"。
 
 情绪阶段（regime）定义：
@@ -12,7 +12,7 @@
 - 每日情绪：data/raw/limit_list/*.csv（limit=='U' 计数 + limit_times 最大值），全历史
 - 各策略逐笔：见 STRATEGY_CONFIGS
 
-注意：这是研究/统计脚本，只读不下单。结论需结合样本量看（D/E2 样本较小）。
+注意：这是研究/统计脚本，只读不下单。结论需结合样本量看（E2 样本较小）。
 """
 from __future__ import annotations
 
@@ -35,13 +35,8 @@ STRATEGY_CONFIGS = [
         "signal_date", "account_return", True,
     ),
     (
-        "D",
-        "reports/strategy_d/d_trades.csv",
-        "signal_date", "net_return", False,
-    ),
-    (
         "E2",
-        "reports/strategy_expansion/abcd_expansion_selected_e2_trades.csv",
+        "reports/strategy_expansion/abc_expansion_selected_e2_trades.csv",
         "trade_date", "net_return", False,
     ),
 ]
@@ -198,7 +193,7 @@ def main() -> None:
         out_df.to_csv(out_path, index=False, encoding="utf-8-sig")
         print(f"\n✅ 明细已保存：{out_path}")
 
-    print("\n提示：D/E2 样本量小，结论参考性弱；A+B+C 样本较多更可信。"
+    print("\n提示：E2 样本量小，结论参考性弱；A+B+C 样本较多更可信。"
           "重仓/空仓决策务必再做样本外验证，避免过拟合。")
 
 

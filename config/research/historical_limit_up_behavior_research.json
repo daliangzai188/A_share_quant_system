@@ -9,8 +9,7 @@
   "priority": [
     "A",
     "C",
-    "E",
-    "D"
+    "E"
   ],
   "minimum_plan_retention": 0.85,
   "data": {
@@ -21,7 +20,6 @@
     "strategy_config": "config/strategy_config.json",
     "strategy_e_config": "config/strategy_e_r1_scenarios.json",
     "baseline_plan_dir": "reports/current_portfolio_alignment/acde_c_third_branch_t2_22695_20260902_v16",
-    "aligned_d_plan": "reports/entry_alignment_fix_20260902/aligned_d_plans.csv",
     "aligned_baseline_summary": "reports/entry_alignment_fix_20260902/summary.json"
   },
   "output_dir": "reports/historical_limit_up_behavior/20260831",

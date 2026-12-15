@@ -44,7 +44,7 @@ class ReleaseOosMonitorTest(unittest.TestCase):
             },
             "actual_metrics": {"avg_return": 0.005, "max_drawdown": -0.01},
             "by_leg_metrics": [
-                {"segment": "策略D", "sample_count": 1, "avg_return": -0.01},
+                {"segment": "策略A", "sample_count": 1, "avg_return": -0.01},
                 {"segment": "策略E", "sample_count": 2, "avg_return": 0.02},
             ],
             "priority_pair_metrics": [],
@@ -76,6 +76,8 @@ class ReleaseOosMonitorTest(unittest.TestCase):
         self.assertIn("如果你无法访问项目文件，先要求我上传", prompt)
         self.assertIn("同一真实开仓日", prompt)
         self.assertIn("按A>C>E取第一条", prompt)
+        self.assertIn("三腿覆盖率", prompt)
+        self.assertNotIn("D策略", prompt)
         self.assertIn("本轮不要修改任何代码", prompt)
         self.assertIn("少于20笔", prompt)
 

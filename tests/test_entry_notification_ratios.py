@@ -60,8 +60,8 @@ def test_morning_notification_puts_gate_state_first(mode, phase, rule, tmp_path)
     assert phase in title
     assert body.startswith("【" + phase)
     assert rule in body
+    assert "D不启动" not in body and "D也不启动" not in body
     if mode == "REDUCED":
-        assert "D不启动" in body
         assert "82.5%" not in body and "/85%" not in body
     if mode == "BLOCKED":
         assert "判定文件过期" in body and "计划实际开仓" not in body

@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """认证方案甲（稳妥版+60日影子净值停手）正式规则与回测逐笔对齐。
 
-方案甲 = 当前A>C>E>D + 三处改动（2026-09-19用户批准）：
+方案甲 = 当前A>C>E + 三处改动（2026-09-19用户批准）：
 1. A主池封单比例加0.1%-0.3%档（等价研究变体A_FD_LOWER_ADJACENT）；
 2. E每日第一名处于全市场涨停不超过30只时空仓（等价E_RISK_EXCLUDE_LIMIT_UP_LT30）；
 3. 组合层停手：影子净值（正式A/C/E、不含D、不停手）滞后6个交易日低于其60日均线时，
-   A/C/E/D当天都不开新仓（唯一定义见src/equity_curve_stop.py）。
+   A/C/E在该历史基准中当天不开新仓（唯一定义见src/equity_curve_stop.py）。
 
-D历史回放沿用2026-09-02入场口径修复后的失败关闭口径：三年D事件缺少信号时L2，
-无法证明>=80%成交概率门，历史按0笔计；实盘D仍受实时门禁约束。
 
 任一检查失败即抛错，不写PASS证书。
 """
@@ -99,7 +97,6 @@ CONFIG_FILES = [
     "config/research/research.json",
     "config/strategy_config.json",
     "config/strategy_e_r1_scenarios.json",
-    "config/strategy_d_factor_release.json",
 ]
 # 认证覆盖的代码（2026-11-15 起自动列出）：认证脚本本身和实盘交易入口（守护进程及它按名字调起的收盘流水线脚本、
 # QMT里的交易引擎）按导入关系能走到的全部模块，加上这些模块所在包的 __init__.py。以前是手写清单，重构拆出的
@@ -202,23 +199,18 @@ def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec:
         "stop_history_start_20190101": str(stop.get("history_start")) == "20190101",
         "certification_release_id": certification.get("release_id") == RELEASE_ID,
         "certification_expected_scenario": certification.get("certification_expected_scenario") == SCENARIO,
-        "priority_a_c_e_d": list(certification.get("strategy_priority_order", [])) == ["A", "C", "E", "D"],
+        "priority_a_c_e": list(certification.get("strategy_priority_order", [])) == ["A", "C", "E"],
     }
 
 
 def formal_context(monthly, paths, window):
-    """正式认证固定D历史失败关闭，不要求丢失的D研究事件作为无用输入。"""
-    with tempfile.TemporaryDirectory(prefix="jia_d_fail_closed_") as work:
-        empty_d = Path(work) / "empty_d_events.csv"
-        pd.DataFrame(columns=["trade_date", "ts_code"]).to_csv(empty_d, index=False)
-        return _context(
-            window=window,
-            feature_path=paths["strict_feature_pool"],
-            sentiment_path=paths["market_sentiment"],
-            d_event_path=empty_d,
-            calendar_path=paths["trade_calendar"],
-            minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]),
-        )
+    return _context(
+        window=window,
+        feature_path=paths["strict_feature_pool"],
+        sentiment_path=paths["market_sentiment"],
+        calendar_path=paths["trade_calendar"],
+        minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]),
+    )
 
 
 def run(measure_only: bool) -> dict[str, Any]:
@@ -272,7 +264,7 @@ def run(measure_only: bool) -> dict[str, Any]:
         raise RuntimeError(f"实盘判定与认证逐日判定不一致：{live_mismatch[:5]}")
     stop_dates = [d for d in window_dates if d not in allowed_all]
 
-    # ③ 正式计划（A/C/E来自方案甲正式配置；D历史失败关闭=0笔），两次独立构建。
+    # ③ 正式计划（A/C/E来自方案甲正式配置），两次独立构建。
     baselines, _candidates = _variant_sets()
 
     def build() -> dict[str, pd.DataFrame]:
@@ -281,14 +273,11 @@ def run(measure_only: bool) -> dict[str, Any]:
             leg: build_variant_plan(
                 baselines[leg],
                 signal_pool=context["signal_pool"],
-                d_events=context["d_events"],
-                allowed_action_dates=context["allowed_actions"],
                 cutoff=CUTOFF,
                 outcome_cache=cache,
             )
             for leg in ("A", "C", "E")
         }
-        plans["D"] = pd.DataFrame()
         return plans
 
     first, second = build(), build()
@@ -330,12 +319,11 @@ def run(measure_only: bool) -> dict[str, Any]:
         "ungated_combo_metrics_same_rules": json_safe(ungated),
         "plan_counts": {leg: int(len(first[leg])) for leg in ("A", "C", "E")},
         "plan_signatures": {leg: plan_signature(first[leg]) for leg in ("A", "C", "E")},
-        "d_historical_policy": "FAIL_CLOSED_ZERO_TRADES_NO_SIGNAL_TIME_L2",
         "rule_checks": checks,
         "live_decision_equals_certification_every_window_day": True,
         "no_entry_on_stop_days": True,
         "deterministic_double_build_and_replay": True,
-        "baseline_v16_d_fail_closed": runtime["portfolio_certification"].get("live_candidate_metrics", {}),
+        "baseline_ace_entry_alignment": runtime["portfolio_certification"].get("live_candidate_metrics", {}),
     }
     if measure_only:
         return summary
@@ -370,7 +358,7 @@ def run(measure_only: bool) -> dict[str, Any]:
         "release_id": RELEASE_ID,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
-        "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓）、D历史0笔，回测逐笔对齐与两次独立构建一致",
+        "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓），回测逐笔对齐与两次独立构建一致",
         "not_covered": NOT_COVERED,
         "current_executable": True,
         "release_eligible": False,
@@ -395,7 +383,6 @@ def run(measure_only: bool) -> dict[str, Any]:
         "risk_note": (
             "认证只证明方案甲正式规则、停手门禁与回测逻辑逐笔对齐；2023-09~2026-08属于同窗研究，"
             "2018-04~2026-09连续样本外研究见docs/equity_curve_stop.md，均不承诺未来收益。"
-            "D历史按0笔失败关闭，实盘D另受实时门禁约束。"
         ),
     }
     write_json(LIVE_CERTIFICATION_PATH, payload)

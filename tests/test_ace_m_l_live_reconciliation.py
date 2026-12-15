@@ -200,22 +200,6 @@ def test_new_framework_detects_m_buying_l_stock():
     assert _keys(triggers) == {f"alignment:m_l_same:{START}:{L_CODE}"}
 
 
-@pytest.mark.parametrize("has_position", [False, True])
-def test_d_is_blocked_by_l_plan_or_held_position(has_position):
-    rows = [_buy(START, OTHER, "D")]
-    if has_position:
-        rows.append(_buy("20261125"))
-    triggers = _check(_live(*rows), _reference(_first()))
-    suffix = "position" if has_position else "plan"
-    assert f"alignment:d_l_{suffix}:{START}:{OTHER}" in _keys(triggers)
-
-
-def test_d_cannot_be_cleared_when_l_reference_is_missing():
-    triggers = _check(_live(_buy(START, OTHER, "D")), None)
-    assert _keys(triggers) == {f"alignment:d_l_unchecked:{START}:{OTHER}"}
-    assert triggers[0].action == CHECK_REPAIR_ACTION
-
-
 def test_l_real_reference_returns_first_only_and_missing_cache_is_unchecked(tmp_path):
     reference = LReference(tmp_path)
     triggers = _check(_live(_buy(START)), reference)
@@ -294,7 +278,7 @@ def _shadow(dates, *, nav=None, e_plans=None):
     return {"nav": pd.Series(nav if nav is not None else [100_000.0] * len(dates), index=dates),
             "action_dates": dates, "execution": {"initial_cash": 100_000.0},
             "legs": {"A": pd.DataFrame(), "C": pd.DataFrame(),
-                     "E": pd.DataFrame() if e_plans is None else e_plans, "D": pd.DataFrame()}}
+                     "E": pd.DataFrame() if e_plans is None else e_plans}}
 
 
 def test_alignment_uses_amount_before_framework_date_and_ret5_after():
@@ -419,7 +403,7 @@ def test_shadow_optional_legacy_reuses_context_and_cache_without_changing_new_re
         stack.enter_context(patch("src.acde_plan.load_monthly_config", return_value={
             "market_controller": {"minimum_limit_up_count": 50}}))
         context = stack.enter_context(patch("src.acde_plan.plan_context", return_value={
-            "signal_pool": "shared_pool", "d_events": "empty", "allowed_actions": set(dates),
+            "signal_pool": "shared_pool", "allowed_actions": set(dates),
             "action_dates": dates}))
         stack.enter_context(patch("src.acde_plan.variant_sets", return_value=(baselines, {})))
         stack.enter_context(patch("src.acde_plan.execution_kwargs", return_value={"initial_cash": 100_000.0}))

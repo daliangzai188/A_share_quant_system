@@ -1,16 +1,14 @@
 #!/usr/bin/env python3
-"""复现2026-06-30早期D>A>E>C底座的A/E排序研究（历史归档）。
+"""复现2026-06-30早期A>C>E底座的A/E排序研究（历史归档）。
 
-这不是当前A>C>E>D的半年优化入口。脚本显式重建133笔、300.312461倍的
-历史底座，只用于复现当时A/E排序发现；直接运行必须加``--legacy-baseline``，
-防止把旧信号日占仓顺序生成的结果误当成当前正式认证。
+本脚本重建旧排序条件，仅研究 A/C/E，必须显式加 --legacy-baseline。
 
 本脚本只做 STRICT_DISCOVERY 研究，不自动修改实盘规则。所有候选都满足：
 
 1. 先显式重建新窗口应用优化前的A/E排序锚点，不受优化后当前配置漂移影响；
-2. 每次只替换 D/A/E/C 中的一条腿，另外三腿候选完全冻结；
-3. 固定现有入选池、持有期、82.5%仓位、D成交压力折扣、费用、滑点、
-   涨跌停、T+1和D>A>E>C单账户占仓顺序；
+2. 每次只替换 A/C/E 中的一条腿，另外两腿候选完全冻结；
+3. 固定现有入选池、持有期、82.5%仓位、费用、滑点、
+   涨跌停、T+1和A>C>E单账户占仓顺序；
 4. 排序字段只能来自信号日可见数据；
 5. 独立腿也按自身持仓期执行单账户占仓回放；只有独立策略机械复利和逐腿
    替换后的组合机械复利都严格提高，才标记双门槛通过。
@@ -21,7 +19,6 @@
 from __future__ import annotations
 
 import argparse
-from functools import lru_cache
 from itertools import combinations, product
 import json
 import logging
@@ -47,7 +44,6 @@ from src.ac_rules import (  # noqa: E402
 )
 from research.verify_strategy_e_alignment import load_historical_bucketed_pool  # noqa: E402
 from src.paper_candidate_generator import PaperCandidateGenerator  # noqa: E402
-from src.strategy_d_spec import historical_candidate_mask  # noqa: E402
 from src.strategy_e import (  # noqa: E402
     apply_e_entry_gate,
     build_r1_universe_from_pool,
@@ -57,26 +53,12 @@ from src.strategy_e import (  # noqa: E402
 from src.strict_asof import STRICT_DISCOVERY, assert_selection_columns_strict  # noqa: E402
 
 
-OUTPUT_DIR = ROOT / "reports" / "strict_acde_optimization"
+OUTPUT_DIR = ROOT / "reports" / "strict_ace_optimization"
 DETAIL_PATH = OUTPUT_DIR / "ranking_search.csv"
 SUMMARY_PATH = OUTPUT_DIR / "summary.json"
 TOLERANCE = 1e-12
-BASELINE_TRADE_COUNT = 133
-BASELINE_EQUITY_MULTIPLE = 300.31246148623836
-BASELINE_LEG_COUNTS = {"D": 23, "A": 44, "E": 48, "C": 18}
 LOGGER = logging.getLogger("strict_acde_optimizer")
 
-D_RANK_COLUMNS = [
-    "_d_open2_priority",
-    "fd_amount_to_circ_mv",
-    "fill_probability",
-    "amount",
-    "turnover_rate",
-    "circ_mv",
-    "first_time",
-    "last_time",
-    "open_times",
-]
 AC_RANK_COLUMNS = [
     "profit_source_score",
     "turnover_rate",
@@ -128,11 +110,6 @@ class FrozenPortfolioReplay:
     def __init__(self) -> None:
         self.trade_dates = strict.baseline_dates()
 
-    @staticmethod
-    @lru_cache(maxsize=None)
-    def hit_limit_up(trade_date: str, ts_code: str, name: str) -> bool:
-        return strict.cert.hit_limit_up(trade_date, ts_code, name)
-
     def replay(self, maps: dict[str, dict[str, dict[str, Any]]]) -> pd.DataFrame:
         equity = 1.0
         occupied_until = occupied_code = occupied_name = ""
@@ -149,20 +126,12 @@ class FrozenPortfolioReplay:
                     }
                 )
                 continue
-            blocking_handoff = bool(
-                occupied_until
-                and signal_date == occupied_until
-                and not self.hit_limit_up(signal_date, occupied_code, occupied_name)
-            )
             occupied_until = occupied_code = occupied_name = ""
             selected: dict[str, Any] | None = None
-            if signal_date in maps["D"] and not blocking_handoff:
-                selected = maps["D"][signal_date]
-            else:
-                for leg in ("A", "E", "C"):
-                    if signal_date in maps[leg]:
-                        selected = maps[leg][signal_date]
-                        break
+            for leg in ("A", "C", "E"):
+                if signal_date in maps[leg]:
+                    selected = maps[leg][signal_date]
+                    break
             if selected is None:
                 rows.append(
                     {
@@ -199,10 +168,9 @@ class FrozenPortfolioReplay:
 
 class OfficialBaselineOptimizer:
     def __init__(self) -> None:
-        source, source_audit = strict.source_audit()
+        _, source_audit = strict.source_audit()
         if not bool(source_audit.get("passed")):
             raise RuntimeError("严格as-of源审计失败，拒绝重建优化前锚点")
-        self.daily_data = strict.daily_data()
         self.replayer = FrozenPortfolioReplay()
         self.outcome_cache: dict[tuple[str, str, str, int], dict[str, Any]] = {}
         self.source_audit = source_audit
@@ -218,7 +186,6 @@ class OfficialBaselineOptimizer:
         baseline_ac_config["ranking"]["ascending"] = [False, False]
         ac = strict.build_ac(strict.STRICT_SOURCE, config_override=baseline_ac_config)
 
-        strategy_d = strict.build_d(source, self.daily_data)
         spec = load_e_spec(ROOT)
         pool = load_historical_bucketed_pool(strict.START, strict.END, 80)
         universe = build_r1_universe_from_pool(pool, spec, audit_readiness=True)
@@ -233,7 +200,6 @@ class OfficialBaselineOptimizer:
         strategy_e = self.outcome_frame("E", e_picks, 2)
 
         legs = {
-            "D": strategy_d,
             "A": ac[ac["strategy_leg"].eq("A")].copy(),
             "E": strategy_e,
             "C": ac[ac["strategy_leg"].eq("C")].copy(),
@@ -253,26 +219,18 @@ class OfficialBaselineOptimizer:
         self.results: list[dict[str, Any]] = []
         self.frames: dict[tuple[str, str], pd.DataFrame] = {}
         self.seen_signatures: dict[str, set[tuple[tuple[str, str, int], ...]]] = {
-            leg: set() for leg in ("D", "A", "E", "C")
+            leg: set() for leg in ("A", "C", "E")
         }
 
         actual_counts = {
             leg: int(self.baseline_combo["leg_counts"].get(leg, 0))
-            for leg in ("D", "A", "E", "C")
+            for leg in ("A", "C", "E")
         }
-        if (
-            int(self.baseline_combo["trade_count"]) != BASELINE_TRADE_COUNT
-            or abs(
-                float(self.baseline_combo["equity_multiple"])
-                - BASELINE_EQUITY_MULTIPLE
-            ) > TOLERANCE
-            or actual_counts != BASELINE_LEG_COUNTS
-        ):
-            raise RuntimeError(
-                "优化前新窗口锚点漂移："
-                f"{self.baseline_combo['trade_count']}笔/"
-                f"{self.baseline_combo['equity_multiple']}倍/{actual_counts}"
-            )
+        if set(legs) != set(actual_counts) or not sum(actual_counts.values()):
+            raise RuntimeError("A/C/E历史候选为空或分腿异常")
+        strict.assert_replay_identity(
+            strict.replay_by_action_date(legs), self.baseline_daily
+        )
 
         LOGGER.info(
             "已复现优化前新窗口锚点：window=%s~%s trades=%d multiple=%.12f legs=%s",
@@ -326,27 +284,22 @@ class OfficialBaselineOptimizer:
         cached = self.outcome_cache.get(key)
         if cached is not None:
             return cached
-        if leg == "D":
-            execution_row = row.copy()
-            execution_row["signal_date"] = signal_date
-            execution = strict.d_execution(execution_row, self.daily_data)
-        else:
-            result = trade_return_details(
-                signal_date,
-                ts_code,
-                int(hold),
-                name=str(row.get("name", "")),
-            )
-            value = None
-            if result.status == "OK" and result.stock_return is not None:
-                value = strict.account_return(result.stock_return, result.exit_date)
-            execution = {
-                "status": result.status,
-                "buy_date": result.buy_date,
-                "exit_date": result.exit_date,
-                "stock_return_before_fees": result.stock_return,
-                "account_return": value,
-            }
+        result = trade_return_details(
+            signal_date,
+            ts_code,
+            int(hold),
+            name=str(row.get("name", "")),
+        )
+        value = None
+        if result.status == "OK" and result.stock_return is not None:
+            value = strict.account_return(result.stock_return, result.exit_date)
+        execution = {
+            "status": result.status,
+            "buy_date": result.buy_date,
+            "exit_date": result.exit_date,
+            "stock_return_before_fees": result.stock_return,
+            "account_return": value,
+        }
         record = {
             "signal_date": signal_date,
             "strategy_leg": leg,
@@ -383,7 +336,7 @@ class OfficialBaselineOptimizer:
     def standalone_metrics(self, leg: str, frame: pd.DataFrame) -> dict[str, Any]:
         """单腿也按真实持仓释放日回放，禁止把重叠候选直接全部连乘。"""
 
-        maps = {name: {} for name in ("D", "A", "E", "C")}
+        maps = {name: {} for name in ("A", "C", "E")}
         maps[leg] = strict.candidate_map(frame)
         return strict.combo_metrics(self.replayer.replay(maps))
 
@@ -449,38 +402,6 @@ class OfficialBaselineOptimizer:
         item.paper_config = config.get("paper_candidate", {})
         item.risk_thresholds = item.paper_config.get("risk_thresholds", {})
         return item
-
-    def search_d(self, source: pd.DataFrame) -> None:
-        pool = source[
-            historical_candidate_mask(
-                source,
-                min_fill_probability=0.80,
-                allowed_segments={"sh_main", "sz_main", "chi_next", "star", "bj"},
-            )
-            & source["trade_date"].between(strict.START, strict.END)
-        ].copy()
-        pool["_d_open2_priority"] = (
-            pd.to_numeric(pool["open_times"], errors="coerce").eq(2).astype(int)
-        )
-        columns = self.available_columns(pool, D_RANK_COLUMNS)
-        assert_selection_columns_strict(
-            [column for column in columns if column != "_d_open2_priority"],
-            context="OfficialBaselineOptimizer.search_d",
-        )
-        for rank_columns, ascending in self.rank_rules(columns):
-            picks = (
-                pool.sort_values(
-                    ["trade_date", *rank_columns, "ts_code"],
-                    ascending=[True, *ascending, False],
-                    na_position="last",
-                )
-                .groupby("trade_date", as_index=False)
-                .head(1)
-                .copy()
-            )
-            self.evaluate_unique(
-                "D", self.variant_name(rank_columns, ascending), picks, 2
-            )
 
     def search_ac(self) -> None:
         config = strict.load_json_config(strict.STRATEGY_CONFIG)
@@ -565,7 +486,7 @@ class OfficialBaselineOptimizer:
 
     def best_candidates(self, result: pd.DataFrame) -> dict[str, dict[str, Any]]:
         best: dict[str, dict[str, Any]] = {}
-        for leg in ("D", "A", "E", "C"):
+        for leg in ("A", "C", "E"):
             passed = result[
                 result["strategy_leg"].eq(leg) & result["dual_gate_passed"]
             ].sort_values(
@@ -598,7 +519,7 @@ class OfficialBaselineOptimizer:
     def combined_best(self, best: dict[str, dict[str, Any]]) -> dict[str, Any]:
         maps = dict(self.baseline_maps)
         applied: list[str] = []
-        for leg in ("D", "A", "E", "C"):
+        for leg in ("A", "C", "E"):
             item = best[leg]
             if item["status"] != "DUAL_GATE_PASSED":
                 continue
@@ -616,11 +537,10 @@ class OfficialBaselineOptimizer:
         }
 
     def run(self) -> dict[str, Any]:
-        source, audit = strict.source_audit()
+        _, audit = strict.source_audit()
         if not bool(audit.get("passed")):
             raise RuntimeError("严格as-of源审计失败，拒绝优化")
         for leg, search in (
-            ("D", lambda: self.search_d(source)),
             ("A/C", self.search_ac),
             ("E", self.search_e),
         ):
@@ -635,7 +555,7 @@ class OfficialBaselineOptimizer:
         )
         best = self.best_candidates(result)
         combined = self.combined_best(best)
-        for leg in ("D", "A", "E", "C"):
+        for leg in ("A", "C", "E"):
             baseline = self.baseline_leg_metrics[leg]
             selected = best[leg]
             if selected["status"] == "DUAL_GATE_PASSED":
@@ -664,7 +584,7 @@ class OfficialBaselineOptimizer:
             "window": f"{strict.START}~{strict.END}",
             "baseline_policy": "显式重建新窗口优化前A换手率次排序+E流通市值升序底座",
             "selection_policy": "固定当前入选池，仅搜索1至2个信号日可见排序字段",
-            "replacement_policy": "每个候选只替换一腿，另外三腿冻结为正式锚点",
+            "replacement_policy": "每个候选只替换一腿，另外两腿冻结为正式锚点",
             "official_baseline_combo": self.baseline_combo,
             "official_baseline_legs": self.baseline_leg_metrics,
             "official_baseline_candidate_pools": self.baseline_candidate_pool_metrics,
@@ -684,8 +604,7 @@ class OfficialBaselineOptimizer:
             encoding="utf-8",
         )
         LOGGER.info(
-            "双门槛结论：D=%s A=%s E=%s C=%s；最终组合=%d笔/%.12f倍。",
-            best["D"]["status"],
+            "双门槛结论：A=%s E=%s C=%s；最终组合=%d笔/%.12f倍。",
             best["A"]["status"],
             best["E"]["status"],
             best["C"]["status"],
@@ -698,17 +617,17 @@ class OfficialBaselineOptimizer:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="复现2026-06-30早期D>A>E>C历史排序研究；不是当前组合优化器"
+        description="复现2026-06-30早期A>C>E历史排序研究；不是当前组合优化器"
     )
     parser.add_argument(
         "--legacy-baseline",
         action="store_true",
-        help="明确确认只复现133笔/300.312461倍历史底座",
+        help="明确确认只运行旧排序的A/C/E研究基线",
     )
     args = parser.parse_args()
     if not args.legacy_baseline:
         parser.error(
-            "本脚本是D>A>E>C历史排序研究，当前正式组合为A>C>E>D。"
+            "本脚本是A/C/E历史排序研究。"
             "如确需复现旧研究，请显式添加--legacy-baseline；当前统计请运行"
             "research/certify_strict_asof_portfolio.py。"
         )

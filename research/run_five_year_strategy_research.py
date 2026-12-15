@@ -20,7 +20,7 @@ def parser() -> argparse.ArgumentParser:
         description="五年严格as-of数据重建与嵌套walk-forward研究（永不修改实盘）"
     )
     result.add_argument("--build-data", action="store_true", help="重建独立五年研究底座")
-    result.add_argument("--optimize", action="store_true", help="运行D/A/E/C嵌套walk-forward")
+    result.add_argument("--optimize", action="store_true", help="运行A/C/E嵌套walk-forward")
     result.add_argument("--all", action="store_true", help="依次执行数据重建与优化")
     result.add_argument("--start-date", default="20190101")
     result.add_argument("--end-date", default=None)

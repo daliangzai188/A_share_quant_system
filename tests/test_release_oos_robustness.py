@@ -25,7 +25,7 @@ class ReleaseOosRobustnessTest(unittest.TestCase):
             "status": "FROZEN",
             "release_id": "release-new",
             "oos_start_date": "20260105",
-            "strategy_priority_order": ["A", "C", "E", "D"],
+            "strategy_priority_order": ["A", "C", "E"],
         }
         (self.root / "config/strategy_release_freeze.json").write_text(json.dumps(release), encoding="utf-8")
         config = {
@@ -54,18 +54,20 @@ class ReleaseOosRobustnessTest(unittest.TestCase):
                     "account_empty_winner": False, "live_selected": day_index == 0, "account_net_return": challenger_return,
                 },
             ])
-            for rank, leg in ((3, "E"), (4, "D")):
-                rows.append({
-                    "release_id": "release-new", "signal_date": date, "strategy_leg": leg,
-                    "planned_buy_date": date, "priority_rank": rank, "candidate_status": "NO_CANDIDATE", "counterfactual_status": "NOT_APPLICABLE",
-                    "account_empty_winner": False, "live_selected": False, "account_net_return": "",
-                })
-        # 旧发布和OOS起点之前的高收益不得混入。
+            rows.append({
+                "release_id": "release-new", "signal_date": date, "strategy_leg": "E",
+                "planned_buy_date": date, "priority_rank": 3, "candidate_status": "NO_CANDIDATE", "counterfactual_status": "NOT_APPLICABLE",
+                "account_empty_winner": False, "live_selected": False, "account_net_return": "",
+            })
+        # 已退役策略、旧发布以及 OOS 起点之前的高收益不得混入。
         rows.extend([
-            {"release_id": "release-old", "signal_date": "20260106", "planned_buy_date": "20260106", "strategy_leg": "D", "priority_rank": 4,
+            {"release_id": "release-new", "signal_date": "20260106", "planned_buy_date": "20260106", "strategy_leg": "D", "priority_rank": 4,
              "candidate_status": "CANDIDATE", "counterfactual_status": "RESOLVED", "account_empty_winner": True,
              "live_selected": True, "account_net_return": 9.0},
-            {"release_id": "release-new", "signal_date": "20260102", "planned_buy_date": "20260102", "strategy_leg": "D", "priority_rank": 4,
+            {"release_id": "release-old", "signal_date": "20260106", "planned_buy_date": "20260106", "strategy_leg": "E", "priority_rank": 3,
+             "candidate_status": "CANDIDATE", "counterfactual_status": "RESOLVED", "account_empty_winner": True,
+             "live_selected": True, "account_net_return": 9.0},
+            {"release_id": "release-new", "signal_date": "20260102", "planned_buy_date": "20260102", "strategy_leg": "E", "priority_rank": 3,
              "candidate_status": "CANDIDATE", "counterfactual_status": "RESOLVED", "account_empty_winner": True,
              "live_selected": True, "account_net_return": 9.0},
         ])
@@ -75,7 +77,8 @@ class ReleaseOosRobustnessTest(unittest.TestCase):
         self._write_ledger()
         result = evaluate_release_oos(self.root)
         self.assertEqual(result["status"], "EARLY_OBSERVATION")
-        self.assertEqual(len(result["ledger"]), 12)
+        self.assertEqual(len(result["ledger"]), 9)
+        self.assertEqual(set(result["ledger"]["strategy_leg"]), {"A", "C", "E"})
         self.assertEqual(int(result["overall"].iloc[1]["sample_count"]), 3)
         self.assertAlmostEqual(float(result["overall"].iloc[1]["avg_return"]), 0.0133333333)
         self.assertEqual(int(result["pairs"].loc[result["pairs"]["challenger_leg"].eq("C"), "paired_sample_count"].iloc[0]), 3)
@@ -115,7 +118,7 @@ class ReleaseOosRobustnessTest(unittest.TestCase):
             {
                 "signal_date": "20260106",
                 "planned_buy_date": "20260106",
-                "strategy_leg": "D",
+                "strategy_leg": "E",
                 "account_empty_winner": False,
                 "account_net_return": 0.02,
             },
@@ -128,9 +131,9 @@ class ReleaseOosRobustnessTest(unittest.TestCase):
             },
         ])
         pairs = priority_pair_metrics(resolved, minimum_pairs=20)
-        d = pairs[pairs["challenger_leg"].eq("D")].iloc[0]
-        self.assertEqual(int(d["paired_sample_count"]), 1)
-        self.assertAlmostEqual(float(d["avg_return_delta"]), 0.01)
+        e = pairs[pairs["challenger_leg"].eq("E")].iloc[0]
+        self.assertEqual(int(e["paired_sample_count"]), 1)
+        self.assertAlmostEqual(float(e["avg_return_delta"]), 0.01)
         self.assertFalse(pairs["challenger_leg"].eq("C").any())
 
 

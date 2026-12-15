@@ -47,7 +47,7 @@ def notice(tmp_path, monkeypatch):
     monkeypatch.setattr(reports, "load_json_config", lambda *_args, **_kwargs: deepcopy(env.config))
     def has_open(family):
         return any(p.get("status") in {"open", "sell_pending"}
-                   and (p.get("strategy_leg") in {"A", "C", "E", "D"} if family == "ACE"
+                   and (p.get("strategy_leg") in {"A", "C", "E"} if family == "ACE"
                         else p.get("strategy_leg") == family) for p in env.positions)
 
     monkeypatch.setattr(reports, "has_open_local_position", has_open)
@@ -343,6 +343,7 @@ def test_recovered_plan_uses_existing_notice_and_close_budget_without_broker(not
     assert "Tushare 逐只核对一致" in body and "11-18 开仓计划" in body
     assert "L计划：昆船智能(301311.SZ)" in body and "预估开仓约4.09万" in body
     assert "无新开仓" not in body and "ACE计划未知" not in body
+    assert "D不启动" not in body  # 旧版计划缓存中的退役字段不能重发
 
 
 def test_recovered_plan_records_delivery_compares_and_respects_morning_receipt(tmp_path, monkeypatch):
@@ -352,7 +353,7 @@ def test_recovered_plan_records_delivery_compares_and_respects_morning_receipt(t
 
     path = tmp_path / "notify.json"
     monkeypatch.setattr(notification, "now_beijing", lambda: datetime(2026, 12, 11, 17, 58))
-    sections = {"开仓计划": "📋 明日无新开仓计划", "ACE": "ACE无候选", "D": "D不启动",
+    sections = {"开仓计划": "📋 明日无新开仓计划", "ACE": "ACE无候选",
                 "M": "M无候选", "L": "L已有持仓", "持仓安排": "L 海正生材 541股，计划12-14 14:55平仓"}
     notify = Mock(return_value=True)
 

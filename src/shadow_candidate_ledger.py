@@ -256,42 +256,6 @@ def _collect_standard_leg(root: Path, release: dict[str, Any], signal_date: str,
     return row
 
 
-def _collect_d(root: Path, release: dict[str, Any], signal_date: str, now: str,
-               open_dates: list[str]) -> dict[str, Any]:
-    row = _base_row(release, signal_date, "D", now)
-    path = root / "reports" / "strategy_d" / f"intraday_signals_{signal_date}.csv"
-    frame = _read_csv(path)
-    if not path.exists():
-        row.update({
-            "candidate_reason": "当天无D盘中观察文件；可能被持仓或收盘计划阻断，不能据此认定D无候选",
-            "source_status": "NOT_MONITORED",
-        })
-        return row
-    row.update({"source_path": str(path), "source_status": "INTRADAY_FILE_READY"})
-    buys = frame[frame.get("signal_type", pd.Series(dtype=str)).astype(str).eq("BUY")] if not frame.empty else frame
-    if buys.empty:
-        row.update({"candidate_status": "NO_CANDIDATE", "candidate_reason": "D完成盘中观察但未出现BUY信号"})
-        return row
-    picked = buys.iloc[0]
-    entry = _float(picked.get("filled_amount")) / _float(picked.get("filled_qty")) if _float(picked.get("filled_qty")) else _float(picked.get("upper_limit"))
-    row.update({
-        "candidate_status": "CANDIDATE",
-        "ts_code": str(picked.get("ts_code", "")),
-        "name": str(picked.get("name", "")),
-        "candidate_reason": f"D盘中BUY，来源={picked.get('source', '')}",
-        "planned_buy_date": signal_date,
-        "planned_exit_date": offset_trade_date(open_dates, signal_date, 2),
-        "entry_rule": "T日盘中回封涨停价",
-        "exit_rule": "T+2_CLOSE",
-        "position_pct": ACE_FULL_TARGET_PCT,
-        "raw_entry_price": entry,
-        "entry_price": entry,
-        "live_selected": bool(_float(picked.get("filled_qty")) > 0 or str(picked.get("order_status", "")) == "FILLED"),
-        "counterfactual_status": "WAITING_EXIT_DATA",
-    })
-    return row
-
-
 def _combined_live_selection(root: Path, rows: list[dict[str, Any]], signal_date: str) -> None:
     del signal_date
     action_dates = sorted({_date(row.get("planned_buy_date")) for row in rows if _date(row.get("planned_buy_date"))})
@@ -304,8 +268,6 @@ def _combined_live_selection(root: Path, rows: list[dict[str, Any]], signal_date
         matched = frame[frame["signal_date"].map(_date).isin(signal_dates)]
         for planned in matched.itertuples(index=False):
             for row in rows:
-                if row["strategy_leg"] == "D":
-                    continue
                 if str(row["strategy_leg"]) == str(getattr(planned, "strategy_leg", "")) and str(row["ts_code"]) == str(getattr(planned, "ts_code", "")):
                     row["live_selected"] = True
     reasons: list[str] = []
@@ -330,15 +292,11 @@ def collect_signal_date(root: Path, release: dict[str, Any], signal_date: str) -
     now = datetime.now(timezone.utc).isoformat()
     open_dates = load_open_dates(root)
     rows = [
-        _collect_d(root, release, signal_date, now, open_dates),
         _collect_ac(root, release, signal_date, "A", now, open_dates),
         _collect_standard_leg(root, release, signal_date, "E", now, open_dates),
         _collect_ac(root, release, signal_date, "C", now, open_dates),
     ]
     rows.sort(key=lambda item: int(item["priority_rank"]))
-    # 这里不能在同一signal_date内直接选资金赢家：D在signal_date盘中执行，
-    # A/C/E则是该日收盘计划并在下一交易日执行。真正的竞争关系只能等账本合并后，
-    # 按planned_buy_date把前一晚静态计划和当日D放到同一真实开仓日比较。
     _combined_live_selection(root, rows, signal_date)
     return rows
 
@@ -346,18 +304,20 @@ def collect_signal_date(root: Path, release: dict[str, Any], signal_date: str) -
 def _assign_action_date_winners(frame: pd.DataFrame) -> pd.DataFrame:
     """按真实开仓日标记账户空仓时的冻结优先级赢家。
 
-    旧账本按signal_date比较，会让当日D与当晚才形成、次日才可执行的A/C/E
-    错误争用资金。v2只在同一release_id、planned_buy_date内选择priority_rank最小
+    只在同一release_id、planned_buy_date内选择priority_rank最小
     的有效候选；没有真实开仓日的记录不参与优先级统计。
     """
 
     result = frame.copy()
-    result["account_empty_winner"] = False
+    if "account_empty_winner" not in result:
+        result["account_empty_winner"] = False
+    result.loc[result["strategy_leg"].isin(LEGS), "account_empty_winner"] = False
     if result.empty or "planned_buy_date" not in result.columns:
         return result
     result["planned_buy_date"] = result["planned_buy_date"].map(_date)
     candidates = result[
-        result["candidate_status"].astype(str).eq("CANDIDATE")
+        result["strategy_leg"].isin(LEGS)
+        & result["candidate_status"].astype(str).eq("CANDIDATE")
         & result["planned_buy_date"].astype(str).ne("")
     ].copy()
     if candidates.empty:
@@ -431,21 +391,20 @@ def update_counterfactual_outcomes(root: Path, frame: pd.DataFrame) -> pd.DataFr
     for index, current in result.iterrows():
         if str(current.get("candidate_status")) != "CANDIDATE":
             continue
-        leg = str(current.get("strategy_leg", ""))
+        if str(current.get("strategy_leg", "")) not in LEGS:
+            continue  # 旧版记录仅归档，不再重算。
         entry_date = _date(current.get("planned_buy_date"))
         exit_date = _date(current.get("planned_exit_date"))
         ts_code = str(current.get("ts_code", ""))
         entry_row = _daily_row(root, entry_date, ts_code)
-        raw_entry = _float(current.get("raw_entry_price"))
-        if leg != "D":
-            if entry_row is None:
-                result.at[index, "counterfactual_status"] = "WAITING_ENTRY_DATA"
-                continue
-            if _entry_unfillable(entry_row):
-                result.at[index, "counterfactual_status"] = "ENTRY_UNFILLABLE"
-                result.at[index, "outcome_updated_at"] = now
-                continue
-            raw_entry = _float(entry_row.get("open"))
+        if entry_row is None:
+            result.at[index, "counterfactual_status"] = "WAITING_ENTRY_DATA"
+            continue
+        if _entry_unfillable(entry_row):
+            result.at[index, "counterfactual_status"] = "ENTRY_UNFILLABLE"
+            result.at[index, "outcome_updated_at"] = now
+            continue
+        raw_entry = _float(entry_row.get("open"))
         if raw_entry <= 0:
             result.at[index, "counterfactual_status"] = "WAITING_ENTRY_DATA"
             continue
@@ -470,7 +429,7 @@ def update_counterfactual_outcomes(root: Path, frame: pd.DataFrame) -> pd.DataFr
             result.at[index, "limit_down_blocked_days"] = blocked
             continue
         raw_exit = _float(exit_row.get("close"))
-        entry_price = raw_entry if leg == "D" else raw_entry * (1 + fees["slippage"])
+        entry_price = raw_entry * (1 + fees["slippage"])
         exit_price = raw_exit * (1 - fees["slippage"])
         target = fees["initial_equity"] * _float(current.get("position_pct"), ACE_FULL_TARGET_PCT)
         shares = int(target / entry_price / 100) * 100 if entry_price > 0 else 0

@@ -116,7 +116,7 @@ def test_detailed_health_uses_actual_window_minimum_counts_dates_and_return_scop
     assert "17笔" in _leg_line(values, "A") and "2026-10-09" in _leg_line(values, "A")
     assert "+12.5%" in _leg_line(values, "A")
     assert "各腿独立规则回放" in text and "M为ACE+M组合内回放" in text
-    assert "非实盘成交收益" in text and "D不在本项" in text
+    assert "非实盘成交收益" in text and "D不在本项" not in text
     assert "不足10笔" not in text and "近12个月" not in text
     rendered = daily_report.value_lines(values)
     assert all(line in rendered for line in lines)

@@ -6,7 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -31,13 +31,12 @@ def make_engine(
 ) -> CombinedLiveEngine:
     engine = object.__new__(CombinedLiveEngine)
     engine.project_root = Path(__file__).resolve().parents[1]
-    # 2026-11-12 ACE+M：隔离本机 reports/strategy_m 产物。
-    engine.has_m_plan_today = lambda _today: False
+    engine.compute_e_preview = lambda _today: {"has_candidate": False}
     engine.config = {
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E_D"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
     }
     engine.load_positions = lambda: list(positions or [])
     if ac_leg:
@@ -68,7 +67,7 @@ def make_engine(
     )
     engine.load_today_e_signal = lambda _today: None
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E_D"
+    engine.active_strategy_name = lambda: "A_C_E"
     engine.is_b_strategy_removed = lambda: True
     return engine
 
@@ -204,7 +203,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
 
         self.assertTrue(selected.empty)
 
-    def test_current_priority_is_a_then_c_then_e_then_d(self) -> None:
+    def test_current_priority_is_a_then_c_then_e(self) -> None:
         for ac_leg, with_e, expected in (
             ("A", True, "A"),
             ("C", True, "C"),
@@ -217,115 +216,32 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                 buys = orders[orders["side"].astype(str).str.upper().eq("BUY")]
                 self.assertEqual(str(buys.iloc[0]["strategy_leg"]), expected)
 
-    def test_static_candidate_blocks_all_d_activity(self) -> None:
-        """任意非D正式候选存在时，状态机只输出D全活动阻断。"""
+    def test_retired_or_missing_leg_never_enters_ac_orders(self) -> None:
+        for leg in ("D", " d ", "UNKNOWN"):
+            with self.subTest(leg=leg):
+                engine = make_engine(ac_leg=leg)
+                _, decisions, orders = engine.build_mode1_plan("20260803")
+                self.assertTrue(orders.empty)
+                self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY", "ALLOW_E_SIGNAL"})
 
         engine = make_engine(ac_leg="A")
-        _state, decisions, _orders = engine.build_mode1_plan("20260803")
-        actions = set(decisions["action"].astype(str))
+        path, plan = engine.load_latest_abc_orders()
+        engine.load_latest_abc_orders = lambda: (path, plan.drop(columns="strategy_leg"))
+        _, decisions, orders = engine.build_mode1_plan("20260803")
+        self.assertTrue(orders.empty)
+        self.assertNotIn("ALLOW_ABC_BUY_PREVIEW", decisions["action"].tolist())
 
-        self.assertIn("BLOCK_D_INTRADAY_MONITOR", actions)
-        self.assertNotIn("BLOCK_D_INTRADAY_ENTRY", actions)
-        self.assertNotIn("ALLOW_D_INTRADAY_TRACKING_ONLY", actions)
+    def test_mixed_file_does_not_reactivate_retired_buy(self) -> None:
+        engine = make_engine(ac_leg="A")
+        path, plan = engine.load_latest_abc_orders()
+        legacy = plan.assign(strategy_leg="D", ts_code="000002.SZ")
+        engine.load_latest_abc_orders = lambda: (path, pd.concat([plan, legacy], ignore_index=True))
+        _, decisions, orders = engine.build_mode1_plan("20260803")
+        self.assertEqual(orders["strategy_leg"].tolist(), ["A"])
+        self.assertNotIn("D", decisions["strategy_leg"].tolist())
 
-    def test_any_strategy_candidate_blocks_d_scan_and_entry_all_day(self) -> None:
-        """A/C/E及未来新增策略的候选，均不能因执行窗口结束而释放D。"""
-
-        for action, leg in (
-            ("ALLOW_ABC_BUY_PREVIEW", "A"),
-            ("ALLOW_E_BUY", "E"),
-            ("ALLOW_ABC_BUY_PREVIEW", "C"),
-            ("ALLOW_F_BUY", "F"),
-        ):
-            decisions = pd.DataFrame([{
-                "action": action,
-                "strategy_leg": leg,
-                "side": "BUY",
-            }])
-            with (
-                patch_daemon("has_open_local_position", return_value=False),
-                patch_daemon("has_position_bought_today", return_value=False),
-                patch_daemon("_d_relay_pair_active_today", return_value=False),
-                patch_daemon("load_pending_buys", return_value=[]),
-                patch_daemon("_pov_active_today", return_value=False),
-            ):
-                monitor_allowed, monitor_reason = trading_daemon.d_intraday_monitor_gate(decisions)
-                entry_allowed, entry_reason = trading_daemon.d_intraday_entry_gate(decisions)
-
-            with self.subTest(strategy_leg=leg):
-                self.assertFalse(monitor_allowed)
-                self.assertFalse(entry_allowed)
-                self.assertIn("全日互斥", monitor_reason)
-                self.assertEqual(entry_reason, monitor_reason)
-
-    def test_non_d_pending_order_or_pov_blocks_all_d_activity(self) -> None:
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_D_INTRADAY_MONITOR",
-            "strategy_leg": "D",
-        }])
-
-        for pending, pov, expected in (
-            ([{"ts_code": "000001.SZ"}], False, "买单待确认"),
-            ([], True, "开仓POV"),
-        ):
-            with (
-                patch_daemon("has_open_local_position", return_value=False),
-                patch_daemon("has_position_bought_today", return_value=False),
-                patch_daemon("_d_relay_pair_active_today", return_value=False),
-                patch_daemon("load_pending_buys", return_value=pending),
-                patch_daemon("_pov_active_today", return_value=pov),
-            ):
-                monitor_allowed, monitor_reason = trading_daemon.d_intraday_monitor_gate(decisions)
-                entry_allowed, entry_reason = trading_daemon.d_intraday_entry_gate(decisions)
-
-            self.assertFalse(monitor_allowed)
-            self.assertFalse(entry_allowed)
-            self.assertIn(expected, monitor_reason)
-            self.assertEqual(entry_reason, monitor_reason)
-
-    def test_d_runs_only_when_position_candidate_and_plan_are_all_absent(self) -> None:
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_D_INTRADAY_MONITOR",
-            "strategy_leg": "D",
-        }])
-        with (
-            patch_daemon("has_open_local_position", return_value=False),
-            patch_daemon("has_position_bought_today", return_value=False),
-            patch_daemon("_d_relay_pair_active_today", return_value=False),
-            patch_daemon("load_pending_buys", return_value=[]),
-            patch_daemon("_pov_active_today", return_value=False),
-        ):
-            monitor_allowed, monitor_reason = trading_daemon.d_intraday_monitor_gate(decisions)
-            entry_allowed, entry_reason = trading_daemon.d_intraday_entry_gate(decisions)
-
-        self.assertTrue(monitor_allowed)
-        self.assertTrue(entry_allowed)
-        self.assertIn("无持仓、无非D正式候选", monitor_reason)
-        self.assertEqual(entry_reason, monitor_reason)
-
-    def test_direct_d_start_is_rejected_before_qmt_or_monitor_setup(self) -> None:
-        """即使绕过调度器直接调用D入口，候选总门也必须最先拦截。"""
-
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_E_BUY",
-            "strategy_leg": "E",
-            "side": "BUY",
-        }])
-        with (
-            patch_daemon("_strategy_d_monitor_running", return_value=False),
-            patch_daemon(
-                "d_intraday_monitor_gate",
-                return_value=(False, "今日存在E候选，D全日关闭"),
-            ),
-            patch_daemon("load_json_config") as load_config,
-            patch_daemon("logger", return_value=MagicMock()),
-        ):
-            trading_daemon.job_strategy_d(decisions)
-
-        load_config.assert_not_called()
-
-    def test_startup_recovery_restores_e_before_d_gate_rejects_d(self) -> None:
-        """盘中重启有E候选时应恢复E自己的重试，同时绝不启动D。"""
+    def test_startup_recovery_restores_e_retry(self) -> None:
+        """盘中重启有 E 候选时恢复 E 自己的重试。"""
 
         frozen_now = datetime.datetime(
             2026, 8, 24, 10, 0, tzinfo=trading_daemon.BEIJING_TZ
@@ -334,143 +250,26 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             "action": "ALLOW_E_BUY",
             "strategy_leg": "E",
             "side": "BUY",
-        }, {
-            "action": "BLOCK_D_INTRADAY_MONITOR",
-            "strategy_leg": "D",
         }])
         orders_path = Path("e_orders.csv")
         with (
             patch_daemon("now_beijing", return_value=frozen_now),
             patch_daemon("is_trade_day", return_value=True),
             patch_daemon("load_pending_buys", return_value=[]),
-            patch_daemon("_d_relay_pair_active_today", return_value=False),
             patch_daemon("_pov_active_today", return_value=False),
-            patch_daemon("_strategy_d_monitor_running", return_value=False),
             patch_daemon(
                 "read_cached_combined_decisions",
                 return_value=(decisions, orders_path),
             ),
-            patch_daemon("intraday_history_is_complete", return_value=True),
-            patch_daemon(
-                "_strategy_d_checkpoint_recovery_check",
-                return_value=SimpleNamespace(ok=False, reason="无检查点"),
-            ),
             patch_daemon("_e_retry_running", return_value=False),
             patch_daemon("_start_e_retry_thread") as start_e,
-            patch_daemon(
-                "d_intraday_monitor_gate",
-                return_value=(False, "今日存在E候选，D全日关闭"),
-            ),
-            patch_daemon("job_strategy_d") as start_d,
             patch_daemon("logger", return_value=MagicMock()),
         ):
-            trading_daemon.startup_catchup_strategy_d()
+            trading_daemon.startup_catchup_opening_buy()
 
         start_e.assert_called_once()
         self.assertEqual(start_e.call_args.args[0], orders_path)
         self.assertIs(start_e.call_args.args[1], decisions)
-        start_d.assert_not_called()
-
-    def test_late_start_with_no_position_or_non_d_candidate_starts_d_backfill(self) -> None:
-        """检查点因版本变化失效时，只要总门通过仍应启动D并交给QMT 1m回补。"""
-
-        frozen_now = datetime.datetime(
-            2026, 9, 3, 9, 44, tzinfo=trading_daemon.BEIJING_TZ
-        )
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_D_INTRADAY_MONITOR",
-            "strategy_leg": "D",
-        }])
-        with (
-            patch_daemon("now_beijing", return_value=frozen_now),
-            patch_daemon("is_trade_day", return_value=True),
-            patch_daemon("load_pending_buys", return_value=[]),
-            patch_daemon("_d_relay_pair_active_today", return_value=False),
-            patch_daemon("_pov_active_today", return_value=False),
-            patch_daemon("_strategy_d_monitor_running", return_value=False),
-            patch_daemon(
-                "read_cached_combined_decisions",
-                return_value=(decisions, Path("d_orders.csv")),
-            ),
-            patch_daemon("has_position_bought_today", return_value=False),
-            patch_daemon("has_open_local_position", return_value=False),
-            patch_daemon("intraday_history_is_complete", return_value=False),
-            patch_daemon(
-                "_strategy_d_checkpoint_recovery_check",
-                return_value=SimpleNamespace(ok=False, reason="D策略代码或配置已变化"),
-            ),
-            patch_daemon(
-                "_strategy_d_release_signal_clock",
-                return_value=(
-                    {
-                        "strategy_mode": "FACTOR_UNION",
-                        "release_id": "D_TEST_MORNING",
-                    },
-                    SimpleNamespace(
-                        last_signal_hhmm=1000,
-                        reseal_time_buckets=("0930_1000",),
-                    ),
-                ),
-            ),
-            patch_daemon("job_strategy_d") as start_d,
-            patch_daemon("logger", return_value=MagicMock()),
-        ):
-            trading_daemon.startup_catchup_strategy_d()
-
-        start_d.assert_called_once_with(decisions)
-
-    def test_restart_after_d_release_window_does_not_restart_market_scan(self) -> None:
-        """发布窗口结束后daemon恢复不得重新制造无交易价值的QMT负载。"""
-
-        frozen_now = datetime.datetime(
-            2026, 9, 3, 13, 57, tzinfo=trading_daemon.BEIJING_TZ
-        )
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_D_INTRADAY_MONITOR",
-            "strategy_leg": "D",
-        }])
-        log = MagicMock()
-        with (
-            patch_daemon("now_beijing", return_value=frozen_now),
-            patch_daemon("is_trade_day", return_value=True),
-            patch_daemon("load_pending_buys", return_value=[]),
-            patch_daemon("_d_relay_pair_active_today", return_value=False),
-            patch_daemon("_pov_active_today", return_value=False),
-            patch_daemon("_strategy_d_monitor_running", return_value=False),
-            patch_daemon(
-                "read_cached_combined_decisions",
-                return_value=(decisions, Path("d_orders.csv")),
-            ),
-            patch_daemon(
-                "d_intraday_monitor_gate",
-                return_value=(True, "无持仓且无非D候选"),
-            ),
-            patch_daemon(
-                "_strategy_d_release_signal_clock",
-                return_value=(
-                    {
-                        "strategy_mode": "FACTOR_UNION",
-                        "release_id": "D_TEST_MORNING",
-                    },
-                    SimpleNamespace(
-                        last_signal_hhmm=1000,
-                        reseal_time_buckets=("0930_1000",),
-                    ),
-                ),
-            ),
-            patch_daemon("job_strategy_d") as start_d,
-            patch_daemon("logger", return_value=log),
-        ):
-            trading_daemon.startup_catchup_strategy_d()
-
-        start_d.assert_not_called()
-        rendered = "\n".join(
-            str(call.args[0]) % tuple(call.args[1:])
-            for call in log.warning.call_args_list
-            if call.args
-        )
-        self.assertIn("最后信号分钟=10:00", rendered)
-        self.assertIn("不启动全市场扫描或QMT分钟线回补", rendered)
 
     def test_blocked_e_run_records_priority_and_counterfactual_candidate_result(self) -> None:
         """A阻断正式信号后，E候选仍应独立计算并写入可审计字段。"""
@@ -591,16 +390,14 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         read_csv.assert_not_called()
 
     def test_close_pipeline_candidate_summary_reads_artifacts_only(self) -> None:
-        """候选统计只读ACDE既有产物，并正确识别空CSV和D的BUY记录。"""
+        """候选统计只读 A/C/E 既有产物并正确识别空 CSV。"""
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ac_dir = root / "reports" / "paper_trade" / "ab_filtered_daily_ops"
             e_dir = root / "reports" / "strategy_e"
-            d_dir = root / "reports" / "strategy_d"
             ac_dir.mkdir(parents=True)
             e_dir.mkdir(parents=True)
-            d_dir.mkdir(parents=True)
 
             pd.DataFrame([
                 {"candidate_rank": 2, "ts_code": "300002.SZ", "name": "A第二名"},
@@ -612,16 +409,10 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             pd.DataFrame(columns=["ts_code", "name"]).to_csv(
                 e_dir / "e_signal_20260821_candidates.csv", index=False
             )
-            pd.DataFrame([
-                {"signal_type": "WATCH", "ts_code": "600001.SH", "name": "D观察"},
-                {"signal_type": "BUY", "ts_code": "600002.SH", "name": "D候选"},
-            ]).to_csv(d_dir / "intraday_signals_20260821.csv", index=False)
-
             with patch_daemon("PROJECT_ROOT", root):
                 a_item = trading_daemon._read_close_candidate_artifact("A", "20260821")
                 c_item = trading_daemon._read_close_candidate_artifact("C", "20260821")
                 e_item = trading_daemon._read_close_candidate_artifact("E", "20260821")
-                d_item = trading_daemon._read_close_candidate_artifact("D", "20260821")
 
         self.assertEqual(a_item["candidate_count"], 2)
         self.assertEqual(a_item["first_candidate"], "300001.SZ A第一名")
@@ -629,13 +420,8 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertEqual(c_item["candidate_count"], 0)
         self.assertTrue(e_item["calculated"])
         self.assertEqual(e_item["candidate_count"], 0)
-        self.assertEqual(d_item["candidate_count"], 1)
-        self.assertEqual(d_item["first_candidate"], "600002.SH D候选")
-        self.assertIn("WATCH记录=1", d_item["detail"])
 
-    def test_close_pipeline_summary_does_not_call_missing_artifact_no_candidate(self) -> None:
-        """D产物缺失只能记为未知，不能误报为D确实没有候选。"""
-
+    def test_close_pipeline_summary_only_reports_active_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ac_dir = root / "reports" / "paper_trade" / "ab_filtered_daily_ops"
@@ -659,8 +445,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                 trading_daemon._log_close_pipeline_candidate_summary("20260821")
 
         message = str(log.info.call_args.args[0])
-        self.assertIn("④ D盘中兜底：未完成统计", message)
-        self.assertIn("不能据此断言D无候选", message)
+        self.assertNotIn("D盘中兜底", message)
         self.assertIn("① A主策略：已计算｜候选1只｜第一名 300016.SZ 北陆药业", message)
         self.assertIn("② C强势龙头：已计算｜候选0只", message)
         self.assertIn("③ E策略：已计算｜候选0只", message)
@@ -706,23 +491,9 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertIn("① A主策略：已计算｜候选2只｜第一名 301132.SZ 满坤科技", body)
         self.assertIn("② C强势龙头：已计算｜候选0只", body)
         self.assertIn("③ E策略：已计算｜候选1只｜第一名 300030.SZ 阳普医疗", body)
-        self.assertIn("④ D盘中兜底：未完成统计", body)
+        self.assertNotIn("D盘中兜底", body)
         self.assertNotIn("┃", body)
         self.assertEqual(pushed["signal_dates"], ["20261030"])
-
-    def test_d_shared_proxy_checks_release_certification_before_buy(self) -> None:
-        proxy = trading_daemon.SharedQMTBrokerProxy({"adapter": "qmt"})
-        with (
-            patch(
-                "src.live_order_gateway.LiveOrderGateway.assert_real_order_allowed",
-                side_effect=RuntimeError("认证失效"),
-            ) as gate,
-            patch_daemon("_qmt_get") as qmt_get,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "认证失效"):
-                proxy.place_order(SimpleNamespace(side="BUY"))
-        gate.assert_called_once_with("A_SYSTEM_REAL_ORDER_CONFIRMED", side="BUY")
-        qmt_get.assert_not_called()
 
     def test_opening_buy_gate_block_never_claims_pov_handoff(self) -> None:
         decisions = pd.DataFrame([{"action": "ALLOW_ABC_BUY_PREVIEW"}])
@@ -730,7 +501,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         with (
             patch_daemon("check_and_close_positions"),
             patch_daemon("confirm_pending_premarket_buys"),
-            patch_daemon("_d_relay_pair_active_today", return_value=False),
             patch_daemon("_pov_active_today", return_value=False),
             patch_daemon("has_position_bought_today", return_value=False),
             patch_daemon("load_pending_buys", return_value=[]),
@@ -738,7 +508,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                 "load_combined_decisions",
                 return_value=(decisions, Path("orders.csv")),
             ),
-            patch_daemon("d_intraday_monitor_gate", return_value=(False, "A占用")),
             patch_daemon(
                 "_new_buy_execution_gate",
                 return_value=(False, "认证状态=FAIL_STRICT_RELEASE_REQUIRED"),
@@ -838,7 +607,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertIn("FAIL_STRICT_RELEASE_REQUIRED", body)
         self.assertIn("不会自动或建议手动绕过", body)
 
-    def test_expired_candidate_notification_keeps_d_closed_all_day(self) -> None:
+    def test_expired_candidate_notification_rejects_late_buy(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             state_path = Path(temporary) / "open_plan_push.json"
             previous = daemon_reports._last_final_plan
@@ -868,8 +637,8 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
 
         _event, title, body = notify.call_args.args[:3]
         self.assertIn("原候选已错过执行窗口", title)
-        self.assertIn("全日互斥规则阻断D", body)
-        self.assertIn("D今日不扫描、不记录、不下单", body)
+        self.assertIn("补仓窗口已结束", body)
+        self.assertIn("不追买原候选", body)
 
     def test_existing_position_blocks_all_new_buys(self) -> None:
         engine = make_engine(
@@ -889,8 +658,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             and orders.get("side", pd.Series(dtype=str)).astype(str).str.upper().eq("BUY").any()
         )
         self.assertIn("BLOCK_ABC_BUY", set(decisions["action"]))
-        self.assertIn("BLOCK_D_INTRADAY_MONITOR", set(decisions["action"]))
-        self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
 
     def test_certification_validator(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -1083,10 +850,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             "③ E策略：不触发（当前有持仓）｜候选 300001.SZ 测试E",
         ):
             self.assertIn(expected, message)
-        self.assertIn(
-            "④ D盘中兜底：不启动｜券商仍有本系统策略仓",
-            message,
-        )
+        self.assertNotIn("D盘中兜底", message)
         log.warning.assert_not_called()
 
 

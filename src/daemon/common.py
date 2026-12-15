@@ -190,7 +190,7 @@ SCHEDULE = [
     datetime.time(8, 50),   # 早盘推送：今日开仓计划（读昨晚缓存的轻活，不与09:00生成任务抢时间）
     datetime.time(9, 0),    # 盘前：提前生成/刷新组合状态机，避免09:20才开始算买入决策
     datetime.time(9, 20),   # 盘前：平仓检查 + 组合状态机复核 + 按涨停价预挂买入
-    datetime.time(9, 23),   # 集合竞价：D接力仅提交盘口可安全承接的部分
+    datetime.time(9, 23),   # 盘前重查到期持仓，避免09:20任务延迟
     datetime.time(9, 26),   # 集合竞价成交后：同步实盘持仓，刷新今日买入决策
     datetime.time(9, 30),   # 开盘：若9:20预挂未成功则补充买入
     datetime.time(9, 35),   # 开仓核查：计划没买成必有推送提醒（不允许无声漏买）
@@ -234,11 +234,8 @@ LEGACY_E_CAPACITY_FILE = PROJECT_ROOT / "data" / "processed" / "e2_capacity_hist
 EXIT_EXECUTION_STATE_FILE = (
     PROJECT_ROOT / "data" / "processed" / "exit_execution_state.json"
 )
-D_RELAY_PAIR_STATE_FILE = PROJECT_ROOT / "data" / "state" / "d_relay_pair_state.json"
-D_RELAY_PAIR_EXEC_LOG = PROJECT_ROOT / "reports" / "d_relay_pair_execution_log.csv"
 HEARTBEAT_FILE = PROJECT_ROOT / "logs" / "daemon_heartbeat.txt"
 BROKER_HEALTH_FILE = PROJECT_ROOT / "logs" / "broker_health.json"
-D_MONITOR_PID_FILE = PROJECT_ROOT / "logs" / "strategy_d_monitor.pid"
 QMT_LAST_SUCCESS_FILE = PROJECT_ROOT / "logs" / "qmt_last_success.json"
 CALENDAR_STALE_WARNED: set[str] = set()
 _TRADE_CALENDAR_CACHE: dict[str, Any] = {
@@ -261,13 +258,10 @@ _exit_execution_state_lock = threading.RLock()
 # 卖出生命周期互斥：与_qmt_lock（只保护单次QMT调用）职责不同。该锁覆盖
 # 下单→确认→撤单→终态回写，避免POV和14:55主平仓交叉冻结/重复卖出。
 _exit_sell_lock = threading.RLock()
-_d_relay_pair_state_lock = threading.RLock()
-_d_relay_pair_thread_lock = threading.Lock()
 _EXIT_POV_REMARK_PREFIX = "POV平滑卖"
-_D_RELAY_SELL_REMARK_PREFIX = "D接力卖-"
 _SYSTEM_EXIT_REMARK_PREFIXES = (
     _EXIT_POV_REMARK_PREFIX,
-    _D_RELAY_SELL_REMARK_PREFIX,
+    "D接力卖-",  # 旧版卖单仍需识别，防止叠加委托
     "ABC平仓-",
     "看门狗补挂-",
     "盘中止盈",
@@ -776,7 +770,7 @@ _ONCE_PER_STATE: dict[str, float] = {}
 _ONCE_PER_ATTEMPT: dict[str, float] = {}
 _PROCESS_RECOVERY_EVENT = threading.Event()
 # 兼容现有运维测试/诊断名；所有致命交易状态统一由同一个进程恢复门控制，
-# 避免QMT、D、盘前订单各自同时发起退出和重复通知。
+# 避免QMT、盘前订单各自同时发起退出和重复通知。
 _QMT_FATAL_RESTART_EVENT = _PROCESS_RECOVERY_EVENT
 
 # Windows 套接字/句柄资源耗尽类错误码。出现这些说明系统资源已经见底，
@@ -807,7 +801,7 @@ def _request_process_recovery(
 ) -> bool:
     """统一请求整进程恢复；同一进程只允许一个恢复发起者。
 
-    券商已受理后的本地状态失败、D成交回写失败和QMT底层永久卡死都不能
+    券商已受理后的本地状态失败、成交回写失败和QMT底层永久卡死都不能
     在线程内继续。退出后keeper只负责重新拉起；新进程必须先通过交易恢复
     门禁，再启动开仓/平仓线程。
     """

@@ -121,7 +121,7 @@ class StrategyEAlignmentTests(unittest.TestCase):
         )
         self.assertEqual(
             metrics["strict_asof_leg_counts"],
-            {"A": 84, "C": 63, "E": 27, "D": 0},
+            {"A": 84, "C": 63, "E": 27},
         )
 
     def test_production_spec_has_40_rules_and_no_future_columns(self) -> None:

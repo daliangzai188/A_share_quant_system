@@ -1,11 +1,11 @@
-"""按严格as-of口径检查D/A/E/C。
+"""按严格as-of口径检查A/C/E。
 
 本脚本只写研究报告，不修改实盘开关、发布冻结或券商状态。核心约束：
 
 1. 历史成交概率只读逐日as-of评分，训练截止日必须早于信号日；
-2. A/C/E按T+1开盘买，D按信号日涨停价买；统一处理前复权、涨跌停、
+2. A/C/E按T+1开盘买；统一处理前复权、涨跌停、
    卖出延期、双边滑点和日期化费用；
-3. 旧研究函数保留信号日串行回放；正式组合另用真实开仓日回放，按A>C>E>D裁决；
+3. 旧研究函数保留信号日串行回放；正式组合另用真实开仓日回放，按A>C>E裁决；
 4. 对每条腿做“有该腿/删除该腿”组合边际比较；
 5. 同时报告Wilson胜率区间、bootstrap平均收益区间、样本外状态和容量缺口。
 
@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
 import json
 import math
 from pathlib import Path
@@ -30,7 +29,6 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from research import certify_current_executable_portfolio as cert  # noqa: E402
-from research.backtest_strategy_d import build_daily_candidate_ledger  # noqa: E402
 from src.fixed_rule_execution import trade_return_details  # noqa: E402
 from src.ac_rules import (  # noqa: E402
     condition_strategy_config,
@@ -39,19 +37,12 @@ from src.ac_rules import (  # noqa: E402
     reject_strategy_risk_mask,
 )
 from research.verify_strategy_e_alignment import load_historical_bucketed_pool  # noqa: E402
-from src.adjusted_returns import linked_forward_adjusted_return  # noqa: E402
-from src.market_rules import (  # noqa: E402
-    fixed_close_sell_executable,
-    listing_trade_day_number,
-    price_limit_pct,
-)
 from src.mechanical_compound import (  # noqa: E402
     MECHANICAL_COMPOUND_STANDARD_ID,
     mechanical_compound,
     mechanical_compound_frame,
 )
 from src.paper_candidate_generator import PaperCandidateGenerator  # noqa: E402
-from src.strategy_d_spec import historical_candidate_mask  # noqa: E402
 from src.strict_asof import (  # noqa: E402
     PointInTimeContract,
     STRICT_ASOF_STANDARD_ID,
@@ -76,14 +67,12 @@ START = "20240630"
 END = "20260630"
 STRICT_SOURCE = ROOT / "data" / "processed" / "limit_up_fill_scored_asof.csv"
 OLD_AC = ROOT / "reports" / "ac_daily_candidates" / "ac_daily_candidates.csv"
-OLD_D = ROOT / "reports" / "strategy_d" / "d_daily_candidates.csv"
 OLD_E = ROOT / "reports" / "strategy_e_samples" / "e_r1_daily_candidates_full.csv"
 STRATEGY_CONFIG = ROOT / "config" / "strategy_config.json"
 POSITIONS = ROOT / "data" / "processed" / "positions.json"
 OUT = ROOT / "reports" / "strict_live_strategy_audit"
 
 POSITION_PCT = float(cert.POSITION_PCT)
-D_FILL_STRESS = 0.80
 COMMISSION_RATE = float(cert._ANALYSIS_CONFIG.get("commission_rate", 0.0003))
 TRANSFER_FEE_RATE = float(cert._ANALYSIS_CONFIG.get("transfer_fee_rate", 0.00001))
 STAMP_TAX_SCHEDULE = cert._ANALYSIS_CONFIG.get("stamp_tax_schedule")
@@ -263,123 +252,6 @@ def build_ac(
     return pd.DataFrame(rows).sort_values("signal_date").reset_index(drop=True)
 
 
-@dataclass
-class DailyData:
-    trade_dates: list[str]
-    index: dict[str, int]
-    stock_basic: pd.DataFrame
-    cache: dict[str, pd.DataFrame]
-
-    def day(self, date: str) -> pd.DataFrame:
-        if date not in self.cache:
-            path = ROOT / "data" / "raw" / "daily" / f"{date}.csv"
-            self.cache[date] = (
-                pd.read_csv(path, dtype={"ts_code": str}, low_memory=False).set_index("ts_code")
-                if path.exists()
-                else pd.DataFrame()
-            )
-        return self.cache[date]
-
-
-def daily_data() -> DailyData:
-    calendar = pd.read_csv(ROOT / "data" / "raw" / "trade_calendar.csv", dtype=str)
-    calendar = calendar[calendar["is_open"].astype(str).isin({"1", "1.0", "True"})]
-    dates = sorted(calendar["cal_date"].astype(str))
-    basic = pd.read_csv(
-        ROOT / "data" / "raw" / "stock_basic" / "stock_basic_all.csv",
-        dtype=str,
-        low_memory=False,
-    ).drop_duplicates("ts_code", keep="last").set_index("ts_code")
-    return DailyData(dates, {date: index for index, date in enumerate(dates)}, basic, {})
-
-
-def d_execution(row: pd.Series, data: DailyData) -> dict[str, Any]:
-    signal_date = str(row["signal_date"])
-    ts_code = str(row["ts_code"])
-    signal_index = data.index.get(signal_date)
-    if signal_index is None:
-        return {"status": "NO_CALENDAR"}
-    buy_price = float(row["limit_close"])
-    name = str(row.get("name", ""))
-    list_date = ""
-    if ts_code in data.stock_basic.index:
-        basic = data.stock_basic.loc[ts_code]
-        name = name or str(basic.get("name", ""))
-        list_date = str(basic.get("list_date", "")).replace(".0", "")
-    last_status = "SELL_UNRESOLVED"
-    for offset in range(2, 6):
-        if signal_index + offset >= len(data.trade_dates):
-            break
-        exit_date = data.trade_dates[signal_index + offset]
-        frame = data.day(exit_date)
-        if frame.empty or ts_code not in frame.index:
-            last_status = "NO_PRICE"
-            continue
-        exit_row = frame.loc[ts_code]
-        pre_close = float(exit_row.get("pre_close", 0) or 0)
-        close = float(exit_row.get("close", 0) or 0)
-        listing_day = listing_trade_day_number(list_date, exit_date, data.trade_dates)
-        limit_pct = price_limit_pct(
-            ts_code, name=name, trade_date=exit_date, listing_day_number=listing_day
-        )
-        if pre_close > 0 and not fixed_close_sell_executable(
-            pre_close=pre_close, close_price=close, limit_pct=limit_pct
-        ):
-            last_status = "LIMIT_DOWN_DELAY"
-            continue
-        if close <= 0:
-            last_status = "BAD_PRICE"
-            continue
-        try:
-            stock_return = linked_forward_adjusted_return(
-                ts_code=ts_code,
-                buy_date=signal_date,
-                buy_price=buy_price,
-                sell_date=exit_date,
-                sell_price=close * 0.999,
-                trade_dates=data.trade_dates,
-                daily_loader=data.day,
-            )
-        except ValueError:
-            last_status = "NO_ADJUSTED_PRICE"
-            continue
-        return {
-            "status": "OK",
-            "buy_date": signal_date,
-            "exit_date": exit_date,
-            "stock_return_before_fees": stock_return,
-            "account_return": account_return(
-                stock_return, exit_date, POSITION_PCT * D_FILL_STRESS
-            ),
-        }
-    return {"status": last_status}
-
-
-def build_d(source: pd.DataFrame, data: DailyData) -> pd.DataFrame:
-    pool = source[
-        historical_candidate_mask(
-            source,
-            min_fill_probability=0.80,
-            allowed_segments={"sh_main", "sz_main", "chi_next", "star", "bj"},
-        )
-        & source["trade_date"].between(START, END)
-    ].copy()
-    picks = build_daily_candidate_ledger(pool)
-    rows: list[dict[str, Any]] = []
-    for _, row in picks.iterrows():
-        execution = d_execution(row, data)
-        rows.append(
-            {
-                "signal_date": str(row["signal_date"]),
-                "strategy_leg": "D",
-                "ts_code": str(row["ts_code"]),
-                "name": str(row.get("name", "")),
-                **execution,
-            }
-        )
-    return pd.DataFrame(rows).sort_values("signal_date").reset_index(drop=True)
-
-
 def add_fixed_open_outcomes(picks: pd.DataFrame, spec: dict[str, Any]) -> pd.DataFrame:
     rows: list[dict[str, Any]] = []
     for _, row in picks.sort_values("trade_date").iterrows():
@@ -422,6 +294,20 @@ def build_e() -> tuple[pd.DataFrame, pd.DataFrame]:
     return add_fixed_open_outcomes(pre_gate, spec), add_fixed_open_outcomes(post_gate, spec)
 
 
+def build_ace_legs() -> tuple[dict[str, pd.DataFrame], dict[str, Any]]:
+    """在当前严格窗口收盘计划上复用三腿的生产选股条件。"""
+    _, audit = source_audit()
+    if not audit.get("passed"):
+        raise RuntimeError("严格as-of源审计未通过")
+    ac = build_ac(STRICT_SOURCE)
+    _, e = build_e()
+    return {
+        "A": ac[ac["strategy_leg"].eq("A")].copy(),
+        "C": ac[ac["strategy_leg"].eq("C")].copy(),
+        "E": e.copy(),
+    }, audit
+
+
 def candidate_map(frame: pd.DataFrame) -> dict[str, dict[str, Any]]:
     valid = frame[frame["status"].astype(str).eq("OK")].copy()
     return {
@@ -436,18 +322,16 @@ def action_candidate_map(
 ) -> dict[str, dict[str, Any]]:
     """把候选映射到真实资金开仓日，而不是策略信号日。
 
-    D在信号日盘中开仓，所以开仓日就是 ``signal_date``；A/C/E在前一交易日
-    收盘后形成计划，并于 ``buy_date`` 开盘执行。把四腿都压到signal_date会让
-    D错误地使用尚未产生的未来候选参与排序，因此该映射只供可执行组合认证。
+    A/C/E在上一交易日收盘后形成计划，于 buy_date 开盘执行。
     """
 
     normalized_leg = str(leg).strip().upper()
-    if normalized_leg not in {"A", "C", "D", "E"}:
+    if normalized_leg not in {"A", "C", "E"}:
         raise ValueError(f"未知策略腿：{leg}")
     valid = frame[frame["status"].astype(str).eq("OK")].copy()
     if valid.empty:
         return {}
-    entry_column = "signal_date" if normalized_leg == "D" else "buy_date"
+    entry_column = "buy_date"
     if entry_column not in valid.columns:
         raise KeyError(f"{normalized_leg}候选缺少真实开仓日字段{entry_column}")
     valid["signal_date"] = date_text(valid["signal_date"])
@@ -483,7 +367,7 @@ def replay(
     equity = 1.0
     occupied_until = occupied_leg = occupied_code = occupied_name = ""
     rows: list[dict[str, Any]] = []
-    priority = ("A", "E", "C")
+    priority = ("A", "C", "E")
     for signal_date in baseline_dates():
         if occupied_until and signal_date < occupied_until:
             rows.append(
@@ -496,20 +380,12 @@ def replay(
                 }
             )
             continue
-        blocking_handoff = bool(
-            occupied_until
-            and signal_date == occupied_until
-            and not cert.hit_limit_up(signal_date, occupied_code, occupied_name)
-        )
         occupied_until = occupied_leg = occupied_code = occupied_name = ""
         selected: dict[str, Any] | None = None
-        if "D" in enabled and signal_date in maps["D"] and not blocking_handoff:
-            selected = maps["D"][signal_date]
-        else:
-            for leg in priority:
-                if leg in enabled and signal_date in maps[leg]:
-                    selected = maps[leg][signal_date]
-                    break
+        for leg in priority:
+            if leg in enabled and signal_date in maps[leg]:
+                selected = maps[leg][signal_date]
+                break
         if selected is None:
             rows.append(
                 {
@@ -547,14 +423,14 @@ def replay(
 
 def replay_by_action_date(
     legs: dict[str, pd.DataFrame],
-    priority: tuple[str, ...] | list[str] = ("A", "C", "E", "D"),
+    priority: tuple[str, ...] | list[str] = ("A", "C", "E"),
     *,
     action_dates: list[str] | None = None,
 ) -> pd.DataFrame:
     """按真实开仓日重放单账户组合。
 
-    可执行语义固定为：上一交易日收盘后生成的A/C/E计划先按传入顺序选择；
-    三者均无计划时，才允许当日D盘中策略。持仓在退出日收盘才释放，因此退出日
+    可执行语义固定为：上一交易日收盘后生成的计划按 A>C>E 选择；
+    持仓在退出日收盘才释放，因此退出日
     本身仍视为占仓，最早下一交易日才允许新开仓。
 
     ``action_dates`` 仅用于单元测试注入微型交易日历；正式调用必须留空并读取
@@ -564,6 +440,8 @@ def replay_by_action_date(
     normalized_priority = tuple(str(leg).strip().upper() for leg in priority)
     if set(normalized_priority) != set(legs) or len(normalized_priority) != len(legs):
         raise ValueError("真实开仓日回放的priority必须与legs一一对应且不得重复")
+    if normalized_priority != tuple(leg for leg in ("A", "C", "E") if leg in legs):
+        raise ValueError("真实开仓日回放仅允许 A>C>E 及其保序子集")
     maps = {
         leg: action_candidate_map(legs[leg], leg)
         for leg in normalized_priority
@@ -646,6 +524,22 @@ def replay_by_action_date(
     return detail
 
 
+def assert_replay_identity(by_action: pd.DataFrame, by_signal: pd.DataFrame) -> None:
+    """剔除旧策略后，收盘候选的信号日与买入日回放须逐笔一致。"""
+    columns = ["signal_date", "strategy_leg", "ts_code", "exit_date", "account_return", "equity_after"]
+
+    def trades(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.loc[frame["status"].eq("EXECUTED"), columns].reset_index(drop=True)
+
+    try:
+        pd.testing.assert_frame_equal(
+            trades(by_action), trades(by_signal), check_dtype=False,
+            check_exact=False, rtol=0.0, atol=1e-12,
+        )
+    except AssertionError as exc:
+        raise RuntimeError("A/C/E 按真实开仓日与收盘信号回放的逐笔结果不一致") from exc
+
+
 def combo_metrics(detail: pd.DataFrame, low: str = START, high: str = END) -> dict[str, Any]:
     sample = detail[detail["signal_date"].between(low, high)].copy()
     trades = sample[sample["status"].eq("EXECUTED")].copy()
@@ -690,7 +584,7 @@ def identity_comparison(
 
 
 def local_live_counts() -> dict[str, int]:
-    result = {leg: 0 for leg in ("D", "A", "E", "C")}
+    result = {leg: 0 for leg in ("A", "C", "E")}
     if not POSITIONS.exists():
         return result
     payload = json.loads(POSITIONS.read_text(encoding="utf-8-sig"))
@@ -715,21 +609,20 @@ def markdown_metric(metrics: dict[str, Any]) -> str:
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    source, audit = source_audit()
-    data = daily_data()
+    _, audit = source_audit()
     ac = build_ac(STRICT_SOURCE)
-    strategy_d = build_d(source, data)
     e_pre, strategy_e = build_e()
 
     strategy_a = ac[ac["strategy_leg"].eq("A")].copy()
     strategy_c = ac[ac["strategy_leg"].eq("C")].copy()
-    legs = {"D": strategy_d, "A": strategy_a, "E": strategy_e, "C": strategy_c}
+    legs = {"A": strategy_a, "C": strategy_c, "E": strategy_e}
     for leg, frame in legs.items():
         frame.to_csv(OUT / f"strict_{leg.lower()}_candidates.csv", index=False, encoding="utf-8-sig")
     e_pre.to_csv(OUT / "strict_e_pre_gate_candidates.csv", index=False, encoding="utf-8-sig")
 
     metric_rows: list[dict[str, Any]] = []
-    for offset, (leg, frame) in enumerate(legs.items()):
+    for leg, frame in legs.items():
+        offset = {"A": 1, "C": 3, "E": 2}[leg]  # 保持各腿原有抽样种子。
         executed = frame[frame["status"].astype(str).eq("OK")]
         metric_rows.append(
             {"strategy_leg": leg, "sample_scope": "strict_all_candidates", **return_metrics(
@@ -758,14 +651,11 @@ def main() -> None:
 
     old_ac = pd.read_csv(OLD_AC, dtype=str, low_memory=False)
     old_ac = old_ac[old_ac["leg"].isin({"A", "C"})]
-    old_d = pd.read_csv(OLD_D, dtype=str, low_memory=False)
-    old_d = old_d[date_text(old_d["signal_date"]).between(START, END)]
     old_e = pd.read_csv(OLD_E, dtype=str, low_memory=False)
     identity_rows: list[dict[str, Any]] = []
     identity_details: list[pd.DataFrame] = []
     for args in (
         ("A/C", old_ac, ac, "signal_date", "ts_code"),
-        ("D", old_d, strategy_d, "signal_date", "ts_code"),
         ("E_PRE_GATE", old_e, e_pre, "trade_date", "ts_code"),
     ):
         summary, detail = identity_comparison(*args)
@@ -777,7 +667,7 @@ def main() -> None:
         OUT / "candidate_identity_changes.csv", index=False, encoding="utf-8-sig"
     )
 
-    executable_priority = ("A", "C", "E", "D")
+    executable_priority = ("A", "C", "E")
     full = replay_by_action_date(legs, executable_priority)
     full.to_csv(OUT / "strict_portfolio_daily.csv", index=False, encoding="utf-8-sig")
     full_metrics = combo_metrics(full)
@@ -838,13 +728,11 @@ def main() -> None:
     identity_by_leg = identity.set_index("strategy_leg")
     live_counts = local_live_counts()
     release_facts = {
-        "D": {"untouched_oos": False, "existing_release_gate": "FAIL_SAMPLE_LT_50"},
         "A": {"untouched_oos": False, "existing_release_gate": "INVALIDATED_BY_B_REMOVAL"},
         "E": {"untouched_oos": False, "existing_release_gate": "ALIGNMENT_FAIL_AND_GATE_NONINFERIOR_FAIL"},
         "C": {"untouched_oos": False, "existing_release_gate": "INVALIDATED_BY_B_REMOVAL"},
     }
     verdicts = {
-        "D": "DO_NOT_LIVE_CURRENT_VERSION",
         "A": "PAUSE_PENDING_STRICT_RELEASE",
         "E": "DO_NOT_LIVE_CURRENT_VERSION",
         "C": "PAUSE_PENDING_STRICT_RELEASE",
@@ -858,7 +746,7 @@ def main() -> None:
         gates = {
             "source_asof_passed": bool(audit["passed"]),
             "existing_strategy_release_gate_passed": False,
-            "invalid_certification_blocks_this_buy_path": leg != "D",
+            "invalid_certification_blocks_this_buy_path": True,
             "candidate_identity_unchanged": changed == 0,
             "sample_count_at_least_50": int(metric["trade_count"]) >= 50,
             "win_rate_point_above_50pct": float(metric["win_rate"]) > 0.50,
@@ -905,11 +793,10 @@ def main() -> None:
         "source_audit": audit,
         "methodology": {
             "selection": "固定当前规则，不重新调参；历史成交评分逐日as-of",
-            "execution": "A/C/E为T+1开盘，D为信号日涨停价；涨停买不到、跌停卖出延期",
-            "returns": "前复权链接、买卖各0.1%滑点（D买入为涨停价）、日期化费用",
+            "execution": "A/C/E为T+1开盘；涨停买不到、跌停卖出延期",
+            "returns": "前复权链接、买卖各0.1%滑点、日期化费用",
             "position": POSITION_PCT,
-            "d_fill_stress": D_FILL_STRESS,
-            "portfolio": "A>C>E>D；按真实开仓日单账户串行占仓，退出日收盘后释放资金",
+            "portfolio": "A>C>E；按真实开仓日单账户串行占仓，退出日收盘后释放资金",
         },
         "strict_leg_metrics": metric_rows,
         "strict_combo": full_metrics,
@@ -919,15 +806,11 @@ def main() -> None:
         "local_open_position_counts": live_counts,
         "live_execution_gate_audit": {
             "A_C_E": "真实BUY入口调用LiveOrderGateway；认证失效会拒绝新增BUY",
-            "D": (
-                "monitor_strategy_d_intraday.StrategyDMonitor通过SharedQMTBrokerProxy下单；"
-                "该代理在BUY唯一落点调用同一LiveOrderGateway认证门禁"
-            ),
             "sell": "LiveOrderGateway仅对BUY检查发布认证，已有持仓SELL不受认证失效影响",
         },
-        "global_buy_gate_note": "A/C/D/E所有真实BUY路径均受同一发布认证门禁约束",
+        "global_buy_gate_note": "A/C/E所有真实BUY路径均受同一发布认证门禁约束",
         "causal_limits": [
-            "D/A/C/E规则都在同一2024~2026窗口研究或精修，没有未查看的真正样本外发布段。",
+            "A/C/E规则都在同一2024~2026窗口研究或精修，没有未查看的真正样本外发布段。",
             "机械复利没有资金增长后的盘口容量约束，不是可实现资金预测。",
             "组合删除腿对照固定其它规则与腿序，可用于边际判断，但仍继承各腿规则发现偏差。",
         ],
@@ -937,15 +820,15 @@ def main() -> None:
     )
 
     lines = [
-        "# D/A/E/C严格实盘资格审计",
+        "# A/C/E严格实盘资格审计",
         "",
         "> 结论：当前没有一条其它策略满足完整严格发布标准。"
-        "A/C暂停新增实盘并重建发布验证；D/E当前版本不允许新增实盘。",
+        "A/C暂停新增实盘并重建发布验证；E当前版本不允许新增实盘。",
         "",
         "## 严格单腿结果",
         "",
     ]
-    for leg in ("D", "A", "E", "C"):
+    for leg in ("A", "C", "E"):
         lines.append(f"- {leg}：{markdown_metric(all_scope.loc[leg].to_dict())}；判定 `{verdicts[leg]}`。")
     lines.extend(
         [
@@ -953,10 +836,6 @@ def main() -> None:
             "## 关键问题",
             "",
             f"- A/C旧候选与严格候选有{int(identity_by_leg.loc['A/C', 'changed_or_missing_count'])}日换票或消失。",
-            f"- D旧候选与严格候选有{int(identity_by_leg.loc['D', 'changed_or_missing_count'])}日换票或消失，"
-            "且现有D发布门禁已明确因样本少于50笔失败。",
-            "- D盘中BUY通过SharedQMTBrokerProxy下单；代理在BUY落点调用LiveOrderGateway，"
-            "与其它腿使用同一发布认证门禁。",
             f"- E门禁前旧样本与严格样本有{int(identity_by_leg.loc['E_PRE_GATE', 'changed_or_missing_count'])}日换票、消失或新增；"
             "现有逐票对齐验证失败。",
             "- A/C发布配置仍明确标记为B删除后认证失效；没有新的有效发布证书。",
@@ -976,7 +855,7 @@ def main() -> None:
             "",
         ]
     )
-    for leg in ("D", "A", "E", "C"):
+    for leg in ("A", "C", "E"):
         row = full_marginal.loc[leg]
         lines.append(
             f"- {leg}：全段含该腿相对删除该腿复利变化"
@@ -985,13 +864,13 @@ def main() -> None:
             f"{float(row['with_leg_max_drawdown']):.2%}。"
         )
     lines.extend(["", "## 发布判定", ""])
-    for leg in ("D", "A", "E", "C"):
+    for leg in ("A", "C", "E"):
         failed = gate_frame[(gate_frame["strategy_leg"].eq(leg)) & ~gate_frame["passed"]]["gate"].tolist()
         lines.append(f"- {leg} `{verdicts[leg]}`：不通过 {', '.join(failed)}。")
     lines.extend(
         [
             "",
-            "当前发布认证已经失效，A/C/D/E新BUY均会fail-closed。"
+            "当前发布认证已经失效，A/C/E新BUY均会fail-closed。"
             "本报告不阻断已有持仓的SELL、撤单和成交回写。",
             "",
         ]

@@ -68,7 +68,7 @@ QMT / miniQMT 只能在 Windows 上运行。项目采用双机架构：
   - Mac SMB 共享（192.168.64.1）：macOS smbd 与 Windows 11 ARM 存在 SMB 签名兼容 bug，大目录枚举必报"[WinError -2146893818] 无效签名"，SMB210/302/311 dialect 全部复现，只能弃用；
   - robocopy 同步/回传脚本：依赖上述通道，且方向靠人记，误跑会用旧文件覆盖新文件，已删除。
 
-**停止（`stop_windows.py`）**：pid/目录指向 `C:\A_System`，同时停掉 daemon 与 D 监控。
+**停止（`stop_windows.py`）**：pid/目录指向 `C:\A_System`，同时停掉 daemon 与 keeper。
 
 **相关文件**：`start_windows.py`、`stop_windows.py`、`.stignore`。
 
@@ -228,7 +228,7 @@ reports/paper_trade/ab_filtered_daily_ops/
 
 | 时间 | 任务 |
 |---|---|
-| 09:20 | 盘前：平仓检查 + 组合状态机 + A/C/E买入链 + 策略D监控启动；只有无持仓、无非D候选/计划时D才启动。daemon晚启动且检查点不可用时，D从QMT严格回补09:30至当前1m，认证完成后继续且不追买旧信号 |
+| 09:20 | 盘前：平仓检查 + 组合状态机 + A/C/E买入链 |
 | 14:56 | 盘中收盘平仓（最高优先，绝不被任何步骤阻塞）→ 内部等到 14:57 撤销所有未成交**买单**（不撤卖单，避免平仓单被误撤） |
 | 15:35 | 收盘：采集数据 → 清洗 → 生成信号 → 明日候选 |
 

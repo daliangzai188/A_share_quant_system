@@ -6,7 +6,7 @@ $out = Join-Path $env:TEMP 'as_state_inventory'
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $out | Out-Null
 $dirs = @('data\state', 'data\processed', 'data\live', 'reports\strategy_e', 'reports\account_risk_shadow',
-          'reports\live_trade', 'reports\equity_curve_stop', 'reports\strategy_d', 'reports\execution_tracking', 'logs')
+          'reports\live_trade', 'reports\equity_curve_stop', 'reports\execution_tracking', 'logs')
 $rows = @()
 foreach ($d in $dirs) {
   $p = Join-Path $root $d
@@ -21,7 +21,7 @@ Get-ChildItem -Path (Join-Path $root 'reports') -File -ErrorAction SilentlyConti
   $rows += [pscustomobject]@{ path = 'reports\' + $_.Name; bytes = $_.Length; modified = $_.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss') }
 }
 $rows | Export-Csv -NoTypeInformation -Encoding UTF8 (Join-Path $out 'inventory.csv')
-$small = $rows | Where-Object { $_.bytes -lt 300000 -and ($_.path -like '*.json' -or $_.path -like '*.sqlite3' -or $_.path -like 'data\state\*' -or $_.path -like 'data\processed\*.json' -or $_.path -like 'reports\execution_tracking\*' -or $_.path -like 'reports\live_execution_audit.csv' -or $_.path -like 'reports\live_trade\combined\combined_*' -or $_.path -like 'reports\strategy_d\intraday_signals_*' -or $_.path -like 'reports\live_trade\qmt_live_order_submitted_orders.csv') }
+$small = $rows | Where-Object { $_.bytes -lt 300000 -and ($_.path -like '*.json' -or $_.path -like '*.sqlite3' -or $_.path -like 'data\state\*' -or $_.path -like 'data\processed\*.json' -or $_.path -like 'reports\execution_tracking\*' -or $_.path -like 'reports\live_execution_audit.csv' -or $_.path -like 'reports\live_trade\combined\combined_*' -or $_.path -like 'reports\live_trade\qmt_live_order_submitted_orders.csv') }
 $stage = Join-Path $out 'files'
 foreach ($r in $small) {
   $dest = Join-Path $stage $r.path

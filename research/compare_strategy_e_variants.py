@@ -10,7 +10,7 @@
 
 三套版本统一使用：82.5% 仓位、买卖各 0.1% 滑点、0.162% 往返费率、
 T+1 开盘不可成交判断、跌停收盘顺延、单账户资金占用。组合回放固定使用当前
-优先级 ``D > A > E > C``；D 为盘中腿，按时间顺序先于收盘后信号。
+优先级 A > C > E，按上一交易日收盘信号决定下一交易日计划。
 
 旧“62 笔/12.0283 倍”只作为不可执行参考展示，不进入正式排名，因为它使用了
 未来成交过滤并允许资金重叠。
@@ -508,7 +508,7 @@ def validate_published_portfolio_regression(
     sources: portfolio.Sources,
     current_candidates: pd.DataFrame,
 ) -> dict[str, Any]:
-    """完整当前 E 候选必须复现正式五策略发布标尺。"""
+    """完整当前 E 候选必须复现A/C/E历史回放标尺。"""
 
     detail = replay_full_portfolio(
         sources,
@@ -617,10 +617,10 @@ def pick_current_priority(
     signal_date: str,
     e_candidates: dict[str, dict[str, Any]],
 ) -> dict[str, Any] | None:
-    """按当前收盘后腿序 A>E>C 选股；D 在 replay 中先处理。"""
+    """按当前收盘后腿序 A>C>E 选股。"""
 
     ac = sources.ac_daily.get(signal_date)
-    if ac is not None and str(ac.get("strategy_leg", "")) == "A":
+    if ac is not None and str(ac.get("strategy_leg", "")) in ("A", "C"):
         return dict(ac)
     e_pick = e_candidates.get(signal_date)
     if e_pick is not None:
@@ -634,8 +634,6 @@ def pick_current_priority(
             "executable": e_pick["executable"],
             "return_source": e_pick["execution_status"],
         }
-    if ac is not None and str(ac.get("strategy_leg", "")) == "C":
-        return dict(ac)
     return None
 
 
@@ -679,23 +677,12 @@ def replay_full_portfolio(
             )
             continue
 
-        blocking_handoff = (
-            bool(occupied_until)
-            and signal_date == occupied_until
-            and not portfolio.hit_limit_up(signal_date, occupied_code)
-        )
         occupied_until = occupied_leg = occupied_code = ""
-        # D 是盘中独立扫描腿。是否触发必须取完整逐日 D 候选表，不能再用
-        # 旧 A/B/C 组合回放里的 d_return 标记；该标记已经提前删除了被旧组合
-        # 占仓的 D 日期，会把所有 E 版本的完整组合复利共同高估。
-        if signal_date in sources.strategy_d.index and not blocking_handoff:
-            selected = portfolio.d_t2_candidate(sources, signal_date)
-        else:
-            selected = pick_current_priority(
-                sources,
-                signal_date,
-                e_candidates,
-            )
+        selected = pick_current_priority(
+            sources,
+            signal_date,
+            e_candidates,
+        )
 
         if selected is None:
             rows.append(
@@ -858,7 +845,6 @@ def summarize_variant(
         "portfolio_trade_count": combo_stats["trade_count"],
         "portfolio_a_trade_count": int(legs.eq("A").sum()),
         "portfolio_c_trade_count": int(legs.eq("C").sum()),
-        "portfolio_d_trade_count": int(legs.eq("D").sum()),
         "portfolio_e_trade_count": combo_e_stats["trade_count"],
         "portfolio_e_unbuyable_count": int(
             combined["status"].eq("E_ORDER_UNBUYABLE").sum()
@@ -985,8 +971,7 @@ def write_report(
         f"- 窗口：{START_DATE}~{END_DATE}，初始资金{INITIAL_EQUITY:,.0f}元。",
         f"- 仓位：{POSITION_PCT:.1%}；买卖滑点各{BUY_SLIPPAGE_RATE:.1%}；往返费率{ROUND_TRIP_FEE_RATE:.3%}。",
         "- T+1开盘接近涨停且理论滑点价超过全天最高价时判定买不到；退出日收盘跌停则顺延。",
-        "- E单腿严格单账户；完整组合严格按 `D>A>E>C` 串行，所有版本只替换E。",
-        "- D是盘中开仓腿，先于收盘后A/E/C；这属于时序，不使用未来信号重排。",
+        "- E单腿严格单账户；完整组合严格按 `A>C>E` 串行，所有版本只替换E。",
         "",
         "## 来源复现验证",
         "",
@@ -1175,7 +1160,7 @@ def main() -> None:
         "schema_version": 1,
         "strategy_family": "E",
         "active_strategy_variant": "E_CURRENT",
-        "priority_order": ["D", "A", "E", "C"],
+        "priority_order": ["A", "C", "E"],
         "sample_window": {"start": START_DATE, "end": END_DATE},
         "samples": {
             variant: {

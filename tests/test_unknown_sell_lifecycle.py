@@ -5,9 +5,8 @@ from unittest import TestCase, mock
 
 from tests.daemon_testing import patch_daemon
 from tests.test_submit_retry import FakeClock, ScriptedBroker, request
-from src.broker_adapter import OrderFill
 from src.broker_execution_service import IntentBrokerExecutionService
-from src.daemon import close, sell, strategy_d
+from src.daemon import close, sell
 from src.trade_intent_store import TradeIntentStore
 
 
@@ -90,36 +89,3 @@ class UnknownSellLifecycleTests(TestCase):
             clock.now = clock.now.replace(hour=14, minute=57, second=5)
             self.assertEqual(safe(broker.orders), 300)
         self.run_case(exercise)
-
-    def test_d_keeps_pending_slice_and_never_credits_unconfirmed_result(self):
-        def exercise(_clock, broker, _store, proxy, order, safe):
-            state = {"date": "20261207", "status": "ACTIVE", "slice_no": 0,
-                     "d": {"ts_code": order.ts_code, "initial_shares": 300, "remaining_shares": 300},
-                     "confirmed_sell_qty": 0, "confirmed_sell_amount": 0.0}
-            with mock.patch.object(strategy_d, "_assert_exit_live_allowed"), \
-                    mock.patch.object(strategy_d, "_broker_position_quantities", return_value=(300, 300)), \
-                    mock.patch.object(strategy_d, "_d_relay_pair_save_state"), \
-                    mock.patch.object(strategy_d, "_d_relay_pair_log"), \
-                    mock.patch.object(strategy_d, "_mark_live_position_closed"):
-                self.assertFalse(strategy_d._d_relay_submit_sell(
-                    state, {}, quote=None, requested_qty=300, limit_price=12.34, phase="D接力竞价安全部分",
-                ))
-                pending = state["pending_sell"]
-                self.assertEqual(pending["status"], "PREPARED")
-                self.assertEqual(safe(), 0)
-                self.assertFalse(strategy_d._d_relay_reconcile_pending_sell(state, {}, cancel_nonterminal=True))
-                self.assertIs(state["pending_sell"], pending)
-                self.assertEqual(state["confirmed_sell_amount"], 0.0)
-                broker.always_down = False
-                late = broker._broker_order(pending["execution_intent_id"], order)
-                late.update(order_status=56, traded_volume=300, traded_price=12.34)
-                self.assertTrue(proxy.reconcile_unknown_intents()["late"])
-                fill = OrderFill(order_id=late["order_id"], filled_qty=300, avg_price=12.34,
-                                 is_filled=True, is_terminal=True)
-                with mock.patch.object(strategy_d, "_confirm_fill", return_value=fill):
-                    self.assertTrue(strategy_d._d_relay_reconcile_pending_sell(state, {}, cancel_nonterminal=True))
-                self.assertIsNone(state["pending_sell"])
-                self.assertEqual(state["confirmed_sell_qty"], 300)
-                self.assertAlmostEqual(state["confirmed_sell_amount"], 3702.0)
-                self.assertEqual(len(broker.placed), 1)
-        self.run_case(exercise, start=(9, 23), deadline="09:24:50")

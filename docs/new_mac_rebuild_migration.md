@@ -42,17 +42,12 @@ python3 tools/market_data_backup.py audit --end-date YYYYMMDD
 | `data/processed/fill_rate_table.csv` | 1,059 组 | 原有换手率分组参考表；完整数据到位后按现行流程更新 |
 | `data/processed/fill_rate_fallback.csv` | 343 组 | 原有换手率备用分组表，与主表配套加载 |
 | `data/raw/stock_basic/stock_basic_all.csv` | 5,856 行 | 含上市/退市状态的股票基本信息参考；历史身份仍依原有时点规则与覆盖记录 |
-| `data/research/strategy_d_intraday/minute_target_manifest.csv` | 6,848 行，2024-09-26 至 2026-06-30 | D历史分钟数据采集目标清单，不包含分钟行情本体 |
-| `data/research/strategy_d_intraday/mother_pool.csv` | 6,848 行，2024-09-26 至 2026-06-30 | D旧母池，用于核对完整窗口中的历史子集 |
-| `data/research/strategy_d_intraday/mother_pool_full_window.csv` | 40,336 行，2024-07-01 至 2026-06-30 | D完整窗口触板母池的历史参考输入 |
-| `data/research/strategy_d_intraday/minute_target_manifest_full_window.csv` | 40,336 行，同上 | D完整窗口的分钟采集目标清单，不含分钟行情本体 |
 | `reports/ac_daily_candidates/ac_daily_candidates.csv` | 484 行，2024-07-01 至 2026-06-30 | A/C历史逐日参考，空仓日股票与收益字段留空 |
 | `reports/strategy_expansion/abcd_expansion_selected_e2_equity_curve.csv` | 481 行，2024-05-20 至 2026-05-14 | 旧组合认证参考曲线，保持历史口径 |
-| `reports/strategy_d/d_daily_candidates.csv` | 45 行，2024-09-26 至 2026-05-13 | 旧D候选历史回归样本 |
 | `reports/strategy_e_samples/e_r1_daily_candidates_full.csv` | 102 行，2024-05-23 至 2026-05-12 | E旧版门禁前完整参考样本；可选题材/竞价等字段缺失，不补零 |
 | `reports/current_portfolio_alignment/strict_asof_portfolio_report.md` | 历史认证报告 | 对应仓库已有严格证书，禁止把历史报告当作本次新环境认证 |
 
-这些具名参考输入合计约 19.5 MB，检查过字段、范围与重复行，未发现完全重复行。D/E历史样本的 `limit_amount`、`score_error`、E的可选竞价/资金字段以及D母池的部分历史身份/静态属性有原始缺失；股票基本信息的未退市记录不填退市日期，A/C空仓日不填标的或收益。保持原值，不据此宣称数据完整或可以实盘。
+这些具名参考输入检查过字段、范围与重复行，未发现完全重复行。E历史样本的 `limit_amount`、`score_error`、E的可选竞价/资金字段有原始缺失；股票基本信息的未退市记录不填退市日期，A/C空仓日不填标的或收益。保持原值，不据此宣称数据完整或可以实盘。
 
 仓库通过 `.gitattributes` 保留以上具名参考文件的原始字节，避免 Windows 克隆时自动转换换行符导致冻结哈希变化。
 
@@ -143,7 +138,7 @@ py -3.11 tools\export_runtime_migration.py verify "收到的快照目录"
 
 完成模拟柜台验证后，旧交易端退出，旧机自动恢复任务及 Mac 自动启动虚拟机守护停用，旧设备退出生产同步拓扑。新拓扑收敛后，再按确认的数据方向配置同步、监控与定时任务。2026-10 当前 Mac 为 `sendonly`，Windows 接收项目并保留本机额外运行文件；不要擅自改双向或点击“还原本地更改”删除本机账本。禁止两套执行系统同时启用。
 
-迁移保持现行 `A>C>E>D` 与方案甲规则，不扩大资金或修改策略参数。恢复实盘前先小资金验证。最终账本导出、Windows 停机门禁、恢复、客户端对账和模拟验收均须在真实新旧 Windows 现场完成；Mac 上的隔离测试不能代替这些步骤。
+迁移保持现行 `A>C>E` 与方案甲规则，不扩大资金或修改策略参数。恢复实盘前先小资金验证。最终账本导出、Windows 停机门禁、恢复、客户端对账和模拟验收均须在真实新旧 Windows 现场完成；Mac 上的隔离测试不能代替这些步骤。
 
 ## 七、迁移工具隔离验证
 

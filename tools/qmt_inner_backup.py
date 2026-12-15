@@ -19,7 +19,7 @@ from src.qmt_single_owner import _pid_alive
 
 def backup(root=ROOT, destination=None, require_stopped=False):
     running = []
-    for name in ('.daemon_pid', '.keeper_pid', 'logs/strategy_d_monitor.pid'):
+    for name in ('.daemon_pid', '.keeper_pid'):
         path = root / name
         if path.exists():
             value = path.read_text(encoding='utf-8').strip()

@@ -17,11 +17,9 @@ from src.runtime_stop_state import write_manual_stop
 NATIVE = native_settings(ROOT)
 
 pid_file = ROOT / ".daemon_pid"
-d_monitor_pid_file = ROOT / "logs" / "strategy_d_monitor.pid"
 keeper_pid_file = ROOT / ".keeper_pid"   # 守护器（win_daemon_keeper.py），须先于 daemon 停止
 # 按命令行特征识别相关进程；即使 pid 文件丢失/被覆盖也能扫到孤儿进程。
 DAEMON_KEYWORD = "trading_daemon.py"
-D_MONITOR_KEYWORD = "monitor_strategy_d_intraday.py"
 GREEN = "\033[92m"
 YELLOW = "\033[93m"
 RESET = "\033[0m"
@@ -259,7 +257,7 @@ def _scan_related_pids() -> dict[int, str]:
     只匹配脚本文件名，stop_windows.py / send_notify.py 等自身进程
     天然不含关键字，不会误杀。失败/超时返回空，不阻塞停止流程。
     """
-    keywords = {DAEMON_KEYWORD: "daemon", D_MONITOR_KEYWORD: "D monitor"}
+    keywords = {DAEMON_KEYWORD: "daemon"}
     found: dict[int, str] = {}
 
     def _classify(cmdline: str) -> str | None:
@@ -289,7 +287,7 @@ def _scan_related_pids() -> dict[int, str]:
     return found
 
 
-print(GREEN + f"{timestamp()} | 停止 A_System：清理全部守护进程 / D 监控进程..." + RESET, flush=True)
+print(GREEN + f"{timestamp()} | 停止 A_System：清理全部守护进程..." + RESET, flush=True)
 
 # 必须先于停止keeper/daemon落盘。这样即使停止动作与keeper的30秒轮询、
 # 登录触发或每日08:15计划任务发生竞态，所有自动恢复入口也会看到人工停机意图。
@@ -333,7 +331,7 @@ targets: dict[int, str] = {}
 # keeper 必须排在最前：它的职责是"发现 daemon 不在就拉起"，若不先停它，
 # 停掉 daemon 后 30 秒内会被自动拉回来，用户按老习惯 stop 会以为没停掉
 # （2026-07-27 新增 keeper 后的可用性保护）。
-for path, label in [(keeper_pid_file, "keeper"), (pid_file, "daemon"), (d_monitor_pid_file, "D monitor")]:
+for path, label in [(keeper_pid_file, "keeper"), (pid_file, "daemon")]:
     if path.exists():
         pid_text = path.read_text().strip()
         if pid_text.isdigit() and _pid_exists(pid_text):
@@ -346,7 +344,6 @@ if not targets:
 if not targets:
     # 无存活进程：清掉可能残留的 pid 文件，明确告知“确实没在跑”。
     pid_file.unlink(missing_ok=True)
-    d_monitor_pid_file.unlink(missing_ok=True)
     keeper_pid_file.unlink(missing_ok=True)
     print(YELLOW + f"{timestamp()} | 未发现运行中的守护/监控进程（已清理残留 pid 文件）。" + RESET, flush=True)
     sys.exit(0)
@@ -367,7 +364,6 @@ for pid in sorted(targets):
 
 # 停止动作已完成，统一清理 pid 文件。
 pid_file.unlink(missing_ok=True)
-d_monitor_pid_file.unlink(missing_ok=True)
 keeper_pid_file.unlink(missing_ok=True)
 
 if all_ok:

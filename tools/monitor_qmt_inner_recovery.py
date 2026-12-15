@@ -59,7 +59,7 @@ def main():
         current_log = log[boundary:] if boundary >= 0 else ''
         evidence = [line for line in current_log.splitlines() if any(k in line for k in (
             '交易恢复门禁通过', '启动检查：扫描逾期', '现恢复普通买入POV',
-            'POV平滑执行线程启动', '已有持仓，跳过D监控',
+            'POV平滑执行线程启动',
             'notify: 已推送 [connection]', 'notify: 已推送 [buy_result]',
             'POV恢复', 'POV恢复收口', '10:30'))]
         startup_gate = '交易恢复门禁通过' in current_log

@@ -49,7 +49,6 @@ from src.daemon.common import (
     write_heartbeat,
 )
 from src.daemon.state import (
-    _d_relay_pair_load_state,
     _exit_account_fingerprint,
     _exit_in_flight_local_order_ids,
     _load_exit_execution_state,
@@ -695,83 +694,6 @@ def _qmt_get(broker_config: dict, *, allow_full_scan: bool | None = None) -> Any
     )
 
 
-class SharedQMTBrokerProxy:
-    """D监控使用的共享QMT代理。
-
-    架构约束：一个进程生命周期内只允许主守护进程持有 QMT 连接。
-    D监控不能再作为独立子进程连接 QMT，否则会和账户心跳/下单互抢 session。
-    该代理把 D 监控需要的 broker 方法统一转发到交易意图状态机和唯一QMT执行线程。
-    """
-
-    def __init__(self, broker_config: dict[str, Any]) -> None:
-        self.broker_config = broker_config
-
-    def query_account(self) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).query_account()
-
-    def query_positions(self) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).query_positions()
-
-    def query_orders(self) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).query_orders()
-
-    def query_trades(self) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).query_trades()
-
-    def get_full_tick(self, ts_codes: list[str]) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).get_full_tick(ts_codes)
-
-    def get_minute_bars(
-        self,
-        ts_codes: list[str],
-        *,
-        start_time: str,
-        end_time: str,
-    ) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).get_minute_bars(
-                ts_codes,
-                start_time=start_time,
-                end_time=end_time,
-            )
-
-    def place_order(self, request: Any) -> Any:
-        side = str(getattr(request, "side", "")).strip().upper()
-        if side == "BUY":
-            # D盘中BUY走共享QMT代理，不经过A/C/E的计划单执行入口；因此必须
-            # 在唯一落单点补同一份发布认证门禁。认证失效只阻断BUY，SELL、撤单
-            # 和成交回写继续可用，避免退役/换版时出现“静态腿停了但D仍能买”。
-            from src.live_order_gateway import LiveOrderGateway
-
-            config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-            confirm = config.get("live_trade", {}).get(
-                "real_order_confirm_text", "A_SYSTEM_REAL_ORDER_CONFIRMED"
-            )
-            LiveOrderGateway(PROJECT_ROOT / "config" / "config.json").assert_real_order_allowed(
-                str(confirm),
-                side="BUY",
-            )
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).place_order(request)
-
-    def cancel_order(self, order_id: str) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).cancel_order(order_id)
-
-    def get_order_fill(self, order_id: str) -> Any:
-        with _qmt_lock:
-            return _qmt_get(self.broker_config).get_order_fill(order_id)
-
-    def disconnect(self) -> None:
-        """共享连接由主守护进程管理，D监控退出时不能断开。"""
-        return None
-
-
 _TRANSIENT_QMT_READ_ERROR_MARKERS = (
     "QMT账户查询返回None",
     "QMT账户查询返回空对象",
@@ -1312,7 +1234,7 @@ def _strategy_only_market_value(
     识别规则:QMT持仓代码能匹配本地策略持仓(open/sell_pending)=策略仓;
     其余(申购中签/人工/理财)=外部持仓,不计入仓位口径,防止其市值挤占
     total_position_cap 的策略额度。本地持仓文件只由策略成交写入(record_buy),
-    因此"在本地"是策略身份的唯一判据，覆盖 ACDEL 全部当前腿；历史B腿只用于退役识别。
+    因此"在本地"是策略身份的唯一判据，覆盖 A/C/E/M/L，并保留历史持仓的身份识别。
 
     exclude_due_today/as_of_date 仅为兼容旧调用签名保留，现已不再排除到期仓。
     新口径要求旧策略仓实际清空前禁止新开仓，因此今日到期、逾期、sell_pending
@@ -1375,7 +1297,7 @@ def _broker_has_preexisting_strategy_position(
     check_date = as_of_date or today_beijing().strftime("%Y%m%d")
     # 最终买入门禁不能只信status=open。若QMT瞬时空快照曾将真实仓误标closed，
     # 近期自动误清记录仍是策略身份证据；只要券商又返回该票，就必须阻断新仓。
-    # 2026-11-12 ACE+M：ACE的串行单仓门禁只看A/C/E/D旧仓，M持仓不阻断ACE；
+    # 2026-11-12 ACE+M：ACE的串行单仓门禁只看ACE旧仓，M持仓不阻断ACE；
     # M自己的门禁传 family="M"。
     preexisting_aliases = _strategy_identity_aliases(
         include_recent_ghost=True,
@@ -1970,7 +1892,7 @@ def check_qmt_connection(*, allow_full_scan: bool | None = None) -> bool:
             return True
 
         # 启动门禁必须建立主进程自己的持久连接，而不是只用子进程探测。
-        # 否则会出现“启动验证成功，但D监控/账户心跳第一次使用QMT又重新连接并超时”的双连接口径。
+        # 否则会出现“启动验证成功，但账户心跳第一次使用QMT又重新连接并超时”的双连接口径。
         broker_config = config.get("broker", {})
         scan_desc = "完整扫描备用path/session" if allow_full_scan else "上次成功path/session优先"
         log.info("QMT启动门禁：建立主进程持久连接并验证账户/持仓（%s；不并发抢QMT）。", scan_desc)
@@ -2025,7 +1947,7 @@ def wait_for_qmt_startup_gate() -> None:
     """QMT 启动门禁：账户未验证成功前，不进入启动检查和主循环。
 
     这里验证的是主守护进程自己的持久 QMT 连接。
-    启动成功后，账户心跳、盘前下单和D线程都复用同一个连接，避免多进程互抢QMT session。
+    启动成功后，账户心跳与盘前下单都复用同一个连接，避免多进程互抢QMT session。
     """
     log = logger()
     round_no = 0
@@ -2470,20 +2392,18 @@ def _validate_local_execution_state_for_startup() -> dict[str, int]:
     """交易门禁放行前完整读取全部权威本地状态。
 
     券商意图对账PASS只说明SQLite与QMT一致；positions、盘前待确认、退出批次、
-    D接力和买入POV任一文件损坏，同样可能造成重复委托或漏平仓。因此这些状态
+    买入POV任一文件损坏，同样可能造成重复委托或漏平仓。因此这些状态
     必须在打印“门禁通过”和启动任何交易线程之前全部可读。
     """
 
     positions = load_positions()
     pending_buys = load_pending_buys()
     exit_state = _load_exit_execution_state()
-    d_relay_state = _d_relay_pair_load_state()
     pov_state = _pov_load_state()
     return {
         "positions": len(positions),
         "pending_buys": len(pending_buys),
         "exit_intents": len(exit_state.get("intents", [])),
-        "d_relay_active": int(bool(d_relay_state)),
         "pov_items": len(pov_state.get("items", [])),
     }
 
@@ -2512,7 +2432,7 @@ def wait_for_trade_recovery_gate() -> None:
                     "✅ 交易恢复门禁通过：待恢复%d笔，已对账%d笔，"
                     "仍在券商活跃%d笔，recovery_id=%s；"
                     "本地状态校验=持仓%d/待确认买单%d/退出意图%d/"
-                    "D接力%d/POV条目%d。",
+                    "POV条目%d。",
                     outcome.recoverable_count,
                     outcome.recovered_count,
                     outcome.active_count,
@@ -2520,7 +2440,6 @@ def wait_for_trade_recovery_gate() -> None:
                     local_state["positions"],
                     local_state["pending_buys"],
                     local_state["exit_intents"],
-                    local_state["d_relay_active"],
                     local_state["pov_items"],
                 )
                 return
@@ -2531,10 +2450,10 @@ def wait_for_trade_recovery_gate() -> None:
             local_state = _validate_local_execution_state_for_startup()
             log.warning(
                 "⚠️ 交易恢复门禁放行（隔离%d笔核实不了的意图，其余交易照常）：待恢复%d笔，已对账%d笔，"
-                "仍在券商活跃%d笔，recovery_id=%s；本地状态校验=持仓%d/待确认买单%d/退出意图%d/D接力%d/POV条目%d。",
+                "仍在券商活跃%d笔，recovery_id=%s；本地状态校验=持仓%d/待确认买单%d/退出意图%d/POV条目%d。",
                 outcome.unresolved_count, outcome.recoverable_count, outcome.recovered_count,
                 outcome.active_count, outcome.recovery_id, local_state["positions"],
-                local_state["pending_buys"], local_state["exit_intents"], local_state["d_relay_active"],
+                local_state["pending_buys"], local_state["exit_intents"],
                 local_state["pov_items"],
             )
             return

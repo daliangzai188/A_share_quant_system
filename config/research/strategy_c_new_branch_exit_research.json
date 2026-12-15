@@ -16,13 +16,11 @@
     "priority": [
       "A",
       "C",
-      "E",
-      "D"
+      "E"
     ],
     "unchanged_legs": [
       "A",
-      "E",
-      "D"
+      "E"
     ],
     "unchanged_existing_c_profiles_and_t3_exit": true,
     "new_branch_factor_rule": "C_NEW_QUALITY_MULTI_CHAIN_NOT_15_30_OR_ONEWORD_AMOUNT_1_2",
@@ -42,7 +40,6 @@
     "new_branch_median_return_must_be_positive": true,
     "c_total_trade_count_strictly_above_formal": 61,
     "c_equity_multiple_strictly_above_formal": 17.908557701363033,
-    "portfolio_equity_multiple_strictly_above_formal": 12483.978370389923,
     "comparison_tolerance": 1e-09,
     "ranking": [
       "portfolio_equity_multiple_desc",

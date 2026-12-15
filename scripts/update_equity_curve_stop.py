@@ -4,7 +4,7 @@
 流程：
 1. 用与月度研究/认证完全相同的 ``FiveYearResearchDatasetBuilder`` 从
    ``history_start`` 起重建严格as-of研究池（输出到本机临时目录，不进同步盘）；
-2. 用正式A/C/E规则回放影子账（不含D、不停手），得到影子净值；
+2. 用正式A/C/E规则回放影子账（不停手），得到影子净值；
 3. 按 ``src.equity_curve_stop`` 的唯一定义判定下一个行动日是否停手；
 4. 写出判定文件与影子净值；停手/恢复状态变化时推送Bark；
 5. 每周最后一个开市日推送空仓期周报（影子账表现、停手踏空/躲掉、离恢复还差多少、
@@ -600,7 +600,7 @@ def main() -> int:
         if decision["allowed"]:
             notify(
                 f"✅ 方案甲恢复开仓：{next_date}",
-                f"{decision['reason']}。{next_date}起A/C/E/D恢复正常目标上限；"
+                f"{decision['reason']}。{next_date}起A/C/E恢复正常目标上限；"
                 "实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。",
                 level="timeSensitive",
             )
@@ -609,7 +609,7 @@ def main() -> int:
                 f"⏸ 方案甲停手：{next_date}起ACE按20%小仓执行",
                 f"影子净值{decision.get('lag_date', '')}={float(decision.get('lag_nav') or 0):.4f}，"
                 f"低于其60日均线{float(decision.get('lag_ma') or 0):.4f}。"
-                "2026-11-12起停手期A/C/E按20%目标仓位照常开仓（D不启动），M不受影响；"
+                "2026-11-12起停手期A/C/E按20%目标仓位照常开仓，M不受影响；"
                 "已有持仓照常到期卖出；影子净值回到均线上方后恢复正常目标上限，"
                 "实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。",
                 level="timeSensitive",

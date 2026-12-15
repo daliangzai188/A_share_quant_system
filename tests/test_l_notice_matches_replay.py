@@ -225,7 +225,7 @@ def _terminal_plan(monkeypatch, leg, *, code="300324.SZ"):
     live = dict(shares=1000, order_price=10, total_asset=179039.4, available_cash=179039.4,
                 target_amount=147707.5, min_acceptable_amount=143231.52, hard_cap_amount=152183.49)
     reports._log_decision_chain_lines(
-        "20261127", False, False, buy, buy, "", "20261130", "", False,
+        "20261127", False, False, buy, buy, "", "20261130", "",
         {k: "" for k in "ACE"}, "", "", buy, leg, "明日", live,
     )
     return logger.info.call_args.args[0]

@@ -1,18 +1,14 @@
-"""核对当前D/A/E/C旧来源身份回放，不生成正式收益认证。
+"""核对当前A/C/E旧来源身份回放，不生成正式收益认证。
 
 本脚本把此前散落的一次性计算固化成可重复身份基线，并比较E门禁前后：
 
 1. B已删除；历史B日只保留按当前A→C重选后真实存在的A/C候选；
 2. E使用无前视、单账户R1明细，旧E候选和旧收益不得混入；
 3. 普通首仓按82.5%，旧策略仓未释放前不做尾盘衔接；
-4. **D接力全关**：D一律T+2收盘平仓，确认清仓后的下一个信号日才轮到别的腿
-   （2026-08-07；旧接力口径已经作废）；
-5. E入场门禁在每日第一名确定后执行，被排除时不回补第二名；
-6. 所有收益按同一账户、同一时间顺序连乘，禁止把各腿复利直接相乘。
+4. E入场门禁在每日第一名确定后执行，被排除时不回补第二名；
+5. 所有收益按同一账户、同一时间顺序连乘，禁止把各腿复利直接相乘。
 
-历史身份回放腿序 **D > A > E > C**，见 pick_by_priority；当前正式顺序已改为
-**A > C > E > D**，正式统计只认certify_strict_asof_portfolio。
-D 不在 pick_by_priority 里：它在信号日盘中就买了，位置由时序锁死，见 replay。
+历史身份回放只用 A > C > E 三条收盘计划。
 
 ⚠️ **本脚本只验证实盘选择身份，两侧必须同时正确。** 实盘一侧分两层，缺一层就是空转：
       上游门（信号生不生成）run_strategy_e_signal.has_ac_planned_order
@@ -28,20 +24,19 @@ D 不在 pick_by_priority 里：它在信号日盘中就买了，位置由时序
     python research/certify_current_executable_portfolio.py
 
 输出：
-    reports/current_portfolio_alignment/legacy_identity_alignment.json
-    reports/current_portfolio_alignment/input_manifest.json
-    reports/current_portfolio_alignment/portfolio_summary.csv
-    reports/current_portfolio_alignment/portfolio_trades.csv
-    reports/current_portfolio_alignment/portfolio_daily.csv
-    reports/current_portfolio_alignment/e_entry_gate_validation.csv
-    reports/current_portfolio_alignment/portfolio_report.md
+    reports/current_portfolio_alignment/ace_identity/legacy_identity_alignment.json
+    reports/current_portfolio_alignment/ace_identity/input_manifest.json
+    reports/current_portfolio_alignment/ace_identity/portfolio_summary.csv
+    reports/current_portfolio_alignment/ace_identity/portfolio_trades.csv
+    reports/current_portfolio_alignment/ace_identity/portfolio_daily.csv
+    reports/current_portfolio_alignment/ace_identity/e_entry_gate_validation.csv
+    reports/current_portfolio_alignment/ace_identity/portfolio_report.md
 """
 from __future__ import annotations
 
 import argparse
 from dataclasses import dataclass
 import datetime as dt
-from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -55,11 +50,6 @@ PROJECT_ROOT = Path(__file__).absolute().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.market_rules import (  # noqa: E402
-    limit_up_price,
-    listing_trade_day_number,
-    price_limit_pct,
-)
 from src.strategy_e import apply_e_entry_gate, load_e_spec  # noqa: E402
 from src.strict_asof import STRICT_ASOF_STANDARD_ID, STRICT_DISCOVERY  # noqa: E402
 from research.live_certification import (  # noqa: E402
@@ -83,7 +73,6 @@ ABC_PATH = (
     / "backup_strategy_c"
     / "current_config_c_exit_refine_exit5_20240520_20260514_481d_best_abc_detail.csv"
 )
-D_PATH = PROJECT_ROOT / "reports" / "strategy_d" / "d_daily_candidates.csv"
 E_PATH = (
     PROJECT_ROOT
     / "reports"
@@ -101,7 +90,7 @@ E_SPEC_PATH = PROJECT_ROOT / "config" / "strategy_e_r1_scenarios.json"
 TRADE_CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
 DAILY_PRICE_DIR = PROJECT_ROOT / "data" / "raw" / "daily"
 STOCK_BASIC_PATH = PROJECT_ROOT / "data" / "raw" / "stock_basic" / "stock_basic_all.csv"
-OUTPUT_DIR = PROJECT_ROOT / "reports" / "current_portfolio_alignment"
+OUTPUT_DIR = PROJECT_ROOT / "reports" / "current_portfolio_alignment" / "ace_identity"
 LEGACY_IDENTITY_ALIGNMENT_PATH = OUTPUT_DIR / "legacy_identity_alignment.json"
 RUNTIME_CONFIG_PATH = PROJECT_ROOT / "config" / "config.json"
 _RUNTIME_CONFIG = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
@@ -109,9 +98,7 @@ _CERTIFICATION_CONFIG = _RUNTIME_CONFIG.get("portfolio_certification", {})
 _ANALYSIS_CONFIG = _RUNTIME_CONFIG.get("analysis", {})
 CODE_CERTIFICATION_FILES = [
     "research/build_ac_daily_candidates.py",
-    "research/backtest_strategy_d.py",
     "research/certify_current_executable_portfolio.py",
-    "scripts/monitor_strategy_d_intraday.py",
     "scripts/run_strategy_e_signal.py",
     "scripts/score_limit_up_fill_probability.py",
     "scripts/strategy_health_monitor.py",
@@ -128,7 +115,6 @@ CODE_CERTIFICATION_FILES = [
     "src/daemon/sell_pov.py",
     "src/daemon/close.py",
     "src/daemon/takeprofit.py",
-    "src/daemon/strategy_d.py",
     "src/daemon/reports.py",
     "src/daemon/pipeline.py",
     "src/daemon/jobs.py",
@@ -145,14 +131,10 @@ CODE_CERTIFICATION_FILES = [
     "src/market_rules.py",
     "src/adjusted_returns.py",
     "src/trading_fees.py",
-    "src/strategy_d_spec.py",
-    "src/strategy_d_checkpoint.py",
 ]
 
 INITIAL_EQUITY = float(_CERTIFICATION_CONFIG.get("initial_equity", 500_000.0))
 POSITION_PCT = float(_CERTIFICATION_CONFIG.get("position_pct", 0.825))
-D_FILL_STRESS = 0.80
-D_ROUND_TRIP_COST = 0.0015
 AC_BUY_FEE_RATE = float(_ANALYSIS_CONFIG.get("commission_rate", 0.0003)) + float(
     _ANALYSIS_CONFIG.get("transfer_fee_rate", 0.00001)
 )
@@ -166,27 +148,9 @@ AC_SELL_FEE_RATE = (
 TAKEPROFIT_OFFSET = 0.01
 EPSILON = 1e-12
 
-# 先锁定门禁前基线，防止以后输入文件漂移后仍静默生成“更好”结果。
-#
-# 2026-08-07 修正：A/C 改用逐日独立候选（见 load_ac_daily），不再被
-# baseline.abc_return 这张作废持仓表裁剪。以下为修正后的口径。
-# 旧值（A/C 被裁到90天，低估约34%）保留作历史对照，勿再当基准：
-#   BASE 132 / 2884.052538490145      E_ONLY 129 / 3254.1261014125575
-#   OPTIMIZED 132 / 4712.470092237913 WITH_M  147 / 15326.887148064476
-# 2026-08-07 第二处修正：衔接日D（见 replay 的 block_d_on_handoff）。旧仓未冲板
-# 时14:55才平仓、15:00才确认，而D的下单通道14:56关闭，那些D实盘拿不到。
-# 剔除后 A/C 修正版旧值（仍含不可执行的衔接日D）降级为历史对照：
-#   BASE 137 / 4252.40931647757        E_ONLY 136 / 4760.864917583647
-#   OPTIMIZED 139 / 6907.34827166775   WITH_M  155 / 20606.559741847264
-# 2026-08-07 腿序改造第1步：D接力全关（见 replay 内注释与
-# combined_live_engine 顶部「腿序与接力口径」）。接力本身值约+8.8%，故本步
-# 单独看是降收益的；收益由后续腿序调整补回。接力开启时的旧值降级为历史对照：
-#   BASE 133 / 5140.7613530121025    E_ONLY 132 / 5755.436166596083
-#   OPTIMIZED 135 / 8350.331871673612 WITH_M 151 / 24911.38506562485
-# 当前正式组合的冻结回归锚点；任何输入、顺序或成交口径漂移都必须显式审查。
-EXPECTED_CURRENT_TRADE_COUNT = 128
-EXPECTED_CURRENT_MULTIPLE = 1727.906227926422
-EXPECTED_D_DAILY_CANDIDATE_COUNT = 45
+# 481 个历史信号日按 A > C > E 重放，A 39 笔、C 56 笔、E 18 笔。仅用于身份回归。
+EXPECTED_CURRENT_TRADE_COUNT = 113
+EXPECTED_CURRENT_MULTIPLE = 499.868230847124
 
 
 @dataclass(frozen=True)
@@ -195,7 +159,6 @@ class Sources:
 
     baseline: pd.DataFrame
     abc: pd.DataFrame
-    strategy_d: pd.DataFrame
     e: pd.DataFrame
     no_b_reselection: pd.DataFrame
     ac_daily: dict[str, dict[str, Any]]
@@ -224,7 +187,6 @@ def load_sources() -> Sources:
     required = [
         BASELINE_PATH,
         ABC_PATH,
-        D_PATH,
         E_PATH,
         NO_B_RESELECTION_PATH,
         TRADE_CALENDAR_PATH,
@@ -234,15 +196,11 @@ def load_sources() -> Sources:
     if missing:
         raise FileNotFoundError("组合认证缺少来源：" + "；".join(missing))
 
-    baseline = pd.read_csv(BASELINE_PATH, dtype={"date": str}, low_memory=False)
+    baseline = pd.read_csv(BASELINE_PATH, usecols=["date"], dtype={"date": str}, low_memory=False)
     baseline["date"] = baseline["date"].map(normalize_date)
     baseline = baseline.sort_values("date").reset_index(drop=True)
     if baseline["date"].eq("").any() or baseline["date"].duplicated().any():
         raise ValueError("组合基准日期为空或重复")
-    for column in ("abc_return", "d_return", "expansion_return"):
-        baseline[column] = pd.to_numeric(
-            baseline.get(column, 0.0), errors="coerce"
-        ).fillna(0.0)
 
     abc = pd.read_csv(
         ABC_PATH,
@@ -252,23 +210,6 @@ def load_sources() -> Sources:
     abc = abc[abc["scenario"].astype(str).eq("A_plus_B_plus_C_refined")].copy()
     abc["signal_date"] = abc["signal_date"].map(normalize_date)
     abc = abc.drop_duplicates("signal_date", keep="last").set_index("signal_date")
-
-    strategy_d = pd.read_csv(D_PATH, dtype={"signal_date": str}, low_memory=False)
-    strategy_d["signal_date"] = strategy_d["signal_date"].map(normalize_date)
-    if strategy_d["signal_date"].eq("").any() or strategy_d["signal_date"].duplicated().any():
-        raise ValueError("D完整逐日候选账本日期为空或重复")
-    if len(strategy_d) != EXPECTED_D_DAILY_CANDIDATE_COUNT:
-        raise ValueError(
-            "D完整逐日候选账本必须恰好"
-            f"{EXPECTED_D_DAILY_CANDIDATE_COUNT}个唯一信号日，当前{len(strategy_d)}"
-        )
-    required_d_columns = {"ts_code", "limit_close", "exit_close"}
-    missing_d_columns = sorted(required_d_columns.difference(strategy_d.columns))
-    if missing_d_columns:
-        raise ValueError("D完整逐日候选账本缺少字段：" + ",".join(missing_d_columns))
-    strategy_d = strategy_d.drop_duplicates("signal_date", keep="last").set_index(
-        "signal_date"
-    )
 
     e = pd.read_csv(E_PATH, dtype={"trade_date": str}, low_memory=False)
     e["trade_date"] = e["trade_date"].map(normalize_date)
@@ -316,7 +257,6 @@ def load_sources() -> Sources:
     return Sources(
         baseline=baseline,
         abc=abc,
-        strategy_d=strategy_d,
         e=e,
         no_b_reselection=no_b,
         ac_daily=load_ac_daily(),
@@ -358,7 +298,7 @@ def load_ac_daily() -> dict[str, dict[str, Any]]:
     旧口径用 `baseline.abc_return != 0` 当 A/C 的门槛，而 baseline 是
     A/B/C 三腿**单独回放**的产物，带着那次回放自己的持仓序列：A/C 明细481天里
     有108天是 `POSITION_OCCUPIED_SKIP`（当年被已删除的B等占掉），连 ts_code
-    都没落盘。今天的组合含 D/A/E/C，持仓情况完全不同，那张持仓表早已作废，
+    都没落盘。今天的组合含 A/C/E，持仓情况完全不同，那张持仓表早已作废，
     却仍在挡 A/C —— A/C 可用天数被锁死在90天。
 
     实盘从不受此限制：run_paper_ab_filtered_daily_ops / combined_live_engine /
@@ -408,20 +348,20 @@ def pick_by_priority(
     *,
     entry_gate_enabled: bool,
 ) -> dict[str, Any] | None:
-    """按当前有效腿序选出当天唯一候选（D 不在此处，见 replay）。
+    """按当前有效腿序选出当天唯一候选。
 
     A与C都必须独立产生候选；C新增强势龙头分支后不再保证与A条件互斥。
-    最终资金裁决仍显式执行A>E>C，确保同一天只选择一条腿。
+    最终资金裁决仍显式执行A>C>E，确保同一天只选择一条腿。
     """
 
     signal_date = str(row["date"])
     ac = sources.ac_daily.get(signal_date)
 
-    # ① A
-    if ac is not None and str(ac.get("strategy_leg", "")) == "A":
+    # ① A 或 ② C
+    if ac is not None and str(ac.get("strategy_leg", "")) in ("A", "C"):
         return dict(ac)
 
-    # ② E
+    # ③ E
     if signal_date in sources.e.index:
         e = source_row(sources.e, signal_date, "E R1")
         if not (entry_gate_enabled and not e_entry_gate_passes(e, sources.e_spec)):
@@ -438,144 +378,21 @@ def pick_by_priority(
                 ),
             }
 
-    # ③ C
-    if ac is not None and str(ac.get("strategy_leg", "")) == "C":
-        return dict(ac)
-
     return None
-
-
-def daily_close(trade_date: str, ts_code: str) -> float:
-    """D历史末笔缺少退出价时读取本地日线。"""
-
-    path = DAILY_PRICE_DIR / f"{trade_date}.csv"
-    daily = pd.read_csv(path, dtype={"ts_code": str}, low_memory=False)
-    rows = daily[daily["ts_code"].astype(str).str.upper().eq(ts_code.upper())]
-    if rows.empty:
-        raise KeyError(f"{trade_date}日线中找不到{ts_code}")
-    close = to_float(rows.iloc[-1].get("close"))
-    if close <= 0:
-        raise ValueError(f"{trade_date} {ts_code}收盘价无效")
-    return close
-
-
-@lru_cache(maxsize=1)
-def stock_basic_lookup() -> dict[str, tuple[str, str]]:
-    if not STOCK_BASIC_PATH.exists():
-        return {}
-    frame = pd.read_csv(
-        STOCK_BASIC_PATH,
-        dtype={"ts_code": str, "name": str, "list_date": str},
-        low_memory=False,
-    ).drop_duplicates("ts_code", keep="last")
-    return {
-        str(row.ts_code): (
-            str(getattr(row, "name", "") or ""),
-            str(getattr(row, "list_date", "") or "").replace(".0", ""),
-        )
-        for row in frame.itertuples(index=False)
-    }
-
-
-@lru_cache(maxsize=1)
-def all_open_trade_dates() -> tuple[str, ...]:
-    calendar = pd.read_csv(TRADE_CALENDAR_PATH, dtype=str, low_memory=False)
-    if "is_open" in calendar.columns:
-        calendar = calendar[calendar["is_open"].astype(str).isin({"1", "1.0", "True"})]
-    return tuple(sorted(calendar["cal_date"].astype(str)))
-
-
-def hit_limit_up(trade_date: str, ts_code: str, name: str = "") -> bool:
-    """当日是否冲到涨停（判断09:20预挂止盈单能否盘中成交）。
-
-    实盘止盈单挂在"涨停价 - intraday_takeprofit_offset(0.01元)"，冲板即成交
-    （trading_daemon:5121/5501「冲板即成交锁定强势」）。日线口径下用最高价是否
-    触及该价位近似判定；取不到行情时保守返回 False（视为未提前释放资金）。
-    """
-
-    if not trade_date or not ts_code:
-        return False
-    path = DAILY_PRICE_DIR / f"{trade_date}.csv"
-    if not path.exists():
-        return False
-    daily = pd.read_csv(path, dtype={"ts_code": str}, low_memory=False)
-    rows = daily[daily["ts_code"].astype(str).str.upper().eq(ts_code.upper())]
-    if rows.empty:
-        return False
-    row = rows.iloc[-1]
-    pre_close = to_float(row.get("pre_close"))
-    high = to_float(row.get("high"))
-    if pre_close <= 0 or high <= 0:
-        return False
-    resolved_name, list_date = stock_basic_lookup().get(ts_code, ("", ""))
-    resolved_name = str(name or resolved_name)
-    listing_day = listing_trade_day_number(list_date, trade_date, all_open_trade_dates())
-    cap = limit_up_price(pre_close, price_limit_pct(
-        ts_code,
-        name=resolved_name,
-        trade_date=trade_date,
-        listing_day_number=listing_day,
-    ))
-    return bool(cap is not None and high >= cap - TAKEPROFIT_OFFSET - 1e-9)
-
-
-def d_t2_candidate(sources: Sources, signal_date: str) -> dict[str, Any]:
-    """D无接力时按T+2收盘并保留80%成交压力折扣。"""
-
-    row = source_row(sources.strategy_d, signal_date, "D")
-    exit_date = nth_trade_date(sources, signal_date, 2)
-    exit_close = to_float(row.get("exit_close"))
-    if exit_close <= 0:
-        exit_close = daily_close(exit_date, str(row.get("ts_code", "")))
-    net_return = (
-        exit_close / to_float(row.get("limit_close"))
-        - 1.0
-        - D_ROUND_TRIP_COST
-    )
-    return {
-        "strategy_leg": "D",
-        "ts_code": str(row.get("ts_code", "")),
-        "name": str(row.get("name", "")),
-        "buy_date": signal_date,
-        "exit_date": exit_date,
-        "account_return": net_return * D_FILL_STRESS * POSITION_PCT,
-        "return_source": "D_T2_CLOSE;净收益×80%成交压力",
-    }
 
 
 def replay(
     sources: Sources,
     *,
     entry_gate_enabled: bool,
-    block_d_on_handoff: bool = True,
 ) -> pd.DataFrame:
-    """严格按释放日串行重放481个信号日。
-
-    block_d_on_handoff：衔接日按旧仓能否提前释放资金决定D是否可开（2026-08-07）。
-
-    A/C/E 是 T日收盘后出信号、T+1开盘买，旧仓 T日收盘已卖完，不冲突。
-    D 不同——它是 T日**盘中**买入（trading_daemon:9326/12498 写死 14:00起BUY、
-    14:56停止），旧仓何时释放资金决定它买不买得到：
-
-    - 旧仓 T日冲到涨停：09:20 预挂的"涨停-0.01"止盈单盘中成交，资金早上回来，
-      **D 可开**；
-    - 旧仓 T日未冲板：走 14:55 主平仓、15:00 之后才确认成交，而 D 的下单通道
-      14:56 已关闭，**D 不可开**。
-
-    旧口径在衔接日一律放行D，混入了未冲板那部分实盘拿不到的交易。
-    设 False 可复现旧口径做对照。
-
-    注：13:00 起的 POV 分流卖出是另一条提前释放路径，但只在仓位超过实时容量
-    门槛时启动（trading_daemon:18），当前资金量不触发，故不纳入；资金放大后
-    需要重新评估。
-    """
+    """旧仓释放后，以收盘信号安排下一交易日买入。"""
 
     equity = INITIAL_EQUITY
     peak_equity = INITIAL_EQUITY
     occupied_until = ""
     occupied_leg = ""
     occupied_code = ""
-    occupied_name = ""
     rows: list[dict[str, Any]] = []
 
     for row_index, row in sources.baseline.iterrows():
@@ -602,37 +419,13 @@ def replay(
             )
             continue
 
-        # 衔接日 = 今天正好是上一笔的退出日。旧仓冲板则09:20止盈单盘中成交、
-        # 资金早上释放；未冲板则14:55才平仓，D的14:56下单通道等不到资金。
-        blocking_handoff = (
-            block_d_on_handoff
-            and bool(occupied_until)
-            and signal_date == occupied_until
-            and not hit_limit_up(signal_date, occupied_code, occupied_name)
+        occupied_until = occupied_leg = occupied_code = ""
+        selected = pick_by_priority(
+            sources,
+            row,
+            row_index,
+            entry_gate_enabled=entry_gate_enabled,
         )
-        occupied_until = occupied_leg = occupied_code = occupied_name = ""
-        # D在信号日盘中发生，早于收盘后其余各腿的计划——D 的位置由时序锁死，
-        # 不是可优化项（"看到别的腿有票就不做D"需要预知几小时后的收盘结果）。
-        # D必须直接读取完整逐日候选账本。旧写法用baseline.d_return作门，而该字段
-        # 来自曾被旧A/B/C POSITION_OCCUPIED_SKIP裁剪的D交易表，会漏掉当前组合
-        # 账户实际空闲日的D信号，造成组合资金曲线偏乐观。
-        if signal_date in sources.strategy_d.index and not blocking_handoff:
-            # 2026-08-07 接力全关：D 一律走自己的 T+2 收盘平仓，平仓当天不开新仓，
-            # 下一个信号日才轮到别的腿。与实盘 combined_live_engine 同口径
-            # （见该文件顶部「腿序与接力口径」）。
-            #
-            # 旧口径在此处对 A/C/E 做 d_relay_candidate（同一天资金用两次）。
-            # 关闭依据：接力多出的收益超过一半来自口径不对称——接力的D走T+1竞价、
-            # 不打成交压力折扣，而T+2退出的D要打80%折扣；同折扣口径下接力只值+7.8%，
-            # 换来的却是五步成对POV链路。关闭后胜率反升、执行链路变成一条直线。
-            selected = d_t2_candidate(sources, signal_date)
-        else:
-            selected = pick_by_priority(
-                sources,
-                row,
-                row_index,
-                entry_gate_enabled=entry_gate_enabled,
-            )
 
         if selected is None:
             rows.append(
@@ -667,7 +460,6 @@ def replay(
         occupied_until = exit_date
         occupied_leg = str(selected.get("strategy_leg", ""))
         occupied_code = str(selected.get("ts_code", ""))
-        occupied_name = str(selected.get("name", ""))
         rows.append(
             {
                 "signal_date": signal_date,
@@ -723,10 +515,6 @@ def summarize(detail: pd.DataFrame, scenario: str) -> dict[str, Any]:
         "executed_trade_count": int(len(trades)),
         "a_trade_count": int(legs.eq("A").sum()),
         "c_trade_count": int(legs.eq("C").sum()),
-        "d_trade_count": int(legs.eq("D").sum()),
-        "d_to_a_trade_count": int(legs.eq("D→A").sum()),
-        "d_to_c_trade_count": int(legs.eq("D→C").sum()),
-        "d_to_e_trade_count": int(legs.eq("D→E").sum()),
         "e_trade_count": int(legs.eq("E").sum()),
         "win_rate": float((returns > 0).mean()),
         "avg_return": float(returns.mean()),
@@ -1054,7 +842,6 @@ def write_input_manifest(*, refresh: bool = False) -> Path:
     direct = [
         BASELINE_PATH,
         ABC_PATH,
-        D_PATH,
         E_PATH,
         NO_B_RESELECTION_PATH,
         AC_DAILY_PATH,
@@ -1084,7 +871,7 @@ def write_input_manifest(*, refresh: bool = False) -> Path:
     manifest = {
         "schema_version": 1,
         "window": "20240520~20260514",
-        "strategy_priority_order": ["D", "A", "E", "C"],
+        "strategy_priority_order": ["A", "C", "E"],
         "file_count": len(rows),
         "files": rows,
     }
@@ -1101,18 +888,18 @@ def write_current_report(
     *,
     current_scenario: str,
 ) -> None:
-    """写出当前四腿组合报告；严格发布认证完成前只作研究审计。"""
+    """写出当前三腿组合报告；严格发布认证完成前只作研究审计。"""
 
     current = summary[summary["scenario"].eq(current_scenario)].iloc[0]
     lines = [
-        "# 当前四腿组合回放",
+        "# 当前三腿组合回放",
         "",
         "## 结论",
         "",
-        "- **历史身份回放腿序：D > A > E > C（非当前生产顺序）。**",
+        "- **历史身份回放腿序：A > C > E。**",
         f"- 冻结窗口481个信号日，共{int(current['executed_trade_count'])}笔；"
         f"A={int(current['a_trade_count'])}、C={int(current['c_trade_count'])}、"
-        f"D={int(current['d_trade_count'])}、E={int(current['e_trade_count'])}。",
+        f"E={int(current['e_trade_count'])}。",
         f"- 胜率{current['win_rate']:.2%}，平均账户收益{current['avg_return']:.2%}，"
         f"中位数{current['median_return']:.2%}，逐笔复利{current['equity_multiple']:.6f}倍，"
         f"最大回撤{current['max_drawdown']:.2%}。",
@@ -1138,22 +925,21 @@ def write_current_report(
         "## 口径",
         "",
         "- 信号日范围：20240520～20260514；同一账户严格按退出日释放资金。",
-        "- D为盘中腿，按真实时序优先；其余按A>E>C选择当天唯一候选。",
-        "- A/C显式扣双边佣金、过户费及卖出印花税；普通腿仓位82.5%；D保留80%成交压力折扣。",
+        "- A/C显式扣双边佣金、过户费及卖出印花税；普通腿仓位82.5%。",
     ]
     (OUTPUT_DIR / "portfolio_report.md").write_text(
         "\n".join(lines), encoding="utf-8"
     )
 def certify_current(*, refresh_input_manifest: bool = False) -> None:
-    """重放D>A>E>C旧来源身份；结果不参与实盘程序启停或BUY控制。"""
+    """重放A>C>E旧来源身份；结果不参与实盘程序启停或BUY控制。"""
 
-    current_scenario = "current_d_a_e_c"
+    current_scenario = "current_a_c_e"
     write_certification(
         {
             "schema_version": 1,
             "scenario": current_scenario,
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "note": "正在重建四腿历史身份回放；结果不参与实盘BUY控制。",
+            "note": "正在重建三腿历史身份回放；结果不参与实盘BUY控制。",
         }
     )
     sources = load_sources()
@@ -1169,11 +955,11 @@ def certify_current(*, refresh_input_manifest: bool = False) -> None:
 
     if int(current_summary["executed_trade_count"]) != EXPECTED_CURRENT_TRADE_COUNT:
         raise RuntimeError(
-            f"四腿身份回放样本数不是锁定值{EXPECTED_CURRENT_TRADE_COUNT}，拒绝认证"
+            f"三腿身份回放样本数不是锁定值{EXPECTED_CURRENT_TRADE_COUNT}，拒绝认证"
         )
     if abs(float(current_summary["equity_multiple"]) - EXPECTED_CURRENT_MULTIPLE) > 1e-9:
         raise RuntimeError(
-            f"四腿身份回放复利偏离锁定值{EXPECTED_CURRENT_MULTIPLE}，拒绝认证"
+            f"三腿身份回放复利偏离锁定值{EXPECTED_CURRENT_MULTIPLE}，拒绝认证"
         )
 
     runtime_config = json.loads(RUNTIME_CONFIG_PATH.read_text(encoding="utf-8"))
@@ -1182,8 +968,8 @@ def certify_current(*, refresh_input_manifest: bool = False) -> None:
         str(value).upper()
         for value in portfolio_config.get("strategy_priority_order", [])
     ]
-    if priority != ["D", "A", "E", "C"]:
-        raise RuntimeError("当前配置已不是历史D>A>E>C身份回放腿序，拒绝运行旧认证")
+    if priority != ["A", "C", "E"]:
+        raise RuntimeError("当前配置已不是历史A>C>E身份回放腿序，拒绝运行旧认证")
 
     e_validation = e_entry_gate_validation(sources)
     e_portfolio_comparison = segment_comparison(
@@ -1234,9 +1020,8 @@ def certify_current(*, refresh_input_manifest: bool = False) -> None:
         "executed_trade_count": int(current_summary["executed_trade_count"]),
         "a_trade_count": int(current_summary["a_trade_count"]),
         "c_trade_count": int(current_summary["c_trade_count"]),
-        "d_trade_count": int(current_summary["d_trade_count"]),
         "e_trade_count": int(current_summary["e_trade_count"]),
-        "strategy_priority_order": ["D", "A", "E", "C"],
+        "strategy_priority_order": ["A", "C", "E"],
         "equity_multiple": float(current_summary["equity_multiple"]),
         "win_rate": float(current_summary["win_rate"]),
         "avg_return": float(current_summary["avg_return"]),
@@ -1263,12 +1048,12 @@ def certify_current(*, refresh_input_manifest: bool = False) -> None:
         "input_files": input_files,
         "input_sha256": certification_files_sha256(PROJECT_ROOT, input_files),
         "note": (
-            "该结果是D>A>E>C旧来源身份回放，不是严格as-of发布认证。"
+            "该结果是A>C>E旧来源身份回放，不是严格as-of发布认证。"
             "结果只作历史统计，不参与实盘程序启停或BUY控制。"
         ),
     }
     write_certification(certification)
-    print("四腿历史身份回放完成；结果不参与实盘程序启停或BUY控制。")
+    print("三腿历史身份回放完成；结果不参与实盘程序启停或BUY控制。")
     print(summary.to_string(index=False))
 def main(*, refresh_input_manifest: bool = False) -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)

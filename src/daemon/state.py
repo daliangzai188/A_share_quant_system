@@ -1,4 +1,4 @@
-"""交易状态文件：持仓（positions.json）、待确认买单、开仓POV/D接力/M执行状态、退出执行账本、
+"""交易状态文件：持仓（positions.json）、待确认买单、开仓POV/L/M执行状态、退出执行账本、
 统一交易意图。读写失败一律按进程级恢复处理，不能在失忆状态下继续交易。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
@@ -19,14 +19,12 @@ from src.trade_intent_store import TradeIntentStore
 from src.strategy_identity import normalize_strategy_leg, normalize_strategy_record
 from src.portfolio_ace_m import ALL_LEGS, position_in_family
 from src.daemon.common import (
-    D_RELAY_PAIR_STATE_FILE,
     EXIT_EXECUTION_STATE_FILE,
     PENDING_BUY_FILE,
     POSITIONS_FILE,
     PROJECT_ROOT,
     SCHED_AFTERNOON_CLOSE,
     _critical_execution_state_failure,
-    _d_relay_pair_state_lock,
     _execution_time_only,
     _exit_execution_state_lock,
     _normalize_ts_code,
@@ -76,6 +74,9 @@ def save_positions(positions: list[dict[str, Any]]) -> None:
 
 
 _ACTIVE_AUTO_STRATEGY_LEGS = frozenset(ALL_LEGS)
+# 退役策略只保留旧委托与持仓的核对、恢复和退出，禁止启动买入或参与新策略统计。
+_EXIT_ONLY_LEGS = frozenset({"D"})
+_MANAGED_EXIT_LEGS = _ACTIVE_AUTO_STRATEGY_LEGS | _EXIT_ONLY_LEGS
 
 
 def _position_exit_ledger_quantity(position: dict[str, Any]) -> int:
@@ -104,7 +105,7 @@ def _is_recent_auto_ghost_clear(
 
     if str(position.get("status", "")).lower() != "closed":
         return False
-    if str(position.get("strategy_leg", "")).upper() not in _ACTIVE_AUTO_STRATEGY_LEGS:
+    if str(position.get("strategy_leg", "")).upper() not in _MANAGED_EXIT_LEGS:
         return False
     if bool(position.get("manual_exit_only", False)) or bool(
         position.get("auto_exit_disabled", False)
@@ -147,7 +148,7 @@ def _strategy_identity_aliases(
 ) -> set[str]:
     """返回本系统策略持仓的代码身份集。
 
-    family：None=全部策略；"ACE"=A/C/E/D（不含M）；"M"=只看M（2026-11-12 ACE+M 并行持仓）。
+    family：None=全部策略；"ACE"=A/C/E（含历史仓，不含M/L）；"M"=只看M（2026-11-12 ACE+M 并行持仓）。
     """
 
     check_date = str(preexisting_on or "").replace("-", "")[:8]
@@ -800,53 +801,6 @@ def _exit_account_fingerprint() -> str:
 
 
 # ── 定时任务 ───────────────────────────────────────────────────────────────────
-
-def _d_relay_pair_load_state() -> dict[str, Any]:
-    """读取当日D接力成对POV状态；当日文件损坏时抛错并停止交易。"""
-    with _d_relay_pair_state_lock:
-        def _validate(state: dict[str, Any]) -> None:
-            if state and "date" not in state:
-                raise ValueError("缺少date")
-
-        try:
-            state = _load_redundant_json_state(
-                D_RELAY_PAIR_STATE_FILE,
-                label="D接力状态",
-                empty_state={},
-                validator=_validate,
-            )
-        except Exception as exc:
-            _critical_execution_state_failure("读取D接力状态", exc)
-        if str(state.get("date", "")) != today_beijing().strftime("%Y%m%d"):
-            return {}
-        return state
-
-
-def _d_relay_pair_save_state(state: dict[str, Any]) -> None:
-    """原子保存D接力状态；保存失败必须向上抛出，不能在失忆状态下继续下单。"""
-    with _d_relay_pair_state_lock:
-        def _validate(payload: dict[str, Any]) -> None:
-            if not str(payload.get("date", "") or ""):
-                raise ValueError("缺少date")
-
-        _save_redundant_json_state(
-            D_RELAY_PAIR_STATE_FILE,
-            state,
-            label="D接力状态",
-            validator=_validate,
-        )
-
-
-def _d_relay_pair_active_today() -> bool:
-    try:
-        state = _d_relay_pair_load_state()
-    except Exception as exc:
-        logger().error("D接力状态异常，按活跃任务处理并阻断普通买入：%s", exc)
-        return True
-    return str(state.get("status", "")).upper() in {
-        "PREPARED", "AUCTION_SUBMITTED", "ACTIVE", "BUY_CREDIT_PENDING"
-    }
-
 
 POV_STATE_FILE = PROJECT_ROOT / "data" / "state" / "pov_state.json"
 _pov_state_lock = threading.RLock()

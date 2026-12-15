@@ -1,6 +1,6 @@
 {
   "file_role": "A/C两条实盘腿的选股规则源。⚠️本文件确实驱动实盘：守护进程trading_daemon.py 与 run_paper_ab_filtered_daily_ops.py 都从这里加载A/C的入选条件。顶层enabled/live_trading_enabled/broker_adapter_enabled/qmt_enabled 是研究期遗留的占位开关，实盘总闸在 config/config.json，不要据此判断本文件是否生效。",
-  "strategy_name": "acde_d_active_lt20_open2_a_c_e_v15",
+  "strategy_name": "ace_plan_jia_a_c",
   "enabled": false,
   "description": "A方案甲正式版（2026-09-19）。核心分支由0.3%-1%两条扩为0.1%-1%三条（新增0.1%-0.3%），1%-2%非一字补位、排序和T+2退出不变；每日第一名若首次封板属于下午时段则当日A空仓，不回补第二名。组合层另受方案甲影子净值停手门禁约束（config.json equity_curve_stop）。",
   "version": "2026-09-19",
@@ -65,7 +65,7 @@
     "exclude_market_segments": [
       "star"
     ],
-    "exclude_market_segments_note": "2026-07-28 已确认科创板和北交所交易权限全部开通，北交所权限锁保持放开（exclude_bj=false），实盘候选数据已能识别bj。exclude_market_segments保留star：这是A/C认证策略自身的板块规则（strategy_name=a_clean_plus_exclude_star，认证交易中科创板0笔），不是账户权限拦截；D/E继续按各自认证口径使用科创板。",
+    "exclude_market_segments_note": "2026-07-28 已确认科创板和北交所交易权限全部开通，北交所权限锁保持放开（exclude_bj=false），实盘候选数据已能识别bj。exclude_market_segments保留star：这是A/C认证策略自身的板块规则（strategy_name=a_clean_plus_exclude_star，认证交易中科创板0笔），不是账户权限拦截；E继续按认证口径使用科创板。",
     "exclude_bj": false,
     "exclude_chi_next": false,
     "exclude_sh_main": false,
@@ -331,7 +331,7 @@
     "research_protocol": "STRICT_DISCOVERY",
     "release_decision": "USER_ACCEPTED_ACCURATE_BACKTEST_POSTHOC_ROBUST_OBSERVATION",
     "source_report": "reports/strategy_a_current_window/20260630_ac_ed/summary.json",
-    "risk_note": "当前窗口A独立82笔/94.398443倍；固定A>C>E>D组合143笔/2280.902046倍。该规则从355个变体的事后观察中选出，不是未触碰样本外；2020-2026扩窗回放最大回撤约-55.20%，提升集中于2025。用户明确以回测口径无计算错误作为采用门槛，不代表未来收益承诺。"
+    "risk_note": "当前窗口A独立82笔/94.398443倍；历史组合143笔/2280.902046倍。该规则从355个变体的事后观察中选出，不是未触碰样本外；2020-2026扩窗回放最大回撤约-55.20%，提升集中于2025。用户明确以回测口径无计算错误作为采用门槛，不代表未来收益承诺。"
   },
   "pre_paper_trade_requirements": {
     "file_role": "A/C复核与准入要求。B已删除；must_review_each_trade=false 后仅 risk_flags 非空标的生成复核单，复核不阻塞实盘执行链。",
@@ -813,7 +813,7 @@
         "incumbent_acde_equity_multiple": 1735.0812,
         "released_acde_equity_multiple": 6046.316593512633,
         "released_acde_max_drawdown": -0.24337404018667597,
-        "release_note": "用户于2026-09-01明确选择三年6046.3166倍研究组合并要求落地；A和A>C>E>D顺序冻结，只替换C/E/D。该窗口属于STRICT_DISCOVERY，历史结果不保证未来收益。",
+        "release_note": "用户于2026-09-01明确选择三年6046.3166倍研究组合并要求落地；该旧组合只作历史存档。该窗口属于STRICT_DISCOVERY，历史结果不保证未来收益。",
         "legacy_source_window": "20240520-20260514",
         "legacy_source_report": "reports/paper_trade/backup_strategy_c/current_config_c_exit_refine_exit5_20240520_20260514_481d_summary.csv",
         "research_protocol": "STRICT_DISCOVERY",
@@ -840,7 +840,7 @@
         "bundle_max_drawdown": -0.25534081230210814,
         "source_report": "reports/current_portfolio_alignment/acde_d_active_lt20_open2_v15/release_summary.json",
         "user_approved_at": "2026-09-01",
-        "risk_note": "C独立复利略低于旧C，但固定A>C>E>D组合复利更高；按收益高优先标准落地。历史结果属于STRICT_DISCOVERY，不承诺未来收益。"
+        "risk_note": "C独立复利略低于旧C，但当时组合复利更高；按收益高优先标准落地。历史结果属于STRICT_DISCOVERY，不承诺未来收益。"
       },
       "third_branch_release": {
         "audit_date": "2026-09-02",
@@ -936,6 +936,6 @@
       "加载方": "scripts/run_paper_ab_filtered_daily_ops.py 的 configured_c_condition_profiles()"
     },
     "⚠️易错点": "A和C都使用condition_profiles。A读取顶层candidate_filters，并额外读取fallback_when_primary_empty；C读取paper_ab_filtered_strategy.c_strategy，生成C配置副本时必须删除A补位字段。分支内部AND、分支之间OR。",
-    "C回测校验": "V16认证确认旧C的78条静态计划逐笔不变；新增第3分支20条T+2计划、独立实际成交14笔。C独立75笔/37.653391倍，固定A>C>E>D组合184笔/22695.892245倍。"
+    "C回测校验": "V16认证确认旧C的78条静态计划逐笔不变；新增第3分支20条T+2计划、独立实际成交14笔。C独立75笔/37.653391倍，已作废的旧组合184笔/22695.892245倍。"
   }
 }

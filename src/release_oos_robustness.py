@@ -346,7 +346,7 @@ def write_release_oos_report(root: Path) -> dict[str, Any]:
         "actual_data_quality": result["actual_quality"],
         "generated_at": result["generated_at"],
         "live_gate_enforced": False,
-        "note": "报告只读且不接入下单。全部影子候选层可能重叠；优先级胜出与成对反事实均按真实planned_buy_date比较，D当日盘中与前一晚A/C/E计划处于同一action_date时才构成资金竞争。真实成交按入场日>=OOS起点绑定，旧成交不混入。",
+        "note": "报告只读且不接入下单。全部影子候选层可能重叠；优先级胜出与成对反事实均按真实planned_buy_date比较。真实成交按入场日>=OOS起点绑定，旧成交不混入。",
     }
     _atomic_text(output / "release_oos_status.json", json.dumps(payload, ensure_ascii=False, indent=2))
     report = [

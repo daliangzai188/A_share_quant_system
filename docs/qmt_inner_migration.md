@@ -44,7 +44,7 @@ QMT默认每天按资金账号 `Config.xml` 的 `TradeSetting restarttimelist` �
   `market_value / volume`；今日涨跌幅的昨收改从本地日线读取，当日日线已生成时取
   `pre_close`，盘中取上一交易日 `close`，并按文件修改时间缓存。文件缺失只省略该
   展示字段，绝不影响账户验证、浮盈亏、风控、开平仓或执行通道。
-- 边界：开仓、平仓、POV 和 D 盘中判断所需的真实行情调用继续保留；这些交易必要
+- 边界：开仓、平仓、POV所需的真实行情调用继续保留；这些交易必要
   调用若超时仍会阻断交易并恢复进程，不能拿过期或合成价格继续发单。
 - Windows 现场验证：同步后的专项测试 30 项通过；17:42:08 启动新 daemon
   （PID 1532），启动门禁一次通过。至 17:47:11 已连续输出 7 条账户状态记录，
@@ -80,7 +80,7 @@ Windows 外部 Python 3.11 继续运行整个业务项目；只有券商接口�
 ```
 
 内置引擎不是策略替代品，不能绕开原意图服务独立发单。
-只改接口，不改变 A>C>E>D、月度冻结规则、仓位、退出、费用和策略参数。
+只改接口，不改变 A>C>E、月度冻结规则、仓位、退出、费用和策略参数。
 
 ## 全功能对应表
 
@@ -88,7 +88,7 @@ Windows 外部 Python 3.11 继续运行整个业务项目；只有券商接口�
 |---|---|---|
 | 数据收集、清洗、研究、报告 | 原脚本及 Tushare 保留 | 策略/配置版本哈希不变 |
 | 每日流水线、选股、冻结计划 | 原 daemon 定时任务保留 | 原运行与 ACDE 对齐测试 |
-| A/C/E 静态计划、D 盘中路径 | 原调度和优先级保留，D 分钟行情换内置来源 | 分钟时间/原始价格/订阅测试；客户端仍须核对完整分钟路径 |
+| A/C/E 静态计划 | 原调度和优先级保留 | 分钟时间/原始价格/订阅测试 |
 | 单策略分仓、同股多片 | 原策略账本和加权成本保留 | position_slice_merge、position_projection_recovery |
 | 限价开仓、分批执行 | 原风控和交易意图→内置 passorder | 实际文件协议端到端测试 |
 | 通用执行器的最新价委托 | 原 `LATEST_PRICE` 对应内置 `prType=5`；限价固定对应11 | 类型映射及price=0仍须按实际行情校验资金和限额 |
@@ -130,8 +130,7 @@ Windows 外部 Python 3.11 继续运行整个业务项目；只有券商接口�
 | `.env.example` | QMT配置段 | 新增接口选择说明，不修改实际.env |
 | `tools/probe_qmt_connection.py` | `main`，旧xtquant导入前 | 新增内置模式只读连接探测；不会再遍历mini路径和session |
 | `tools/check_qmt_live_readiness.py` | `build_report` | 内置模式改查认证心跳与账户配置，跳过不再需要的xtquant/mini路径检查 |
-| `research/research_buy_auction_fetch.py`、`research_buy_smooth_fetch.py`、`research_exit_5m_fetch.py`、`research_exit_tick_fetch.py`、`research_exit_vol_fetch.py`、`research_strategy_d_exit_fetch.py`、`research_strategy_d_relay_fetch.py` | 各文件`main`原xtdata导入位置 | 替换为统一行情工厂；原样保留研究筛选、字段、输出、统计与失败记录 |
-| `research/probe_strategy_d_intraday_qmt_depth.py` | `main`原xtdata导入位置 | 同上，历史深度探测也支持内置行情 |
+| `research/research_buy_auction_fetch.py`、`research_buy_smooth_fetch.py`、`research_exit_5m_fetch.py`、`research_exit_tick_fetch.py`、`research_exit_vol_fetch.py` | 各文件`main`原xtdata导入位置 | 替换为统一行情工厂；原样保留研究筛选、字段、输出、统计与失败记录 |
 | `README.md` | 实盘接入说明下方 | 新增完整迁移文档入口 |
 | `start_qmt_inner_windows.py` | `main` | 新增明确选择内置模式的启动入口，启动前联通检查 |
 | `src/qmt_inner_start_gate.py`、`start_windows.py` | `assert_selected_transport_ready`及人工启动入口 | 内置端未运行或仍只读时不清除人工停机；就绪后沿用原启动、日志、通知和keeper流程 |
@@ -238,7 +237,6 @@ py -3.11 scripts\show_trading_status.py
 - 连接后重启报会话变化：正常保护，重连并完成原系统对账再交易。
 - 账户字段缺失/行情为空：保留原始错误并核对国金版本，禁止默认零资产、空仓或即时成交。
 - 发单回报超时：状态未知，先查 QMT 真实委托和 `spool/journal.sqlite3`；禁止删除账本后重发。
-- D分钟数据不足：补齐原始分钟历史和实时订阅；不得降级为Tick快照冒充完整路径。
 - `read_only`：只读验收阶段不允许提交订单，属于明确的阶段保护。
 - QMT关闭后：keeper只能重启外部业务进程，不能替代QMT登录、Python模型自动恢复和账户权限；须在客户端完成冷启动验收。
 

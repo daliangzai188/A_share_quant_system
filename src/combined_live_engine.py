@@ -1,56 +1,7 @@
-"""组合状态机：把 A、C、E、D 四条在役腿合成每日唯一的开仓/平仓计划。
+"""组合状态机按 A > C > E 生成每日互斥计划。
 
-腿序与接力口径（2026-08-07 定稿）
-================================
-
-**当前可执行腿序：A > C > E > D**
-
-A/C/E 都是上一交易日收盘后已经确定、今天开盘执行的静态计划；组合状态机先按
-``A > C > E`` 选择唯一计划。只有账户空仓且三条静态腿今天都没有可执行计划时，
-D 才从09:30启动完整盘中路径，并在自身规则允许的时段开仓。不能把今天收盘后
-才生成的下一交易日候选提前用于今天的D门禁。
-
-2026-08-24用户明确接受真实开仓日严格回放中复利由 ``A>E>C>D`` 的
-1164.500295倍下降至 ``A>C>E>D`` 的1023.791244倍，决定把C提升到E之前。
-A仍先于C，保留既有“A无正式候选才由C补位”的生产依赖，避免为没有历史增益的
-C>A重构扩大执行风险。
-
-**D 接力：全关**
-
-旧口径下 D 未到期时若当天有 A/C/E 候选，会在 09:23 卖竞价安全部分、09:30 后按
-「卖D一片→买候选一片」的资金中性成对POV接力，同一天资金用两次。现在 D 一律走
-自己的 T+2 收盘平仓，确认清仓后的下一个信号日才轮到别的腿。
-
-    接力全关      27870.31x  胜率68.87%
-    接力A/C/E   30315.57x  胜率68.21%
-（该对比只保留历史审计价值；当前发布必须以新的四腿严格认证为准）
-
-接力多出的 8.8% 里超过一半来自口径不对称——接力的 D 用 T+1 竞价卖出、不打成交
-压力折扣，而 T+2 退出的 D 要打 80% 折扣；同折扣口径下接力只值 +7.8%。换来的是
-执行链路从五步（09:23卖安全部分→09:30分片卖→确认释放→分片买→累计买入额不得
-超过累计卖出额）简化成一条直线，胜率反而更高。代价是两年里有 7 天候选被 D 的
-持仓挡掉，已计入上述27870.31x（历史对比标尺；当前发布以认证报告为准）。
-
-**腿序在代码里的落点**
-
-腿序不在一个函数里，读代码时按这个映射找：
-
-    D   monitor_strategy_d_intraday.py 盘中自己判；本模块只负责在有 D 持仓时
-        阻断其余各腿（build_mode1_plan 的 open_d_positions 分支）
-    A   build_mode1_plan 空仓分支 ①，取 abc_orders 里 strategy_leg=A 的行
-    C   build_mode1_plan 空仓分支 ②，A无正式计划时取strategy_leg=C的行
-    E   build_mode1_plan 空仓分支 ③，A/C均无正式计划时读取昨日E信号
-    D   A/C/E均无可执行计划时才输出ALLOW_D_INTRADAY_MONITOR
-
-生产顺序由本状态机与trading_daemon共同执行；2026-09-01起正式规则与收益口径
-统一由certify_acde_return_first_release中的真实开仓日回放认证。改任何一侧都要
-同时更新运行时回归测试和正式认证。该认证只证明规则、数据与回测逻辑对齐，
-不代表独立样本外或真实资金容量已经认证。所有计划单仍须经过
-LiveOrderGateway fail-closed，已有持仓SELL不得受影响。
-
-身份复现：python research/certify_current_executable_portfolio.py
-正式统计：python research/certify_acde_return_first_release.py
-执行链核对：python research/verify_live_engine_matches_certify.py
+只读取上一交易日冻结的计划，旧仓实际清空前不衔接开仓。
+M 和 L 分别由独立执行路径处理，所有新委托仍需通过 LiveOrderGateway 风控。
 """
 from __future__ import annotations
 
@@ -65,17 +16,15 @@ from pandas.errors import EmptyDataError
 from src.equity_curve_stop import LiveGateCheck, live_gate
 from src.live_order_gateway import LiveOrderGateway
 from src.portfolio_ace_m import (
+    AC_LEGS,
     first_leg_to_open,
     ACE_FULL_TARGET_PCT,
     GATE_BLOCKED,
-    GATE_FULL,
     GATE_REDUCED,
-    FRAMEWORK_ACE_M_L,
     ace_base_target_pct,
     ace_gate_mode,
     is_l_position,
     is_m_position,
-    portfolio_framework,
 )
 from src.rolling_signal_store import latest_signal_for_buy_date, signal_by_signal_date
 from src.strategy_identity import (
@@ -113,14 +62,7 @@ class CombinedLiveDecision:
 
 
 class CombinedLiveEngine:
-    """A>C>E静态计划与D盘中策略全日互斥的生产状态机（B、M、N均已移除）。
-
-    这个类只负责组合层面的顺序和阻断，不直接提交真实委托。
-    当前总策略开关在 config/config.json 的 active_strategy_profile.mode：
-      1 = A_C_E_D（执行语义为持仓 > A>C>E候选计划 > D）
-
-    当前只保留这一种模式，所有计划单仍经过 LiveOrderGateway 风控。
-    """
+    """仅负责 A/C/E 顺序和阻断，不直接提交真实委托。"""
 
     def __init__(self, config_path: str | Path = "config/config.json") -> None:
         self.project_root = get_project_root()
@@ -135,7 +77,7 @@ class CombinedLiveEngine:
         """方案甲停手门禁；判定定义只在 src.equity_curve_stop，这里不做任何二次计算。
 
         2026-12-10 起再叠加收盘数据核对（src.close_data_check，配置 close_data_check.enabled 打开才生效）：
-        上一交易日的涨停池、日线没和Tushare核对通过，按判定无效处理，A/C/E/D今日都不开新仓。
+        上一交易日的涨停池、日线没和Tushare核对通过，按判定无效处理，A/C/E今日都不开新仓。
         """
         from src.close_data_check import live_open_gate
 
@@ -178,7 +120,7 @@ class CombinedLiveEngine:
     def active_strategy_name(self) -> str:
         profile = self.config.get("active_strategy_profile", {})
         modes = profile.get("available_modes", {})
-        return str(modes.get(str(self.active_strategy_mode()), profile.get("mode_name", "ACDE")))
+        return str(modes.get(str(self.active_strategy_mode()), profile.get("mode_name", "A_C_E")))
 
     def load_positions(self) -> list[dict[str, Any]]:
         if not self.positions_path.exists():
@@ -210,10 +152,6 @@ class CombinedLiveEngine:
         return str(position.get("status", "open")).lower() in {"open", "sell_pending"}
 
     @staticmethod
-    def is_d_position(position: dict[str, Any]) -> bool:
-        return str(position.get("strategy_leg", "")).upper() == "D"
-
-    @staticmethod
     def is_e_position(position: dict[str, Any]) -> bool:
         return normalize_strategy_leg(position.get("strategy_leg")) == STRATEGY_E_LEG
 
@@ -225,31 +163,6 @@ class CombinedLiveEngine:
             return int(float(value))
         except (TypeError, ValueError):
             return default
-
-    def has_m_plan_today(self, today: str) -> bool:
-        """M今日是否有开仓候选（2026-11-12 ACE+M）：有则D今日不启动（D只在账户含M空仓时运行）。"""
-        try:
-            signal = latest_signal_for_buy_date(
-                self.project_root / "reports" / "strategy_m" / "m_signals_recent.json", today
-            )
-        except Exception:
-            return False
-        return bool(signal and str(signal.get("status", "")) == "SIGNAL_READY" and signal.get("candidates"))
-
-    def has_l_plan_today(self, today: str) -> bool:
-        """ACE+M+L 新框架：L 今日是否有开仓计划；有则 D 今日不启动（同 M）。现行框架恒为 False。"""
-        if portfolio_framework(self.config) != FRAMEWORK_ACE_M_L:
-            return False
-        try:
-            signal = latest_signal_for_buy_date(
-                self.project_root / "reports" / "strategy_l" / "l_signals_recent.json", today
-            )
-        except Exception as exc:
-            # 读不了就按“L今日有计划”处理：宁可D今日不启动，也不和L抢资金（fail-safe）
-            import logging as _logging
-            _logging.getLogger(__name__).warning("读取L今日计划失败，D今日不启动：%s", exc)
-            return True
-        return bool(signal and str(signal.get("status", "")) == "SIGNAL_READY" and signal.get("ts_code"))
 
     def load_yesterday_e_signal(self, today: str) -> dict[str, Any] | None:
         """找 today 之前最近的 E 信号，且其 planned_buy_date == today。"""
@@ -422,60 +335,13 @@ class CombinedLiveEngine:
             "live_order_enabled": True,
         }
 
-    def build_d_sell_decision(
-        self,
-        position: dict[str, Any],
-        today: str,
-        reason: str | None = None,
-        action: str = "PLAN_SELL_D_T2_CLOSE",
-    ) -> CombinedLiveDecision:
-        # 默认值刻意是 T2_CLOSE 而不是 PLAN_SELL_D_FIRST：后者会被
-        # trading_daemon:6832 收进 force_d_sell_codes 触发 09:23 接力卖出。
-        # 接力全关后若有调用方漏传 action，安全的方向是走收盘平仓而不是接力。
-        return CombinedLiveDecision(
-            action=action,
-            strategy_leg="D",
-            ts_code=str(position.get("ts_code", "")),
-            name=str(position.get("name", "")),
-            side="SELL",
-            quantity=self.as_int(position.get("shares", 0)),
-            reason=reason or (
-                f"D持仓计划平仓日={position.get('planned_exit_date', '')}，今日={today}；"
-                "接力已全关，D按T+2收盘平仓，确认清仓后的下一个信号日才允许新开仓。"
-            ),
-            source="positions.json",
-        )
-
-    def build_d_sell_order(
-        self,
-        position: dict[str, Any],
-        today: str,
-        planned_action: str = "PLAN_SELL_D_T2_CLOSE",
-    ) -> dict[str, Any]:
-        return {
-            "paper_order_id": f"D-SELL-{today}-{position.get('ts_code', '')}",
-            "signal_date": str(position.get("signal_date", "")),
-            "strategy_leg": "D",
-            "planned_order_date": today,
-            "side": "SELL",
-            "ts_code": str(position.get("ts_code", "")),
-            "name": str(position.get("name", "")),
-            "planned_action": planned_action,
-            "order_status": "PLAN_ONLY",
-            "planned_position_pct": 0.0,
-            "planned_equity": 0.0,
-            "planned_amount_by_equity": 0.0,
-            "reference_price": 0.0,
-            "estimated_shares": self.as_int(position.get("shares", 0)),
-            "round_lot_shares": self.as_int(position.get("shares", 0)),
-            "risk_flags": "D_SELL_FIRST",
-            "live_order_enabled": False,
-        }
-
     def build_abc_buy_decisions(self, orders: pd.DataFrame, source: str) -> list[CombinedLiveDecision]:
-        if orders.empty or "side" not in orders.columns:
+        if orders.empty or not {"side", "strategy_leg"}.issubset(orders.columns):
             return []
-        rows = orders[orders["side"].astype(str).str.upper() == "BUY"].copy()
+        rows = orders[
+            orders["side"].astype(str).str.upper().eq("BUY")
+            & orders["strategy_leg"].astype(str).str.strip().str.upper().isin(AC_LEGS)
+        ].copy()
         if rows.empty:
             return []
         qty = rows.apply(
@@ -494,7 +360,7 @@ class CombinedLiveEngine:
                     name=str(row.get("name", "")),
                     side="BUY",
                     quantity=self.as_int(row.get("round_lot_shares", row.get("estimated_shares", 0))),
-                    reason="无D未平仓或待卖持仓，允许进入A/C买入预览；真实下单仍需LiveOrderGateway二次校验。",
+                    reason="无旧仓占用，允许进入A/C买入预览；真实下单仍需LiveOrderGateway二次校验。",
                     source=source,
                 )
             )
@@ -563,10 +429,6 @@ class CombinedLiveEngine:
         has_e_buy = any(d.action == "ALLOW_E_BUY" for d in decisions)
         has_e_sell = any(d.action == "PLAN_SELL_E" for d in decisions)
         has_abc_buy = any(d.action == "ALLOW_ABC_BUY_PREVIEW" for d in decisions)
-        # BLOCK_E_BUY_UNTIL_D_SOLD 及其 WAIT_D_SELL_THEN_ALLOW_E_BUY 播报随
-        # 2026-08-07 D接力全关一并删除：D持仓日现在直接走 BLOCK_E_BUY，
-        # 不存在"等D卖完再买E"的中间态。
-
         if has_e_sell:
             e_status_action = "PLAN_SELL_E_TODAY"
             e_status_reason = f"E持仓今日到期，收盘前平仓（14:53 job_afternoon 执行）。"
@@ -644,90 +506,23 @@ class CombinedLiveEngine:
         return state_df, decision_df, planned_orders_df
 
     def _mode1_open_decisions(
-        self, today, open_d_positions, open_non_d_positions, decisions, ace_mode, due_selling_codes,
-        opened_leg, planned_orders, abc_orders, open_m_positions, abc_path, stop_gate,
+        self, today, open_positions, decisions, ace_mode, due_selling_codes,
+        planned_orders, abc_orders, abc_path, stop_gate,
     ):
-        """按持仓和方案甲判定决定今日开仓：有D仓或旧仓阻断，判定缺失fail-closed，空仓按A>C>E>D开一条腿并决定D是否启动（从 build_mode1_plan 拆出，语句原样）。"""
-        if open_d_positions:
-            due_d = [
-                p for p in open_d_positions
-                if str(p.get("planned_exit_date", "99991231")) <= today
-                or str(p.get("status", "")).lower() == "sell_pending"
-            ]
-            # ── D 接力已于 2026-08-07 全关（见本文件顶部「腿序与接力口径」）──
-            #
-            # 旧口径：D 未到期时若当天有 A/C/E 候选，就在 09:23 卖竞价安全部分、
-            # 09:30 后按「卖D一片→买候选一片」的资金中性成对POV接力，同一天资金
-            # 用两次。现口径：D 一律走自己的 T+2 收盘平仓，平仓确认后下一个信号日
-            # 才轮到别的腿。
-            #
-            # 依据（同口径回放，481信号日、已剔除实盘拿不到的衔接日D）：
-            #   接力全关 27870.31x / 胜率68.87% / 回撤-23.51%（对比时标尺）
-            #   接力A/C/E 30315.57x / 胜率68.21%
-            # 接力多出的收益里，超过一半来自「接力的D不打80%成交压力折扣、
-            # 而T+2的D要打」这个口径不对称；同折扣口径下接力只值 +7.8%。
-            # 换来的是：执行链路从「09:23卖安全部分→09:30分片卖→确认释放→
-            # 分片买→累计买入额不得超过累计卖出额」简化为一条直线，胜率反而更高。
-            # 代价：两年里有7天候选被D持仓挡掉；该结论已经纳入当前145笔标尺。
-            #
-            # 因此这里不再生成 PLAN_SELL_D_FIRST（daemon 靠它填 force_d_sell_codes
-            # 触发 09:23 接力）与 PLAN_D_RELAY_PAIRED_BUY 影子计划；上游一断，
-            # trading_daemon 的整条接力链路自然不触发。
-            for position in due_d:
-                decisions.append(self.build_d_sell_decision(
-                    position,
-                    today,
-                    action="PLAN_SELL_D_T2_CLOSE",
-                    reason=(
-                        f"D持仓到默认T+2平仓日，planned_exit_date={position.get('planned_exit_date', '')}，"
-                        f"今日={today}，按D回测口径等待14:53收盘平仓，不在09:23集合竞价卖出。"
-                    ),
-                ))
-                planned_orders.append(self.build_d_sell_order(
-                    position,
-                    today,
-                    planned_action="PLAN_SELL_D_T2_CLOSE",
-                ))
+        """旧仓未清或判定失效时阻断新买，空仓按 A>C>E 只开一条腿。"""
+        opened_leg: str | None = None
+        if open_positions:
             decisions.append(CombinedLiveDecision(
                 action="BLOCK_ABC_BUY", strategy_leg="A+C",
-                reason=(
-                    "D持仓占用资金且接力已关闭：D按T+2收盘平仓，确认清仓后的"
-                    "下一个信号日才允许新开仓。"
-                ),
-                source="combined_state_machine",
-            ))
-            decisions.append(CombinedLiveDecision(
-                action="BLOCK_E_BUY", strategy_leg="E",
-                reason="D持仓占用资金且接力已关闭，E今日不开仓。",
-                source="combined_state_machine",
-            ))
-            decisions.append(CombinedLiveDecision(
-                action="BLOCK_D_INTRADAY_MONITOR", strategy_leg="D",
-                reason="已有D持仓占用资金，今日不启动新的D盘中买入监控。",
-                source="combined_state_machine",
-            ))
-
-        elif open_non_d_positions:
-            # 只要非D旧仓尚未实际清空（含今日到期、逾期、sell_pending），就阻断所有新开仓。
-            decisions.append(CombinedLiveDecision(
-                action="BLOCK_ABC_BUY", strategy_leg="A+C",
-                reason="存在尚未实际清空的旧策略仓（A/C/E或仅人工退出的历史B仓），取消衔接开仓；券商确认清仓前不允许新买入。",
+                reason="存在尚未实际清空的旧策略仓，取消衔接开仓；券商确认清仓前不允许新买入。",
                 source="positions.json",
             ))
-            decisions.append(CombinedLiveDecision(
-                action="BLOCK_D_INTRADAY_MONITOR", strategy_leg="D",
-                reason="存在尚未实际清空的旧策略仓，D盘中策略跳过；确认清仓后才允许下一次正常开仓。",
-                source="positions.json",
-            ))
-
         elif ace_mode == GATE_BLOCKED:
             # ── 方案甲判定缺失/过期/版本不符（fail-closed）──
-            # A/C/E/D四条腿今日都不开新仓，也不启动D盘中监控。
             # （2026-11-12 起，判定有效且明确停手时走下方正常分支，按20%目标仓位开仓。）
             for action, leg in (
                 ("BLOCK_ABC_BUY", "A+C"),
                 ("BLOCK_E_BUY", "E"),
-                ("BLOCK_D_INTRADAY_MONITOR", "D"),
             ):
                 decisions.append(CombinedLiveDecision(
                     action=action,
@@ -737,12 +532,6 @@ class CombinedLiveEngine:
                 ))
 
         else:
-            # ── 账户无旧策略仓：按可执行腿序 A > C > E > D 决定今日开仓 ───
-            # A/C/E均是上一交易日收盘后生成、今天执行的计划；三者都没有时，
-            # 才允许D从09:30启动今天的盘中路径。今天收盘后生成的候选属于
-            # 下一交易日计划，不能反向影响今天D是否启动。
-            # D 接力已全关：D 未确认卖出前根本不会走到本分支（上面的持仓分支
-            # 会一路阻断新开仓），所以这里不再有"卖D一片→买候选一片"的路径。
             abc_decisions = self.build_abc_buy_decisions(abc_orders, str(abc_path or ""))
             # T+0限制：过滤今日集合竞价已卖出的标的（同日不可再买入）
             if due_selling_codes:
@@ -757,26 +546,18 @@ class CombinedLiveEngine:
             # 收盘流水线分别落地A/C候选用于审计，但正式计划仍保留A优先、
             # A无候选才由C补位。即使兼容文件意外同时带有A/C，本段也只会
             # 选择一条腿，不会重复占用资金。
-            # 未知腿（含历史 B）归入 A 档，保持改动前的行为不变。
-            c_decisions = [
-                d for d in abc_decisions if str(d.strategy_leg).strip().upper() == "C"
-            ]
-            a_decisions = [
-                d for d in abc_decisions if str(d.strategy_leg).strip().upper() != "C"
-            ]
-            if not abc_orders_buy.empty and "strategy_leg" in abc_orders_buy.columns:
-                is_c_row = (
-                    abc_orders_buy["strategy_leg"].astype(str).str.strip().str.upper().eq("C")
-                )
-                c_orders_buy = abc_orders_buy[is_c_row]
-                a_orders_buy = abc_orders_buy[~is_c_row]
+            # 只导出当前腿的计划，不能将旧文件中其他策略的委托误当成 A。
+            a_decisions = [d for d in abc_decisions if normalize_strategy_leg(d.strategy_leg) == "A"]
+            c_decisions = [d for d in abc_decisions if normalize_strategy_leg(d.strategy_leg) == "C"]
+            if abc_decisions:
+                leg_names = abc_orders_buy["strategy_leg"].astype(str).str.strip().str.upper()
+                a_orders_buy = abc_orders_buy[leg_names.eq("A")]
+                c_orders_buy = abc_orders_buy[leg_names.eq("C")]
             else:
-                c_orders_buy = abc_orders_buy.iloc[0:0]
-                a_orders_buy = abc_orders_buy
+                a_orders_buy = c_orders_buy = abc_orders_buy.iloc[0:0]
 
             # 各腿按固定腿序 A>C>E 依次尝试（腿序唯一出处 src.portfolio_ace_m.ACE_LEG_PRIORITY，影子账回放同用）：
             # 第一条有正式计划的腿开仓，后面的腿不再取信号。A无正式计划时C补位，A/C都没有时才读E信号；
-            # D 不在收盘计划里，由下面“没有任何腿开仓才允许D盘中监控”决定。
             opened_leg = first_leg_to_open({
                 "A": lambda: self._open_static_leg(a_decisions, a_orders_buy, decisions, planned_orders),
                 "C": lambda: self._open_static_leg(c_decisions, c_orders_buy, decisions, planned_orders),
@@ -805,52 +586,15 @@ class CombinedLiveEngine:
                     ),
                     source=stop_gate.source,
                 ))
-            m_plan_today = self.has_m_plan_today(today) or self.has_l_plan_today(today)
-            ml_text = "M/L" if portfolio_framework(self.config) == FRAMEWORK_ACE_M_L else "M"
-            if opened_leg is None and (ace_mode != GATE_FULL or open_m_positions or m_plan_today):
-                decisions.append(CombinedLiveDecision(
-                    action="BLOCK_D_INTRADAY_MONITOR", strategy_leg="D",
-                    reason=(
-                        f"{ml_text}持仓或{ml_text}今日开仓计划占用资金，D今日不启动（D只在账户含{ml_text}完全空仓时运行）。"
-                        if ace_mode == GATE_FULL
-                        else "方案甲停手期（影子净值低于60日均线），ACE按20%小仓执行，D今日不启动。"
-                    ),
-                    source="combined_state_machine",
-                ))
-            elif opened_leg is None:
-                decisions.append(CombinedLiveDecision(
-                    action="ALLOW_D_INTRADAY_MONITOR", strategy_leg="D",
-                    reason=(
-                        "无持仓、无A/C/E正式候选且今日无A/C/E开仓计划，允许启动D盘中监控；"
-                        "D本身仍需实时行情、成交概率和风控校验。"
-                    ),
-                    source="combined_state_machine",
-                ))
-            else:
-                _d_block_reason = {
-                    "A": "今日存在A正式候选/开仓计划；按全日互斥规则，D今日不启动、不扫描、不记录、不下单。",
-                    "E": "今日存在E正式候选/开仓计划；按全日互斥规则，D今日不启动、不扫描、不记录、不下单。",
-                    "C": "今日存在C正式候选/开仓计划；按全日互斥规则，D今日不启动、不扫描、不记录、不下单。",
-                }[opened_leg]
-                decisions.append(CombinedLiveDecision(
-                    action="BLOCK_D_INTRADAY_MONITOR", strategy_leg="D",
-                    reason=_d_block_reason,
-                    source="combined_state_machine",
-                ))
         return opened_leg
 
     def build_mode1_plan(self, today: str) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         positions = self.load_positions()
-        # 2026-11-12 ACE+M：M 是独立资金的并行策略，M 持仓不阻断 A/C/E 开仓、不参与本状态机的
-        # 互斥判断；M 的开仓与到期卖出由 daemon 的 M 执行路径负责。只有 D 仍要求账户（含 M）完全空仓。
+        # M、L 独立执行，其他历史持仓仍占用 ACE 额度，按已记录的到期日处理。
         all_open_positions = [p for p in positions if self.is_open_position(p)]
         open_m_positions = [p for p in all_open_positions if is_m_position(p)]
-        # 2026-11-26 ACE+M+L：L 与 M 一样是和 ACE 资金分开的并行仓，不阻断 A/C/E 开仓，只阻断 D（现行框架没有 L 仓）
-        open_l_positions = [p for p in all_open_positions if is_l_position(p)]
         open_positions = [p for p in all_open_positions if not is_m_position(p) and not is_l_position(p)]
-        open_d_positions = [p for p in open_positions if self.is_d_position(p)]
-        open_non_d_positions = [p for p in open_positions if not self.is_d_position(p)]
-        open_e_positions = [p for p in open_non_d_positions if self.is_e_position(p)]
+        open_e_positions = [p for p in open_positions if self.is_e_position(p)]
         due_e_positions = [
             p for p in open_e_positions
             if str(p.get("planned_exit_date", "99991231")) <= today
@@ -859,8 +603,8 @@ class CombinedLiveEngine:
         # 今日到期集合只用于生成退出计划和T+0同票保护，绝不能再从开仓占用中排除。
         # 新口径（2026-08-03）：旧仓实际清空前一律不买新仓，取消尾盘旧仓与早盘新仓并存。
         # ABC 到期卖出仍由 daemon check_and_close_positions 执行，不需要额外计划单行。
-        due_non_d_positions = [
-            p for p in open_non_d_positions
+        due_positions = [
+            p for p in open_positions
             if not self.is_manual_exit_only_position(p)
             and (
                 str(p.get("planned_exit_date", "99991231")) <= today
@@ -868,7 +612,7 @@ class CombinedLiveEngine:
             )
         ]
         # 今日到期卖出的标的代码（T+0限制：当日不可再买入同一标的）
-        due_selling_codes: set[str] = {str(p.get("ts_code", "")) for p in due_non_d_positions}
+        due_selling_codes: set[str] = {str(p.get("ts_code", "")) for p in due_positions}
         abc_path, abc_orders = self.load_latest_abc_orders()
         # ABC 计划单日期校验（E planned_buy_date==today 的同款保护）：
         # load_latest_abc_orders 只按文件时间取最新，若某晚收盘流水线失败，
@@ -895,8 +639,6 @@ class CombinedLiveEngine:
                 "active_strategy_name": self.active_strategy_name(),
                 "open_position_count": len(open_positions),
                 "open_m_position_count": len(open_m_positions),
-                "open_d_position_count": len(open_d_positions),
-                "open_non_d_position_count": len(open_non_d_positions),
                 "open_e_position_count": len(open_e_positions),
                 "due_e_count": len(due_e_positions),
                 "abc_planned_orders_path": str(abc_path or ""),
@@ -923,11 +665,6 @@ class CombinedLiveEngine:
             )
             planned_orders.append(self.build_e_sell_order(pos, today))
 
-        # ── D / ABC / 空仓 主流程 ──────────────────────────────────────────────
-        # opened_leg 记录本日最终由哪一腿占用资金（None=没有任何腿开仓）。
-        # 有旧持仓的两个分支一律阻断新开仓，所以只有空仓分支会写这个变量；
-        # 函数末尾的 E 状态播报要靠它区分"E被前面的腿挡住"和"E自己没信号"。
-        opened_leg: str | None = None
         stop_gate = self.equity_curve_stop_check(today)
         # FULL=正常 82.5%；REDUCED=方案甲停手期，ACE 仍按 A>C>E 开仓但目标仓位 20%；
         # BLOCKED=判定缺失/过期等 fail-closed，不开新仓（与原规则相同）。
@@ -936,8 +673,8 @@ class CombinedLiveEngine:
         state_rows[0]["ace_gate_mode"] = ace_mode
         state_rows[0]["ace_mode_target_pct"] = self._ace_target_pct
         opened_leg = self._mode1_open_decisions(
-            today, open_d_positions, open_non_d_positions, decisions, ace_mode, due_selling_codes, opened_leg,
-            planned_orders, abc_orders, open_m_positions + open_l_positions, abc_path, stop_gate,
+            today, open_positions, decisions, ace_mode, due_selling_codes,
+            planned_orders, abc_orders, abc_path, stop_gate,
         )
         return self._mode1_e_status_and_tables(
             today, state_rows, planned_orders, open_positions, decisions, ace_mode, stop_gate, opened_leg,
@@ -1042,11 +779,11 @@ class CombinedLiveEngine:
     @staticmethod
     def write_markdown(path: Path, state: pd.DataFrame, decisions: pd.DataFrame, planned_orders: pd.DataFrame) -> None:
         active_mode = "1"
-        active_name = "A_C_E_D"
+        active_name = "A_C_E"
         if not state.empty:
             active_mode = str(state.iloc[0].get("active_strategy_mode", "1"))
-            active_name = str(state.iloc[0].get("active_strategy_name", "A_C_E_D"))
-        title = "A/C/E候选计划与D盘中全日互斥组合实盘计划"
+            active_name = str(state.iloc[0].get("active_strategy_name", "A_C_E"))
+        title = "A/C/E 互斥组合实盘计划"
         status_leg = "E"
         status_title = "策略 E 状态"
         status_rows = (
@@ -1079,14 +816,9 @@ class CombinedLiveEngine:
 {strategy_status}
 ## 执行原则
 
-- 若存在 D 待卖持仓，先卖 D，未确认卖出前阻断 A/C/E 买入。
-- 若存在 A/C 旧持仓或仅人工退出的历史B仓，阻断 D 盘中买入，避免资金冲突。
-- 若今日已有 A/C/E 买入计划，不启动 D 盘中买入监控。
-- 若无持仓且 A/C/E 今日均无买入计划，才允许 D 盘中监控。
-- ACE实际目标及单票硬顶按当日方案甲状态、M持仓占用和账户资金规则核定；ACE旧策略仓未实际清空前取消衔接开仓。
+- ACE实际目标及单票硬顶按当日方案甲状态、M/L持仓占用和账户资金规则核定；ACE旧策略仓未实际清空前取消衔接开仓。
 - E 条件：40条R1规则的当日第一名并集 → neutral + 非ST + 成交可靠 → 流通市值最小1只；T+1按当日ACE目标及硬顶开仓，按命中规则在T+2或T+3到期日卖出。
-- 可执行腿序：A > C > E > D。A/C/E读取上一交易日收盘计划，三腿均无计划时D才启动盘中路径。
-- D 接力已全关：D 一律走 T+2 收盘平仓，平仓确认后的下一个信号日才轮到别的腿，不再有 09:23 卖一片买一片的成对POV。
+- 按 A > C > E 读取上一交易日的收盘计划，均无计划时不新开 ACE 仓。
 - 真实下单仍必须经过 LiveOrderGateway 的交易时间、涨跌停、持仓、资金和重复委托校验。
 """
         path.write_text(content, encoding="utf-8")

@@ -137,7 +137,7 @@ def main() -> None:
                 "position_pct": POSITION_PCT,
                 "future_selection_field_count": len(future_fields),
                 "sample_scope": "STRICT_20230901_20260831_E_V14_DAILY_PICKS",
-                "single_account_validation_source": "certify_acde_return_first_release.py",
+                "single_account_validation_source": "certify_plan_jia_release.py",
                 "alignment_passed": bool(
                     len(pre_gate_daily_pick) == EXPECTED_PRE_GATE_TRADE_COUNT
                     and len(v13_gate_daily_pick) == EXPECTED_V13_GATE_TRADE_COUNT

@@ -222,13 +222,7 @@
       "status": "string",
       "report_path": "string",
       "old_v16_certification_valid": "bool",
-      "c_live_fallback_fixed": "bool",
-      "d_market_breadth_non_st_first_board_only": "bool",
-      "d_position_pct": "number",
-      "d_min_fill_probability": "number",
-      "d_historical_signal_time_l2_queue_available": "bool",
-      "d_new_buy_enabled": "bool",
-      "d_runtime_policy": "string"
+      "c_live_fallback_fixed": "bool"
     },
     "live_candidate_metrics": {
       "scenario": "string",
@@ -246,8 +240,7 @@
       "strict_asof_leg_counts": {
         "A": "number",
         "C": "number",
-        "E": "number",
-        "D": "number"
+        "E": "number"
       },
       "compound_standard_id": "string",
       "note": "string"
@@ -365,20 +358,6 @@
     "pov_participation": "number",
     "pov_first_slice_share": "number",
     "pov_chase_cap": "number",
-    "d_relay_paired_pov_enabled": "bool",
-    "d_relay_paired_pov_note": "string",
-    "d_relay_auction_max_participation": "number",
-    "d_relay_auction_max_unmatched_sell_ratio": "number",
-    "d_relay_auction_book_volume_unit": "number",
-    "d_relay_auction_max_reference_spread_pct": "number",
-    "d_relay_pair_buy_participation": "number",
-    "d_relay_pair_sell_participation": "number",
-    "d_relay_pair_depth_levels": "number",
-    "d_relay_pair_depth_haircut": "number",
-    "d_relay_pair_max_slippage_bps": "number",
-    "d_relay_pair_max_slice_position_pct": "number",
-    "d_relay_pair_chase_cap": "number",
-    "d_relay_pair_cadence_sec": "number",
     "exit_pov_enabled": "bool",
     "exit_pov_strategy_legs": "list",
     "exit_pov_note": "string",
@@ -430,29 +409,6 @@
     "broker_missing_confirm_note": "string",
     "output_prefix": "string",
     "exit_pov_runway_buffer_note": "string"
-  },
-  "strategy_d": {
-    "file_role": "string",
-    "factor_release_path": "string",
-    "allowed_market_segments": "list",
-    "min_fill_probability": "number",
-    "min_open_times": "number",
-    "ranking_rule": "string",
-    "position_pct": "number",
-    "preferred_open_times": "number",
-    "max_open_times": "number",
-    "first_time_buckets": "list",
-    "tail_reseal_hhmm": "number",
-    "tracking_start_hhmm": "number",
-    "signal_start_hhmm": "number",
-    "cancel_hhmm": "number",
-    "checkpoint_max_age_sec": "number",
-    "late_start_qmt_1m_recovery_enabled": "bool",
-    "sentiment_current_sealed_min": "number",
-    "sentiment_current_sealed_max": "number",
-    "sentiment_proxy_note": "string",
-    "backtest_input_path": "string",
-    "execution_alignment_note": "string"
   },
   "strategy_m": {
     "file_role": "string",

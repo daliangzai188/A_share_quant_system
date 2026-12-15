@@ -1,7 +1,7 @@
 """
-Search supplementary strategies for A+B+C+D.
+Search supplementary strategies for A+B+C.
 
-The search only considers dates where the current A/B/C/D portfolio does not
+The search only considers dates where the current A/B/C portfolio does not
 use capital.  A candidate expansion must have average account return above 1%
 under the 80% position sizing convention.
 """
@@ -19,7 +19,6 @@ START_DATE = "20240520"
 END_DATE = "20260514"
 INITIAL_EQUITY = 500_000.0
 POSITION_PCT = 0.8
-D_FILL_RATE = 0.8
 MIN_ADDED_AVG_ACCOUNT_RETURN = 0.01
 MIN_ADDED_TRADES = 15
 SELECTED_E2_SOURCE = "full_exclude_st_top500"
@@ -35,7 +34,6 @@ ABC_DETAIL_PATH = (
     / "backup_strategy_c"
     / "current_config_c_exit_refine_exit5_20240520_20260514_481d_best_abc_detail.csv"
 )
-D_TRADES_PATH = PROJECT_ROOT / "reports" / "strategy_d" / "d_trades.csv"
 
 SOURCE_FILES = [
     (
@@ -100,29 +98,21 @@ SORT_RULES = [
 ]
 
 
-def load_current_abcd() -> tuple[pd.DataFrame, set[str]]:
+def load_current_abc() -> tuple[pd.DataFrame, set[str]]:
     abc = pd.read_csv(ABC_DETAIL_PATH, low_memory=False)
     abc = abc[abc["scenario"].astype(str) == "A_plus_B_plus_C_refined"].copy()
     abc["signal_date"] = abc["signal_date"].astype(str)
     abc = abc.sort_values("signal_date").drop_duplicates("signal_date", keep="last")
 
-    d = pd.read_csv(D_TRADES_PATH, dtype={"signal_date": str}, low_memory=False)
-    d_returns = d.set_index("signal_date")["account_return"].to_dict()
-    d_has_applied_fill_rate = "fill_rate_stress" in d.columns
-
     rows: list[dict[str, Any]] = []
     for _, row in abc.sort_values("signal_date").iterrows():
         signal_date = str(row["signal_date"])
         abc_return = to_float(row.get("account_return", 0.0))
-        d_return = to_float(d_returns.get(signal_date, 0.0))
-        if not d_has_applied_fill_rate:
-            d_return *= D_FILL_RATE
         rows.append(
             {
                 "date": signal_date,
                 "abc_return": abc_return,
-                "d_return": d_return,
-                "base_return": (1 + abc_return) * (1 + d_return) - 1,
+                "base_return": abc_return,
                 "operation_status": row.get("operation_status", ""),
             }
         )
@@ -134,8 +124,7 @@ def load_current_abcd() -> tuple[pd.DataFrame, set[str]]:
             "signal_date",
         ]
     )
-    d_busy = set(d["signal_date"].astype(str))
-    free_dates = set(abc["signal_date"]) - abc_busy - d_busy
+    free_dates = set(abc["signal_date"]) - abc_busy
     return base, free_dates
 
 
@@ -336,16 +325,16 @@ def write_best_outputs(base: pd.DataFrame, summary: pd.DataFrame, details: dict[
     best = summary.iloc[0]
     key = (str(best["source"]), str(best["conditions"]), str(best["sort_rule"]))
     trades = details[key].copy()
-    write_expansion_outputs(base, trades, "abcd_expansion_top_e")
+    write_expansion_outputs(base, trades, "abc_expansion_top_e")
 
     selected_key = (SELECTED_E2_SOURCE, SELECTED_E2_CONDITIONS, SELECTED_E2_SORT_RULE)
     if selected_key in details:
-        write_expansion_outputs(base, details[selected_key].copy(), "abcd_expansion_selected_e2")
+        write_expansion_outputs(base, details[selected_key].copy(), "abc_expansion_selected_e2")
 
 
 def main() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    base, free_dates = load_current_abcd()
+    base, free_dates = load_current_abc()
     summaries: list[dict[str, Any]] = []
     details: dict[tuple[str, str, str], pd.DataFrame] = {}
 
@@ -371,7 +360,7 @@ def main() -> None:
         ["equity_multiple", "added_trades", "added_avg_account_return"],
         ascending=[False, False, False],
     ).reset_index(drop=True)
-    summary.to_csv(OUTPUT_DIR / "abcd_expansion_search_summary.csv", index=False, encoding="utf-8-sig")
+    summary.to_csv(OUTPUT_DIR / "abc_expansion_search_summary.csv", index=False, encoding="utf-8-sig")
     write_best_outputs(base, summary, details)
     print(summary.head(20).to_string(index=False))
     print(f"输出目录: {OUTPUT_DIR}")

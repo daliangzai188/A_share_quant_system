@@ -15,7 +15,7 @@
    - 日线（信号日）：Tushare有成交的股票QMT都要有；开、高、低、收、昨收必须相同；成交量、成交额相差不超过
      volume_tolerance（北交所不比量额：QMT含大宗/盘后成交，平时就比Tushare多）。
 3. 门禁（close_data_gate）：配置 close_data_check.enabled 打开时，信号日的数据要核对通过（一致，或自动重算/改用
-   Tushare后一致）第二天ACE（A/C/E/D）和M才开新仓；到 repair_cutoff 还没核对通过就不开，并推送原因（用户2026-12-09
+   Tushare后一致）第二天ACE（A/C/E）和M才开新仓；到 repair_cutoff 还没核对通过就不开，并推送原因（用户2026-12-09
    选择：重算后仍不一致改用Tushare数据；Tushare也取不到，ACE当天不开新仓并推送）。L用自己的龙虎榜数据，不受影响。
 
 核对和自动重算由守护进程 src/daemon/close_check.py 做；QMT采集（QMT工作仓库的 collect_all_data 替换版）读同一份参考
@@ -598,7 +598,7 @@ def plan_notice(config: dict[str, Any] | None, project_root: Path, action_date: 
 
 def live_open_gate(config: dict[str, Any] | None, project_root: Path, action_date: str, base_check: Any,
                    now: _dt.datetime | None = None) -> Any:
-    """ACE组合状态机用：方案甲判定之外再加收盘数据核对；核对没通过按判定无效（fail-closed，A/C/E/D都不开）处理。"""
+    """ACE组合状态机用：方案甲判定之外再加收盘数据核对；核对没通过按判定无效（fail-closed，A/C/E都不开）处理。"""
     gate = close_data_gate(config, project_root, action_date, now=now)
     if gate["allowed"]:
         return base_check

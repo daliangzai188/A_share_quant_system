@@ -4,12 +4,6 @@ import json
 from pathlib import Path
 import unittest
 
-from research.certify_current_executable_portfolio import (
-    EXPECTED_D_DAILY_CANDIDATE_COUNT,
-    load_sources,
-)
-
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -18,7 +12,6 @@ class CurrentPortfolioAlignmentTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.sources = load_sources()
         cls.legacy = json.loads(
             (
                 ROOT
@@ -50,7 +43,6 @@ class CurrentPortfolioAlignmentTests(unittest.TestCase):
         self.assertFalse(current["independent_oos_certified"])
         self.assertFalse(current["capacity_certified"])
         # 方案甲（2026-09-19）：A封单0.1%-1%、E全市场涨停<=30只空仓、60日影子净值停手；
-        # D历史按0笔失败关闭。
         self.assertEqual(current["scenario"], "acde_plan_jia_stop_gate_20260919")
         self.assertEqual(current["release_id"], "ACDE_PLAN_JIA_STOP_GATE_20260919")
         self.assertEqual(current["combo_metrics"]["trade_count"], 179)
@@ -72,15 +64,6 @@ class CurrentPortfolioAlignmentTests(unittest.TestCase):
         self.assertEqual(self.legacy["a_trade_count"], 45)
         self.assertEqual(self.legacy["e_trade_count"], 47)
         self.assertEqual(self.legacy["c_trade_count"], 18)
-
-
-    def test_d_source_is_the_complete_daily_candidate_ledger(self) -> None:
-        self.assertEqual(len(self.sources.strategy_d), EXPECTED_D_DAILY_CANDIDATE_COUNT)
-        self.assertEqual(self.sources.strategy_d.index.nunique(), 45)
-        self.assertIn("20241129", self.sources.strategy_d.index)
-        self.assertIn("20241212", self.sources.strategy_d.index)
-        self.assertIn("20250414", self.sources.strategy_d.index)
-
 
 if __name__ == "__main__":
     unittest.main()

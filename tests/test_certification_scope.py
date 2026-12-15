@@ -42,7 +42,7 @@ class CertificationScopeTests(unittest.TestCase):
         for path in ("src/ac_rules.py", "src/acde_plan.py", "src/e_signal_inputs.py", "src/portfolio_ace_m.py",
                      "src/fixed_rule_execution.py", "src/market_rules.py", "src/strategy_m.py", "src/trade_replay.py",
                      "src/combined_live_engine.py", "src/equity_curve_stop.py", "src/config_check.py",
-                     "src/daemon/buy.py", "src/strategy_d_monitor/__init__.py", "qmt_inner/engine.py",
+                     "src/daemon/buy.py", "src/daemon/__init__.py", "qmt_inner/engine.py",
                      "config/config.json", "config/research/research.json"):
             self.assertIn(path, self.expected)
 

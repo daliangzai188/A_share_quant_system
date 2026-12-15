@@ -3,7 +3,7 @@
 生产代码里：
 - 仓位数字（ACE 82.5%、单票硬顶85%、M 17.5%、合计99.5%）只写在 src/portfolio_ace_m.py；
 - 交易所板块规则（按代码前缀判断板块、涨跌停幅度、6位代码补后缀、申报股数）只写在 src/market_rules.py；
-- 策略腿和固定腿序 A>C>E>D 只写在 src/portfolio_ace_m.py（ACE_LEG_PRIORITY 等），实盘组合状态机按它依次尝试开仓，
+- 策略腿和固定腿序 A>C>E 只写在 src/portfolio_ace_m.py（ACE_LEG_PRIORITY 等），实盘组合状态机按它依次尝试开仓，
   影子账回放按它裁决；
 - src 不反过来导入 scripts，生产模块之间没有循环导入。
 
@@ -68,7 +68,7 @@ class RuleSingleSourceTests(unittest.TestCase):
         from src.portfolio_ace_m import ACE_LEG_PRIORITY, first_leg_to_open
 
         self.assertIs(FIXED_PRIORITY, ACE_LEG_PRIORITY)
-        self.assertEqual(ACE_LEG_PRIORITY, ("A", "C", "E", "D"))
+        self.assertEqual(ACE_LEG_PRIORITY, ("A", "C", "E"))
         calls = []
 
         def opener(leg, result):
@@ -77,7 +77,7 @@ class RuleSingleSourceTests(unittest.TestCase):
                 return result
             return run
 
-        # 第一条开成的腿胜出，之后的腿不再调用；没有开仓函数的腿（D）跳过
+        # 第一条开成的腿胜出，之后的腿不再调用
         self.assertEqual(first_leg_to_open({"A": opener("A", False), "C": opener("C", True),
                                             "E": opener("E", True)}), "C")
         self.assertEqual(calls, ["A", "C"])
@@ -183,18 +183,15 @@ class MarketRulesMatchLegacyTests(unittest.TestCase):
             self.assertEqual(quality_code(value), expected, value)
 
     def test_segment_same_as_old_copies(self) -> None:
-        from scripts.monitor_strategy_d_intraday import classify_market_segment
         from src.e_signal_inputs import classify_segment
         from src.market_rules import market_segment
 
         for code in STOCK_CODES + ["900901.SH", "200002.SZ", "", "600000"]:
             expected = _legacy_segment(code)
             self.assertEqual(market_segment(code), expected, code)
-            self.assertEqual(classify_market_segment(code), expected, code)
             self.assertEqual(classify_segment(code), expected, code)
 
     def test_limit_pct_unchanged_for_normal_stocks(self) -> None:
-        from scripts.monitor_strategy_d_intraday import limit_up_pct as d_limit
         from src.daemon.plans import _limit_up_pct_for_stock
         from src.market_rules import price_limit_pct
         from src.trade_replay import ConservativeTradeReplay as TradeReplay
@@ -206,18 +203,16 @@ class MarketRulesMatchLegacyTests(unittest.TestCase):
                 self.assertEqual(_legacy_takeprofit_limit(code), legacy, code)
                 self.assertEqual(price_limit_pct(code, name=name), legacy, (code, name))
                 self.assertEqual(_limit_up_pct_for_stock(code, name), legacy, (code, name))
-                self.assertEqual(d_limit(code, name), legacy, (code, name))
                 self.assertEqual(TradeReplay.limit_up_pct(code, name), legacy, (code, name))
 
     def test_st_limit_follows_current_exchange_rule(self) -> None:
         """只有ST股票变了：旧写法一律5%，现行规则主板风险警示股10%、创业板/科创板20%、北交所30%。"""
-        from scripts.monitor_strategy_d_intraday import limit_up_pct as d_limit
         from src.daemon.plans import _limit_up_pct_for_stock
         from src.trade_replay import ConservativeTradeReplay as TradeReplay
 
         for code, expected in (("600001.SH", 0.10), ("000004.SZ", 0.10), ("300001.SZ", 0.20),
                                ("688001.SH", 0.20), ("830799.BJ", 0.30)):
-            for function in (_limit_up_pct_for_stock, d_limit, TradeReplay.limit_up_pct):
+            for function in (_limit_up_pct_for_stock, TradeReplay.limit_up_pct):
                 self.assertEqual(function(code, "*ST某某"), expected, (function.__name__, code))
 
     def test_min_order_shares(self) -> None:

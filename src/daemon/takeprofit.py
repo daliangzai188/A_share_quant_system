@@ -14,7 +14,7 @@ from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import price_limit_pct
 from src.daemon.common import PROJECT_ROOT, _exit_sell_lock, _notify, is_trade_day, logger
-from src.daemon.state import _position_manual_exit_only, load_positions
+from src.daemon.state import _EXIT_ONLY_LEGS, _position_manual_exit_only, load_positions
 from src.daemon.plans import _configured_exit_pov_handoff_time
 from src.daemon.qmt import _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
@@ -427,10 +427,8 @@ def _intraday_takeprofit_monitor() -> None:
                    and str(p.get("planned_exit_date", "")) == today_str
                    and not _position_manual_exit_only(p)]
             if t < datetime.time(9, 30):
-                # D接力仓09:23可能提交竞价安全部分，9:20抢先挂止盈会冻结股份并
-                # 破坏接力安全账本。D一律等9:30后再挂止盈；接力余仓由专用成对POV
-                # 管理，普通T+2到期仓再沿用原止盈流程。
-                due = [p for p in due if str(p.get("strategy_leg", "")).upper() != "D"]
+                # 沿用历史持仓止盈时间下限，避免提前冻结可卖股份。
+                due = [p for p in due if str(p.get("strategy_leg", "")).upper() not in _EXIT_ONLY_LEGS]
             if not due:
                 time.sleep(300); continue   # 无当日到期持仓：不碰QMT，5分钟后再看
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import json
-import tempfile
+import pytest
 
 import pandas as pd
 
@@ -18,7 +18,6 @@ from src.acde_rolling_candidates import (
     apply_a_research_post_pick_gate,
     apply_e_research_style_filter,
     c_variants,
-    d_variants,
     e_variants,
 )
 from src.strategy_e import load_e_spec
@@ -28,7 +27,6 @@ from research.optimize_acde_rolling_three_year import (
     select_main_window_winner,
 )
 from research.acde_monthly_research import load_monthly_config
-from research.merge_strategy_d_reseal_event_windows import merge as merge_d_windows
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,8 +49,7 @@ def candidate(
         "ts_code": f"{leg}00001.SZ",
         "name": f"测试{leg}",
     }
-    if leg != "D":
-        row["buy_date"] = action_date
+    row["buy_date"] = action_date
     return row
 
 
@@ -134,81 +131,37 @@ def test_exact_cash_replay_models_lot_and_minimum_commission() -> None:
     assert detail.iloc[-1]["status"] == "SKIP_OCCUPIED"
 
 
-def _d_fill_gate_plan(**overrides: object) -> pd.DataFrame:
-    row: dict[str, object] = {
-        "signal_date": "20240102",
-        "status": "OK",
-        "strategy_leg": "D",
-        "ts_code": "000001.SZ",
-        "name": "D测试",
-        "exit_date": "20240103",
-        "position_open_until": "20240103",
-        "entry_filled": True,
-        "position_opened": True,
-        "outcome_observable": True,
-        "entry_reference_price": 10.0,
-        "entry_price": 10.0,
-        "exit_reference_price": 10.5,
-        "exit_price": 10.5,
-        "stock_return_before_fees": 0.05,
-        "position_scale": 1.0,
-        "fill_gate_required": True,
-        "fill_probability_threshold": 0.8,
-        "fill_probability_method": "SIGNAL_TIME_AMOUNT_SPACE_OVER_ACTUAL_ORDER_GROSS",
-    }
-    row.update(overrides)
-    return pd.DataFrame([row])
+@pytest.mark.parametrize("replay", [replay_action_date_portfolio, replay_action_date_cash_portfolio])
+def test_retired_leg_rejected_even_when_empty(replay) -> None:
+    empty = pd.DataFrame()
+    with pytest.raises(ValueError, match="未知策略腿"):
+        replay({"D": empty}, action_dates=["20240702"], priority=("D",))
+    with pytest.raises(ValueError, match="A>C>E"):
+        replay({leg: empty for leg in ("A", "C", "E", "D")}, action_dates=["20240702"])
 
 
-def test_d_cash_replay_fails_closed_without_historical_queue_amount() -> None:
-    detail = replay_action_date_cash_portfolio(
-        {"D": _d_fill_gate_plan(fill_input_reliable=False)},
-        action_dates=["20240102", "20240103"],
-        priority=("D",),
-    )
+def test_retired_trade_cannot_be_relabelled_or_replayed_from_cached_plans() -> None:
+    from src.ace_m_replay import replay_ace_m, replay_ace_m_l
 
-    assert detail.iloc[0]["status"] == "PLAN_NOT_EXECUTED_FILL_GATE_UNVERIFIABLE"
-    assert detail.iloc[0]["position_opened"] == False  # noqa: E712
-    assert not detail["status"].eq("EXECUTED").any()
-
-
-def test_d_cash_replay_uses_82_5_percent_actual_gross_for_fill_gate() -> None:
-    detail = replay_action_date_cash_portfolio(
-        {
-            "D": _d_fill_gate_plan(
-                fill_input_reliable=True,
-                estimated_turnover_amount=900_000.0,
-                current_queue_amount=400_000.0,
-            )
-        },
-        action_dates=["20240102", "20240103"],
-        priority=("D",),
-    )
-    trade = detail.loc[detail["status"].eq("EXECUTED")].iloc[0]
-
-    assert trade["quantity"] == 41_200
-    assert trade["planned_buy_amount"] == 412_000.0
-    assert trade["buy_gross"] == trade["planned_buy_amount"]
-    assert trade["position_ratio"] == 0.824
-    assert trade["fill_probability"] == 1.0
+    old = candidate("D", "20240701", "20240702", "20240703", 0.1)
+    with pytest.raises(ValueError, match="混入其他策略腿"):
+        replay_action_date_cash_portfolio(
+            {"A": pd.DataFrame([old])}, action_dates=["20240702"], priority=("A",),
+        )
+    cached = {"20240702": [old]}
+    args = (["20240702"], cached, {}, {}, lambda _code, _day: None)
+    with pytest.raises(ValueError, match="非在役 ACE 计划"):
+        replay_ace_m(*args)
+    with pytest.raises(ValueError, match="非在役 ACE 计划"):
+        replay_ace_m_l(*args, {}, lambda _code, _day: None, {})
 
 
-def test_d_cash_replay_rejects_fill_probability_below_80_percent() -> None:
-    detail = replay_action_date_cash_portfolio(
-        {
-            "D": _d_fill_gate_plan(
-                fill_input_reliable=True,
-                estimated_turnover_amount=700_000.0,
-                current_queue_amount=400_000.0,
-            )
-        },
-        action_dates=["20240102", "20240103"],
-        priority=("D",),
-    )
+def test_only_ace_plans_are_built_without_intraday_inputs() -> None:
+    from src.acde_plan import variant_sets
 
-    assert detail.iloc[0]["status"] == "PLAN_NOT_EXECUTED_FILL_PROBABILITY"
-    assert 0.72 < float(detail.iloc[0]["fill_probability"]) < 0.73
-    assert not detail["status"].eq("EXECUTED").any()
+    baselines, variants = variant_sets()
+    assert tuple(baselines) == tuple(variants) == ("A", "C", "E")
+    assert all(v.strategy_leg == leg for leg, group in variants.items() for v in group)
 
 
 def test_half_year_breakdown_rolls_forward_without_fixed_calendar_years() -> None:
@@ -221,85 +174,6 @@ def test_half_year_breakdown_rolls_forward_without_fixed_calendar_years() -> Non
     assert list(future) == [
         "2024H1", "2024H2", "2025H1", "2025H2", "2026H1", "2026H2"
     ]
-
-
-def d_event_rows(dates: list[str], start_id: int = 0) -> pd.DataFrame:
-    return pd.DataFrame(
-        [
-            {
-                "event_id": start_id + offset,
-                "trade_date": trade_date,
-                "ts_code": f"00000{offset + 1}.SZ",
-                "signal_hhmm": 1000,
-                "open_times_at_signal": 1,
-                "queue_price_confirmed": True,
-                "execution_status": "OK",
-                "exit_date": trade_date,
-                "account_return": 0.01,
-            }
-            for offset, trade_date in enumerate(dates)
-        ]
-    )
-
-
-def test_d_window_merge_requires_complete_trading_day_coverage() -> None:
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        calendar = root / "calendar.csv"
-        first = root / "first.csv"
-        second = root / "second.csv"
-        output = root / "merged.csv"
-        pd.DataFrame(
-            {
-                "cal_date": ["20240102", "20240103", "20240104", "20240105"],
-                "is_open": [1, 1, 1, 1],
-            }
-        ).to_csv(calendar, index=False)
-        d_event_rows(["20240102", "20240103"]).to_csv(first, index=False)
-        d_event_rows(["20240104", "20240105"], start_id=2).to_csv(
-            second, index=False
-        )
-        payload = merge_d_windows(
-            first,
-            second,
-            output,
-            calendar_path=calendar,
-            expected_start="20240102",
-            expected_end="20240105",
-        )
-        assert payload["window"]["coverage_passed"] is True
-        assert payload["window"]["expected_trade_day_count"] == 4
-        assert payload["event_trade_day_count"] == 4
-
-
-def test_d_window_merge_fails_closed_when_one_trade_day_is_missing() -> None:
-    with tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        calendar = root / "calendar.csv"
-        first = root / "first.csv"
-        second = root / "second.csv"
-        output = root / "merged.csv"
-        pd.DataFrame(
-            {
-                "cal_date": ["20240102", "20240103", "20240104", "20240105"],
-                "is_open": [1, 1, 1, 1],
-            }
-        ).to_csv(calendar, index=False)
-        d_event_rows(["20240102", "20240103"]).to_csv(first, index=False)
-        d_event_rows(["20240105"], start_id=2).to_csv(second, index=False)
-        try:
-            merge_d_windows(
-                first,
-                second,
-                output,
-                calendar_path=calendar,
-                expected_start="20240102",
-                expected_end="20240105",
-            )
-        except RuntimeError as exc:
-            assert "missing=['20240104']" in str(exc)
-        else:
-            raise AssertionError("D窗口缺交易日时必须fail-closed")
 
 
 def test_c_candidates_without_explicit_strong_regime_are_diagnostic_only() -> None:
@@ -335,7 +209,7 @@ def test_c_candidates_without_explicit_strong_regime_are_diagnostic_only() -> No
     ].style_gate_reason
 
 
-def test_e_and_d_candidates_require_explicit_style_environment() -> None:
+def test_e_candidates_require_explicit_style_environment() -> None:
     e_spec = load_e_spec(ROOT)
     _e_baseline, e_candidates = e_variants(e_spec)
     e_by_id = {item.variant_id: item for item in e_candidates}
@@ -357,26 +231,6 @@ def test_e_and_d_candidates_require_explicit_style_environment() -> None:
     ].style_gate_passed is True
     assert e_by_id["E_RISK_AMOUNT_LT08_OR_LIMIT_UP_GE120"].changed_axis_count == 2
     assert e_by_id["E_RANK_TURNOVER"].style_gate_passed is False
-
-    d_release = json.loads(
-        (ROOT / "config/strategy_d_factor_release.json").read_text(encoding="utf-8")
-    )
-    _d_baseline, d_candidates = d_variants(d_release)
-    d_by_id = {item.variant_id: item for item in d_candidates}
-    assert d_by_id["D_STRONG_BREAK_LT75"].style_gate_passed is True
-    assert d_by_id["D_STRONG_BREAK_LT50"].style_gate_passed is True
-    assert d_by_id["D_STRONG_BREAK_LT75_ACTIVE_GE20"].changed_axis_count == 2
-    assert d_by_id["D_STRONG_BREAK_LT75_TOUCH_GE40"].changed_axis_count == 2
-    assert {
-        profile["conditions"]["market_break_rate_bucket"]
-        for profile in d_by_id["D_STRONG_BREAK_LT75"].payload
-    } == {"LT25PCT", "25_50PCT", "50_75PCT"}
-    assert d_by_id["D_STRONG_ACTIVE_GE20"].style_gate_passed is True
-    assert d_by_id["D_STRONG_TOUCH_GE40"].style_gate_passed is True
-    assert d_by_id["D_QUALITY_TOUCH_LT40"].style_gate_passed is True
-    assert d_by_id["D_QUALITY_BREAK_25_75_TOUCH_LT40"].changed_axis_count == 2
-    assert d_by_id["D_TIME_ADJACENT"].style_gate_passed is False
-
 
 def test_e_any_repair_style_filter_is_or_not_and() -> None:
     pool = pd.DataFrame(
@@ -427,7 +281,7 @@ def test_a_post_pick_risk_gate_skips_without_second_candidate_fallback() -> None
         raise AssertionError("A研究尾部门禁必须拒绝回补第二名")
 
 
-def test_unfilled_a_plan_still_blocks_c_e_and_d() -> None:
+def test_unfilled_a_plan_still_blocks_c_and_e() -> None:
     legs = {
         "A": pd.DataFrame(
             [
@@ -447,9 +301,6 @@ def test_unfilled_a_plan_still_blocks_c_e_and_d() -> None:
         "E": pd.DataFrame(
             [candidate("E", "20240701", "20240702", "20240703", 0.03)]
         ),
-        "D": pd.DataFrame(
-            [candidate("D", "20240702", "20240702", "20240704", 0.04)]
-        ),
     }
     detail = replay_action_date_portfolio(
         legs, action_dates=["20240702", "20240703", "20240704"]
@@ -459,19 +310,19 @@ def test_unfilled_a_plan_still_blocks_c_e_and_d() -> None:
     assert not detail["status"].eq("EXECUTED").any()
 
 
-def test_four_leg_replay_rejects_any_priority_other_than_a_c_e_d() -> None:
+def test_three_leg_replay_rejects_any_priority_other_than_a_c_e() -> None:
     empty = pd.DataFrame(columns=["signal_date", "status", "ts_code"])
-    legs = {leg: empty.copy() for leg in ("A", "C", "E", "D")}
+    legs = {leg: empty.copy() for leg in ("A", "C", "E")}
     try:
         replay_action_date_portfolio(
             legs,
             action_dates=["20240702"],
-            priority=("D", "A", "C", "E"),
+            priority=("E", "A", "C"),
         )
     except ValueError as exc:
-        assert "A>C>E>D" in str(exc)
+        assert "A>C>E" in str(exc)
     else:
-        raise AssertionError("错误四腿顺序必须fail-closed")
+        raise AssertionError("错误三腿顺序必须fail-closed")
 
 
 def test_explicit_action_date_must_match_derived_execution_date() -> None:
@@ -494,12 +345,11 @@ def test_exit_day_remains_occupied() -> None:
     legs = {
         "A": empty.copy(),
         "C": empty.copy(),
-        "E": empty.copy(),
-        "D": pd.DataFrame(
+        "E": pd.DataFrame(
             [
-                candidate("D", "20240702", "20240702", "20240703", 0.04),
-                candidate("D", "20240703", "20240703", "20240704", 0.05),
-                candidate("D", "20240704", "20240704", "20240705", 0.06),
+                candidate("E", "20240701", "20240702", "20240703", 0.04),
+                candidate("E", "20240702", "20240703", "20240704", 0.05),
+                candidate("E", "20240703", "20240704", "20240705", 0.06),
             ]
         ),
     }
@@ -549,9 +399,8 @@ def test_open_position_with_unobservable_outcome_keeps_capital_occupied() -> Non
     legs = {
         "A": pd.DataFrame([unresolved]),
         "C": empty.copy(),
-        "E": empty.copy(),
-        "D": pd.DataFrame(
-            [candidate("D", "20260630", "20260630", "20260702", 0.05)]
+        "E": pd.DataFrame(
+            [candidate("E", "20260629", "20260630", "20260702", 0.05)]
         ),
     }
     detail = replay_action_date_portfolio(
@@ -589,7 +438,7 @@ def test_recent_half_year_can_veto_but_cannot_change_main_ranking_result() -> No
         leg="A",
         baseline_leg=baseline,
         candidate_leg=improved_main_but_failed_half,
-        frozen_other_legs={"C": empty, "E": empty, "D": empty},
+        frozen_other_legs={"C": empty, "E": empty},
         calendar=calendar,
         windows=windows,
         gate={
@@ -641,7 +490,7 @@ def test_recent_confirmation_is_separate_from_main_gate() -> None:
         leg="A",
         baseline_leg=baseline,
         candidate_leg=candidate_frame,
-        frozen_other_legs={"C": empty, "E": empty, "D": empty},
+        frozen_other_legs={"C": empty, "E": empty},
         calendar=calendar,
         windows=windows,
         gate={

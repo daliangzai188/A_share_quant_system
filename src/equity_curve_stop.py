@@ -2,13 +2,13 @@
 
 同一份定义供研究、认证和实盘三处调用，禁止在别处另写一份判定逻辑。
 
-1. 影子账：正式A/C/E规则（不含D、从不停手）在严格as-of研究池上做A>C>E
+1. 影子账：正式A/C/E规则（从不停手）在严格as-of研究池上做A>C>E
    单账户回放，按action_date记录账户净值。逐笔收益记在开仓日，与认证回放
    完全同源（``replay_action_date_cash_portfolio``）。
 2. 行动日序列第i天，取第 ``i - lag`` 天的影子净值 v，与截至该天（含）的
    ``ma_window`` 日简单均值比较；该天之前不足 ``ma_window`` 个交易日时视为允许。
 3. v < 均值：该行动日是停手日。2026-11-12 ACE+M起，停手日A/C/E按停手期小仓照常
-   开仓、D不启动、M不受影响（仓位见 ``src/portfolio_ace_m.py``）；此前是A/C/E/D
+   开仓、M不受影响（仓位见 ``src/portfolio_ace_m.py``）；此前是A/C/E
    全部不开新仓。已有持仓照常按原规则退出。影子账停手期间照常记账，用于判断何时恢复。
 
 参数（60日均线、滞后6个交易日）是2026-09-19研究时事先写死的，研究结论见
@@ -159,7 +159,7 @@ def decision_for_next_action_date(
             f"影子净值{dates[lagged]}={lag_nav:.4f}，不低于其{ma_window}日均线{lag_ma:.4f}，正常开仓"
             if allowed
             else f"影子净值{dates[lagged]}={lag_nav:.4f}，低于其{ma_window}日均线{lag_ma:.4f}，"
-            "方案甲停手：A/C/E/D今日都不开新仓"
+            "方案甲停手：A/C/E今日都不开新仓"
         ),
     )
     return payload
@@ -207,7 +207,7 @@ def build_shadow_nav(
     end: str,
     work_dir: Path,
 ) -> pd.Series:
-    """在给定严格as-of研究池上计算影子净值（正式A/C/E、不含D、不停手）。"""
+    """在给定严格as-of研究池上计算影子净值（正式A/C/E、不停手）。"""
 
     return build_shadow_replay(
         project_root=project_root,
@@ -291,8 +291,6 @@ def build_shadow_replay(
 
     monthly = load_monthly_config(project_root / "config/acde_rolling_optimization.json")
     work_dir.mkdir(parents=True, exist_ok=True)
-    empty_d_events = work_dir / "empty_d_events.csv"
-    pd.DataFrame(columns=["trade_date", "ts_code"]).to_csv(empty_d_events, index=False)
     # 市场门禁需要每个行动日的前一交易日；若start落在交易日历第一天，则从第二个交易日起回放。
     calendar = pd.read_csv(calendar_path, dtype={"cal_date": str}, low_memory=False)
     opened = sorted(
@@ -306,7 +304,6 @@ def build_shadow_replay(
         window=window,
         feature_path=feature_path,
         sentiment_path=sentiment_path,
-        d_event_path=empty_d_events,
         calendar_path=calendar_path,
         minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]),
     )
@@ -314,19 +311,15 @@ def build_shadow_replay(
     legacy_baselines = baselines
     baselines = _apply_framework_to_baselines(baselines, project_root)
     cache = StaticOutcomeCache()
-    legs: dict[str, pd.DataFrame] = {}
-    for leg in FIXED_PRIORITY:
-        if leg in SHADOW_LEGS:
-            legs[leg] = build_variant_plan(
-                baselines[leg],
-                signal_pool=context["signal_pool"],
-                d_events=context["d_events"],
-                allowed_action_dates=context["allowed_actions"],
-                cutoff=str(end),
-                outcome_cache=cache,
-            )
-        else:
-            legs[leg] = pd.DataFrame()
+    legs = {
+        leg: build_variant_plan(
+            baselines[leg],
+            signal_pool=context["signal_pool"],
+            cutoff=str(end),
+            outcome_cache=cache,
+        )
+        for leg in SHADOW_LEGS
+    }
     execution = execution_kwargs(monthly)
     detail = replay_action_date_cash_portfolio(
         legs,
@@ -350,8 +343,8 @@ def build_shadow_replay(
         # 同一严格研究池、A/C计划和结果缓存只读复用，仅重建未加新过滤的旧E计划。
         legacy_legs = dict(legs)
         legacy_legs["E"] = build_variant_plan(
-            legacy_baselines["E"], signal_pool=context["signal_pool"], d_events=context["d_events"],
-            allowed_action_dates=context["allowed_actions"], cutoff=str(end), outcome_cache=cache,
+            legacy_baselines["E"], signal_pool=context["signal_pool"],
+            cutoff=str(end), outcome_cache=cache,
         )
         legacy_detail = replay_action_date_cash_portfolio(
             legacy_legs, action_dates=context["action_dates"], priority=FIXED_PRIORITY, **execution,

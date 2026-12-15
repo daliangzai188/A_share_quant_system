@@ -31,67 +31,6 @@
     "require_capacity_certification": true
   },
   "variants": [
-    {
-      "id": "D_CURRENT_BASELINE",
-      "leg": "D",
-      "selector": "generic",
-      "eligible_for_optimization": false,
-      "entry_model": "d_limit",
-      "hold": 2,
-      "conditions": {"limit_times": ["1"], "market_sentiment_level": ["strong"], "board_type": ["multi_open"], "open_times_bucket": ["2_3"], "first_time_bucket": ["midday", "afternoon", "late"]},
-      "numeric_min": {"last_time": 140000, "fill_probability": 0.8},
-      "numeric_max": {"open_times": 3},
-      "rank_columns": ["d_open_times_preference", "fd_amount_to_circ_mv", "ts_code"],
-      "rank_ascending": [false, false, false]
-    },
-    {
-      "id": "D_STRONG_OPEN2_3_TAIL",
-      "leg": "D",
-      "selector": "generic",
-      "entry_model": "d_limit",
-      "hold": 2,
-      "conditions": {"limit_times": ["1"], "market_sentiment_level": ["strong"], "board_type": ["multi_open"], "open_times_bucket": ["2_3"], "first_time_bucket": ["midday", "afternoon", "late"]},
-      "numeric_min": {"last_time": 140000, "fill_probability": 0.8},
-      "numeric_max": {"open_times": 3},
-      "rank_columns": ["d_open_times_preference", "fd_amount_to_circ_mv", "ts_code"],
-      "rank_ascending": [false, false, false]
-    },
-    {
-      "id": "D_STRONG_OPEN2_ONLY_TAIL",
-      "leg": "D",
-      "selector": "generic",
-      "entry_model": "d_limit",
-      "hold": 2,
-      "conditions": {"limit_times": ["1"], "market_sentiment_level": ["strong"], "board_type": ["multi_open"], "open_times": ["2"], "first_time_bucket": ["midday", "afternoon", "late"]},
-      "numeric_min": {"last_time": 140000, "fill_probability": 0.8},
-      "rank_columns": ["fd_amount_to_circ_mv", "ts_code"],
-      "rank_ascending": [false, true]
-    },
-    {
-      "id": "D_STRONG_AFTERNOON_LATE",
-      "leg": "D",
-      "selector": "generic",
-      "entry_model": "d_limit",
-      "hold": 2,
-      "conditions": {"limit_times": ["1"], "market_sentiment_level": ["strong"], "board_type": ["multi_open"], "open_times_bucket": ["2_3"], "first_time_bucket": ["afternoon", "late"]},
-      "numeric_min": {"last_time": 140000, "fill_probability": 0.8},
-      "numeric_max": {"open_times": 3},
-      "rank_columns": ["fd_amount_to_circ_mv", "ts_code"],
-      "rank_ascending": [false, true]
-    },
-    {
-      "id": "D_STRONG_LATE_ONLY",
-      "leg": "D",
-      "selector": "generic",
-      "entry_model": "d_limit",
-      "hold": 2,
-      "conditions": {"limit_times": ["1"], "market_sentiment_level": ["strong"], "board_type": ["multi_open"], "open_times_bucket": ["2_3"], "first_time_bucket": ["late"]},
-      "numeric_min": {"last_time": 143000, "fill_probability": 0.8},
-      "numeric_max": {"open_times": 3},
-      "rank_columns": ["fd_amount_to_circ_mv", "ts_code"],
-      "rank_ascending": [false, true]
-    },
-
     {"id": "A_CURRENT_BASELINE", "leg": "A", "selector": "current_a", "eligible_for_optimization": false, "entry_model": "t1_open", "hold": 2},
     {
       "id": "A_LOWHEAT_CHAIN8_15_FDMID_TURNOVER",

@@ -1,4 +1,4 @@
-"""A/C/E/D三年滚动研究的风格安全候选与严格计划结果构造器。"""
+"""A/C/E三年滚动研究的风格安全候选与严格计划结果构造器。"""
 
 from __future__ import annotations
 
@@ -15,8 +15,6 @@ import pandas as pd
 from src.fixed_rule_execution import (
     DATES,
     DIDX,
-    adj_factor_value,
-    day,
     fixed_open_entry_details,
     trade_return_details,
 )
@@ -24,8 +22,6 @@ from src.ac_rules import c_selection_config, screen_c_candidates
 from src.paper_candidate_generator import apply_no_fallback_post_pick_gate
 from src.paper_candidate_generator import PaperCandidateGenerator
 from src.strategy_c_exit import resolve_c_exit_decision
-from src.strategy_d_factor_rules import add_factor_values, profile_mask
-from src.strategy_d_spec import D_MIN_FILL_PROBABILITY
 from src.trading_fees import account_return_after_fees
 from src.portfolio_ace_m import ACE_FULL_TARGET_PCT
 from src.strategy_e import (
@@ -89,7 +85,7 @@ def strict_signal_pool(
     signal_dates: set[str],
     allowed_signal_dates: set[str],
 ) -> pd.DataFrame:
-    """应用四腿共用的严格数据质量与前一收盘市场硬门禁。"""
+    """应用三腿共用的严格数据质量与前一收盘市场硬门禁。"""
 
     result = pool.copy()
     result["trade_date"] = (
@@ -119,7 +115,7 @@ def previous_close_market_gate(
     action_dates: Sequence[str],
     minimum_limit_up_count: int,
 ) -> tuple[set[str], set[str], pd.DataFrame]:
-    """用开仓日前一交易日收盘状态统一裁决A/C/E/D，避免D使用当日收盘未来值。"""
+    """用开仓日前一交易日收盘状态统一裁决A/C/E，避免使用当日收盘未来值。"""
 
     opened = calendar.copy()
     opened["cal_date"] = (
@@ -1186,290 +1182,6 @@ def plan_signature(frame: pd.DataFrame) -> str:
         ["signal_date", "ts_code"]
     ).to_csv(index=False)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def d_variants(release: Mapping[str, Any]) -> tuple[VariantDefinition, list[VariantDefinition]]:
-    profiles = copy.deepcopy(list(release["profiles"]))
-    baseline = VariantDefinition(
-        "D", "D_CURRENT", "当前正式D因子发布", profiles, 0, False,
-        "冻结正式D基线仅用于比较；现有因子未显式限定盘中强势市场广度",
-    )
-    current = copy.deepcopy(profiles[0])
-
-    def widened(
-        variant_id: str,
-        description: str,
-        column: str,
-        value: str,
-        *,
-        replace: bool = False,
-    ) -> VariantDefinition:
-        changed = copy.deepcopy(current)
-        changed["profile_id"] = variant_id + "_ALT"
-        changed["conditions"][column] = value
-        payload = [changed] if replace else [copy.deepcopy(current), changed]
-        return VariantDefinition(
-            "D", variant_id, description, payload, 1, False,
-            "保持盘中回封形态但未显式限定强势市场，只能作为数学诊断候选",
-        )
-
-    def strong_market_values(
-        variant_id: str,
-        description: str,
-        column: str,
-        values: tuple[str, ...],
-    ) -> VariantDefinition:
-        payload: list[dict[str, Any]] = []
-        for position, value in enumerate(values, 1):
-            changed = copy.deepcopy(current)
-            changed["profile_id"] = f"{variant_id}_{position:02d}"
-            changed["conditions"][column] = value
-            payload.append(changed)
-        return VariantDefinition(
-            "D", variant_id, description, payload, 1, True,
-            "使用信号时已经可见的盘中市场质量或广度过滤弱势环境，保持D首板炸板回封风格",
-        )
-
-    def combined_strong_market_values(
-        variant_id: str,
-        description: str,
-        first_column: str,
-        first_values: tuple[str, ...],
-        second_column: str,
-        second_values: tuple[str, ...],
-    ) -> VariantDefinition:
-        payload: list[dict[str, Any]] = []
-        for first_value in first_values:
-            for second_value in second_values:
-                changed = copy.deepcopy(current)
-                changed["profile_id"] = f"{variant_id}_{len(payload) + 1:02d}"
-                changed["conditions"][first_column] = first_value
-                changed["conditions"][second_column] = second_value
-                payload.append(changed)
-        return VariantDefinition(
-            "D", variant_id, description, payload, 2, True,
-            "同时使用信号时盘中炸板质量与市场广度确认强势环境，保持D首板炸板回封风格",
-        )
-
-    candidates = [
-        strong_market_values(
-            "D_STRONG_BREAK_LT75",
-            "信号时全市场累计炸板事件率低于75%",
-            "market_break_rate_bucket",
-            ("LT25PCT", "25_50PCT", "50_75PCT"),
-        ),
-        strong_market_values(
-            "D_STRONG_BREAK_LT50",
-            "信号时全市场累计炸板事件率低于50%",
-            "market_break_rate_bucket",
-            ("LT25PCT", "25_50PCT"),
-        ),
-        combined_strong_market_values(
-            "D_STRONG_BREAK_LT75_ACTIVE_GE20",
-            "累计炸板事件率低于75%，且信号时仍封首板不少于20只",
-            "market_break_rate_bucket",
-            ("LT25PCT", "25_50PCT", "50_75PCT"),
-            "market_active_count_bucket",
-            ("20_40", "41_70", "71_100", "GE101"),
-        ),
-        combined_strong_market_values(
-            "D_STRONG_BREAK_LT75_TOUCH_GE40",
-            "累计炸板事件率低于75%，且信号时累计首板触板不少于40只",
-            "market_break_rate_bucket",
-            ("LT25PCT", "25_50PCT", "50_75PCT"),
-            "market_touch_count_bucket",
-            ("40_70", "71_100", "101_150", "GE151"),
-        ),
-        strong_market_values(
-            "D_STRONG_ACTIVE_GE20",
-            "信号时全市场仍封住的首板不少于20只",
-            "market_active_count_bucket",
-            ("20_40", "41_70", "71_100", "GE101"),
-        ),
-        strong_market_values(
-            "D_STRONG_TOUCH_GE40",
-            "信号时全市场累计首板触板不少于40只",
-            "market_touch_count_bucket",
-            ("40_70", "71_100", "101_150", "GE151"),
-        ),
-        strong_market_values(
-            "D_QUALITY_TOUCH_LT40",
-            "信号时累计首板触板少于40只，避开40~70只历史亏损拥挤区",
-            "market_touch_count_bucket",
-            ("LT40",),
-        ),
-        strong_market_values(
-            "D_QUALITY_BREAK_25_75",
-            "信号时累计炸板事件率保持25%~75%，排除过低价格发现和极端炸板",
-            "market_break_rate_bucket",
-            ("25_50PCT", "50_75PCT"),
-        ),
-        combined_strong_market_values(
-            "D_QUALITY_BREAK_25_75_TOUCH_LT40",
-            "累计炸板率25%~75%且累计首板触板少于40只",
-            "market_break_rate_bucket",
-            ("25_50PCT", "50_75PCT"),
-            "market_touch_count_bucket",
-            ("LT40",),
-        ),
-        widened(
-            "D_TIME_ADJACENT",
-            "当前早盘回封时段相邻加入10:01~10:30",
-            "reseal_time_bucket",
-            "1001_1030",
-        ),
-        widened(
-            "D_DEPTH_ADJACENT",
-            "当前浅炸深度相邻加入0.2%~0.5%",
-            "break_close_depth_bucket",
-            "0_2_0_5PCT",
-        ),
-        widened(
-            "D_SEGMENT_ADJACENT",
-            "当前成长板范围相邻加入沪深主板",
-            "segment_bucket",
-            "MAIN_BOARD",
-        ),
-        widened(
-            "D_TIME_SHIFT_1001_1030",
-            "仅将回封时段平移到10:01~10:30",
-            "reseal_time_bucket",
-            "1001_1030",
-            replace=True,
-        ),
-    ]
-    return baseline, candidates
-
-
-def _d_selection_sorted(events: pd.DataFrame) -> pd.DataFrame:
-    ranked = events.copy()
-    ranked["_open2_priority"] = (
-        pd.to_numeric(ranked["open_times_at_signal"], errors="coerce").eq(2).astype(int)
-    )
-    return ranked.sort_values(
-        ["trade_date", "signal_hhmm", "_open2_priority", "ts_code", "event_id"],
-        ascending=[True, True, False, True, True],
-    )
-
-
-def build_d_plans(
-    events: pd.DataFrame,
-    profiles: Sequence[Mapping[str, Any]],
-    *,
-    allowed_action_dates: set[str],
-    cutoff: str,
-) -> pd.DataFrame:
-    factorized = add_factor_values(events)
-    union = pd.Series(False, index=factorized.index)
-    for profile in profiles:
-        union |= profile_mask(factorized, profile["conditions"])
-    selected = factorized.loc[
-        union & factorized["trade_date"].astype(str).isin(allowed_action_dates)
-    ].copy()
-    if selected.empty:
-        return pd.DataFrame(columns=["signal_date", "status", "ts_code"])
-    selected = _d_selection_sorted(selected).drop_duplicates("trade_date", keep="first")
-    rows: list[dict[str, Any]] = []
-    for raw in selected.to_dict("records"):
-        queue_confirmed = str(raw.get("queue_price_confirmed", "")).lower() in {
-            "true", "1", "yes"
-        }
-        exit_date = str(raw.get("exit_date", "") or "").replace(".0", "")
-        execution_status = str(raw.get("execution_status", ""))
-        value = pd.to_numeric(raw.get("account_return"), errors="coerce")
-        stock_return = pd.to_numeric(
-            raw.get("stock_return_before_fees"), errors="coerce"
-        )
-        limit_price = pd.to_numeric(raw.get("limit_price"), errors="coerce")
-        exit_reference_price = np.nan
-        exit_price = np.nan
-        if exit_date and exit_date <= cutoff:
-            exit_frame = day(exit_date)
-            if exit_frame is not None and str(raw["ts_code"]) in exit_frame.index:
-                exit_reference_price = pd.to_numeric(
-                    exit_frame.loc[str(raw["ts_code"]), "close"], errors="coerce"
-                )
-                if not pd.isna(exit_reference_price):
-                    exit_price = float(exit_reference_price) * 0.999
-        observable = bool(
-            queue_confirmed
-            and execution_status == "OK"
-            and exit_date
-            and exit_date <= cutoff
-            and not pd.isna(value)
-            and not pd.isna(stock_return)
-            and not pd.isna(limit_price)
-            and not pd.isna(exit_price)
-        )
-        if not queue_confirmed:
-            status = "QUEUE_UNCONFIRMED_NO_DEPTH"
-        elif observable:
-            status = "OK"
-        else:
-            status = "OUTCOME_NOT_OBSERVABLE_AT_UPDATE"
-        rows.append(
-            {
-                "signal_date": str(raw["trade_date"]),
-                "strategy_leg": "D",
-                "ts_code": str(raw["ts_code"]),
-                "name": str(raw.get("name", "")),
-                "event_id": int(raw["event_id"]),
-                "signal_hhmm": int(raw["signal_hhmm"]),
-                "status": status,
-                "exit_date": exit_date if exit_date <= cutoff else "",
-                "stock_return_before_fees": (
-                    float(stock_return) if observable else np.nan
-                ),
-                "entry_reference_price": (
-                    float(limit_price) if not pd.isna(limit_price) else np.nan
-                ),
-                "entry_price": (
-                    float(limit_price) if not pd.isna(limit_price) else np.nan
-                ),
-                "exit_reference_price": (
-                    float(exit_reference_price)
-                    if not pd.isna(exit_reference_price)
-                    else np.nan
-                ),
-                "exit_price": float(exit_price) if not pd.isna(exit_price) else np.nan,
-                "buy_adj_factor": adj_factor_value(
-                    str(raw["trade_date"]), str(raw["ts_code"])
-                ),
-                "sell_adj_factor": (
-                    adj_factor_value(exit_date, str(raw["ts_code"]))
-                    if exit_date and exit_date <= cutoff
-                    else np.nan
-                ),
-                # D与A/C/E统一使用组合82.5%目标仓位。原0.8缩放会把D
-                # 变成66%，与实盘委托口径错位。
-                "position_scale": 1.0,
-                # 历史D入场不再只看价格穿透。必须同时拥有信号时的
-                # 预估总成交金额与实时队列金额，再按回放当时真实拟买金额
-                # 计算成交概率。现有三年1m数据没有这两个L2字段，回放将
-                # fail-closed，不允许伪造可成交样本。
-                "fill_gate_required": True,
-                "fill_probability_threshold": D_MIN_FILL_PROBABILITY,
-                "fill_input_reliable": bool(
-                    str(raw.get("fill_input_reliable", "")).strip().lower()
-                    in {"true", "1", "yes"}
-                ),
-                "estimated_turnover_amount": pd.to_numeric(
-                    raw.get("estimated_turnover_amount"), errors="coerce"
-                ),
-                "current_queue_amount": pd.to_numeric(
-                    raw.get("current_queue_amount"), errors="coerce"
-                ),
-                "fill_probability_method": "SIGNAL_TIME_AMOUNT_SPACE_OVER_ACTUAL_ORDER_GROSS",
-                "account_return": float(value) if observable else np.nan,
-                "entry_filled": bool(queue_confirmed),
-                "position_opened": bool(queue_confirmed),
-                "outcome_observable": observable,
-                "position_open_until": (
-                    exit_date if observable or (exit_date and exit_date <= cutoff) else cutoff
-                ) if queue_confirmed else "",
-            }
-        )
-    return pd.DataFrame(rows).sort_values("signal_date").reset_index(drop=True)
 
 
 def variant_catalog_payload(variants: Iterable[VariantDefinition]) -> list[dict[str, Any]]:

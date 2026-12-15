@@ -93,7 +93,6 @@
     "data/raw/minute/**/*.csv",
     "data/raw/minute_d/**/*.csv",
     "data/processed/minute_bars.csv",
-    "data/processed/strategy_d_minute_features.csv",
     "data/raw/kpl_limit_list/manifest.json",
     "data/research/monthly_acde/20260831/dataset_manifest.json",
     "data/research/monthly_acde/20260831/strict_asof_audit.json"

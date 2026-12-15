@@ -14,7 +14,7 @@ from src.daemon import buy_m
 COLUMNS = ["trade_key", "entry_date", "ts_code", "name", "strategy_leg", "signal_date", "entry_filled_qty",
            "entry_fill_amount", "exit_date", "exit_filled_qty", "exit_fill_amount", "total_slippage_bps",
            "execution_status", "updated_at"]
-REPORT = {"active_legs": ["A", "C", "D", "E", "M"], "commission_rate": 0.0003, "transfer_fee_rate": 0.00001,
+REPORT = {"active_legs": ["A", "C", "E", "M", "L"], "commission_rate": 0.0003, "transfer_fee_rate": 0.00001,
           "minimum_commission": 5.0, "stamp_tax_rate": 0.0005}
 
 

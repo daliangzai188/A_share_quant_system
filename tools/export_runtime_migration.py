@@ -113,7 +113,7 @@ def assert_windows_stopped(root):
 $ErrorActionPreference='Stop'
 [Console]::OutputEncoding=[System.Text.Encoding]::UTF8
 $rows = @(Get-CimInstance Win32_Process | Where-Object {
-  $_.CommandLine -match 'trading_daemon[.]py|win_daemon_keeper[.]py|monitor_strategy_d_intraday[.]py|start_windows[.]py|start_qmt_inner_windows[.]py|ensure_windows_runtime[.]py'
+  $_.CommandLine -match 'trading_daemon[.]py|win_daemon_keeper[.]py|start_windows[.]py|start_qmt_inner_windows[.]py|ensure_windows_runtime[.]py'
 } | Where-Object { $_.Name -notmatch '^powershell|^pwsh' } | Select-Object ProcessId,Name)
 ConvertTo-Json -InputObject $rows -Compress
 """

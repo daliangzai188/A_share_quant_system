@@ -18,7 +18,7 @@ def fill_probability_from_amounts(
 ) -> float:
     """用统一金额口径计算涨停排队成交空间比例。
 
-    研究现金回放和盘中D执行必须共同调用这个公式。``planned_buy_amount``
+    ``planned_buy_amount``
     必须是本次真实目标股数乘委托价得到的金额，不能再用固定41.25万元代替
     当前账户规模下的实际委托金额。
     """

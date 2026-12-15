@@ -83,12 +83,12 @@ class BrokerExitEvidenceTest(unittest.TestCase):
 
     def test_displayed_price_rounding_can_differ_from_exact_amount(self) -> None:
         position = [{
-            "buy_date": "20260623", "ts_code": "002014.SZ", "strategy_leg": "D",
+            "buy_date": "20260623", "ts_code": "002014.SZ", "strategy_leg": "C",
             "signal_date": "20260623", "shares": 4300, "status": "closed",
             "sell_date": "20260624", "sell_price": 0.0,
         }]
         record = {
-            "entry_date": "20260623", "ts_code": "002014.SZ", "strategy_leg": "D",
+            "entry_date": "20260623", "ts_code": "002014.SZ", "strategy_leg": "C",
             "signal_date": "20260623", "exit_date": "20260624", "filled_qty": 4300,
             "displayed_fill_price": 10.932, "displayed_price_decimals": 3,
             "fill_amount": 47007.00, "fee": 34.33, "net_sell_amount": 46972.67,

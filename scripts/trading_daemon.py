@@ -10,12 +10,11 @@ A_System 量化策略常驻守护进程。
 
 调度时间表（A 股交易日）：
     09:00  盘前计划 —— 生成/刷新组合状态机买入计划
-    09:20  盘前复核 —— 平仓检查（优先） + 组合状态机复核 + 按涨停价预挂买入 + D监控
-    09:23  D接力竞价 —— 仅卖虚拟匹配量可安全承接的部分，不再整仓砸开盘
-    09:26  竞价确认 —— 按D真实成交额建立接力资金账
+    09:20  盘前复核 —— 平仓检查（优先） + 组合状态机复核 + 按涨停价预挂买入
+    09:23  冗余平仓检查 —— 复核逾期持仓
+    09:26  竞价确认 —— 确认预挂委托与持仓
     09:30  开盘确认 —— 确认09:20预挂成交，未成交再补买
-    09:30-10:30 D接力 —— 卖D确认一片后，才用该片释放资金买候选一片
-    13:00  卖出容量检查 —— 普通D等收盘退出腿仅在仓位超过实时容量门槛时启动POV
+    13:00  卖出容量检查 —— 收盘退出腿仅在仓位超过实时容量门槛时启动POV
     14:30/14:45 —— 按实际成交流速复核容量，小仓位继续等待14:55
     14:55  收盘平仓 —— 连续竞价合法价格笼子下限；14:56:20撤余单，14:57:05仅按安全账本真实余量进收盘竞价
     14:40  撤买单 —— 提前撤销所有未成交买单，不占用POV交接后的平仓QMT通道
@@ -79,32 +78,6 @@ from src.portfolio_ace_m import (
     m_budget,
     position_in_family,
 )
-from src.strategy_d_checkpoint import (
-    StrategyDCheckpointCheck,
-    clear_strategy_d_intraday_checkpoints,
-    inspect_strategy_d_checkpoint,
-    strategy_d_checkpoint_path,
-    strategy_d_machine_fingerprint,
-    strategy_d_runtime_fingerprint,
-)
-from src.strategy_d_factor_rules import (
-    ReleaseSignalClock,
-    load_factor_release,
-    release_signal_clock,
-    release_uses_factor_union,
-)
-from src.strategy_d_spec import (
-    D_CHECKPOINT_MAX_AGE_SECONDS,
-    D_ORDER_CANCEL_HHMM,
-    D_TRACKING_START_HHMM,
-    intraday_history_is_complete,
-)
-from src.strategy_d_relay_execution import (
-    calculate_auction_safe_sell_quantity,
-    calculate_relay_buy_quantity,
-    floor_lot as relay_floor_lot,
-    relay_buy_limit_price,
-)
 from src.rolling_signal_store import (
     ERROR as SIGNAL_RUN_ERROR,
     NO_CANDIDATE,
@@ -119,8 +92,8 @@ import platform as _platform
 # src/daemon/__init__.py）。本文件只负责启动，并把原来所有的名字转出，QMT核心包、运维工具和测试
 # 照旧用 scripts.trading_daemon.<名字>。例外：被函数改写的全局变量只能到它所在模块读最新值，
 # 不在这里转出（转出的是导入那一刻的旧值）：
-#   _ASSET_SANITY_ALERT_DAY（qmt）、_LAST_QMT_ERROR_TEXT（qmt）、_d_monitor_thread（strategy_d）
-#   _d_relay_pair_thread（strategy_d）、_e_retry_resolution_reason（buy）、_e_retry_resolved_date（buy）
+#   _ASSET_SANITY_ALERT_DAY（qmt）、_LAST_QMT_ERROR_TEXT（qmt）
+#   _e_retry_resolution_reason（buy）、_e_retry_resolved_date（buy）
 #   _e_retry_thread（buy）、_exit_bypass_day（close）、_last_account_has_position（qmt）
 #   _last_final_plan（reports）、_m_pov_thread（buy_m）、_pipeline_pause_reason（common）
 #   _pipeline_thread（pipeline）、_pov_thread（buy）、_premarket_buy_monitor_thread（buy）、_qmt_adapter（qmt）
@@ -159,11 +132,8 @@ from src.daemon.common import (  # noqa: F401
     E_CAPACITY_FILE,
     LEGACY_E_CAPACITY_FILE,
     EXIT_EXECUTION_STATE_FILE,
-    D_RELAY_PAIR_STATE_FILE,
-    D_RELAY_PAIR_EXEC_LOG,
     HEARTBEAT_FILE,
     BROKER_HEALTH_FILE,
-    D_MONITOR_PID_FILE,
     QMT_LAST_SUCCESS_FILE,
     CALENDAR_STALE_WARNED,
     _TRADE_CALENDAR_CACHE,
@@ -173,10 +143,7 @@ from src.daemon.common import (  # noqa: F401
     _positions_file_lock,
     _exit_execution_state_lock,
     _exit_sell_lock,
-    _d_relay_pair_state_lock,
-    _d_relay_pair_thread_lock,
     _EXIT_POV_REMARK_PREFIX,
-    _D_RELAY_SELL_REMARK_PREFIX,
     _SYSTEM_EXIT_REMARK_PREFIXES,
     SCHED_EXIT_POV_HANDOFF,
     TIMEOUT_COLLECT_STEP,
@@ -248,9 +215,6 @@ from src.daemon.state import (  # noqa: F401
     _load_exit_execution_state,
     _save_exit_execution_state,
     _exit_account_fingerprint,
-    _d_relay_pair_load_state,
-    _d_relay_pair_save_state,
-    _d_relay_pair_active_today,
     POV_STATE_FILE,
     _pov_state_lock,
     _pov_load_state,
@@ -291,7 +255,6 @@ from src.daemon.plans import (  # noqa: F401
     _signal_day_amount,
     _ace_gate_mode_for,
     _configured_exit_pov_handoff_time,
-    _strategy_d_force_sell_codes_today,
     _has_premarket_close_plan,
     _has_due_close_plan_now,
     _maybe_resume_pipeline_after_trade,
@@ -304,11 +267,6 @@ from src.daemon.plans import (  # noqa: F401
     _combined_open_action_for_current_mode,
     OPEN_ACTION_LEG_PRIORITY,
     _select_unique_buy_order_for_action,
-    D_INTRADAY_BLOCKING_BUY_ACTIONS,
-    _d_blocking_buy_actions,
-    _d_candidate_legs,
-    d_intraday_monitor_gate,
-    d_intraday_entry_gate,
     has_open_local_position,
     has_position_bought_today,
     _limit_up_pct_for_stock,
@@ -316,7 +274,6 @@ from src.daemon.plans import (  # noqa: F401
     _ceil_stock_price,
     _find_local_prev_close,
     _estimate_limit_up_price,
-    blocks_d_for_opening_plan,
     _load_e_signal_for_signal_date,
     _latest_planned_orders_signal_date,
 )
@@ -345,7 +302,6 @@ from src.daemon.qmt import (  # noqa: F401
     _get_qmt_execution_service,
     _qmt_get_raw,
     _qmt_get,
-    SharedQMTBrokerProxy,
     _TRANSIENT_QMT_READ_ERROR_MARKERS,
     _is_transient_qmt_read_error,
     _qmt_query_account_positions,
@@ -534,37 +490,6 @@ from src.daemon.takeprofit import (  # noqa: F401
     _takeprofit_submission_label,
     _intraday_takeprofit_monitor,
 )
-from src.daemon.strategy_d import (  # noqa: F401
-    _strategy_d_release_signal_clock,
-    _strategy_d_checkpoint_recovery_check,
-    reconcile_d_orphan_fills,
-    _d_relay_pair_log,
-    _load_d_relay_candidate_order,
-    _d_relay_prepare_state,
-    _handoff_same_stock_d_relay,
-    _d_relay_block,
-    _d_relay_recover_order_id,
-    _d_relay_apply_sell_fill,
-    _d_relay_reconcile_pending_sell,
-    _d_relay_apply_buy_fill,
-    _d_relay_reconcile_pending_buy,
-    _d_relay_flow_budget,
-    _d_relay_submit_buy,
-    _d_relay_submit_sell,
-    _d_relay_execute_pair_slice,
-    _d_relay_finalize,
-    _d_relay_pair_worker,
-    _start_d_relay_pair_worker,
-    job_premarket_sell,
-    job_strategy_d,
-    stop_strategy_d_monitor,
-    clear_strategy_d_intraday_transient_data,
-    _start_d_monitor_log_forwarder,
-    _start_d_monitor_health_probe,
-    _pid_is_running,
-    _strategy_d_monitor_running,
-    EXIT_CODE_D_POSITION_RECOVERY,
-)
 from src.daemon.reports import (  # noqa: F401
     OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
     OPEN_PLAN_EXECUTION_CUTOFF_BY_LEG,
@@ -611,7 +536,6 @@ from src.daemon.reports import (  # noqa: F401
     _log_decision_chain_summary,
     _PLAN_PUSH_STATE,
     _MISSED_OPEN_ALERT_STATE,
-    _d_candidate_gate_line,
     _plan_push_already_sent,
     _retry_morning_plan_notification_if_needed,
     _notify_missed_open_window_if_needed,
@@ -627,7 +551,6 @@ from src.daemon.reports import (  # noqa: F401
     report_signal_readiness_summary,
     _log_market_environment,
     _log_abc_filter_funnel,
-    _log_d_status_for_signal,
     _value_counts_text,
     _load_reject_detail,
 )
@@ -651,13 +574,14 @@ from src.daemon.pipeline import (  # noqa: F401
     _start_offline_data_maintenance,
 )
 from src.daemon.jobs import (  # noqa: F401
+    job_premarket_sell,
     job_premarket_position_sync,
     job_preopen_plan,
     job_morning_plan_push,
     job_premarket_buy,
     job_morning,
     job_opening_buy,
-    startup_catchup_strategy_d,
+    startup_catchup_opening_buy,
     job_cancel_unfilled_buy_orders,
 )
 from src.daemon.scheduler import (  # noqa: F401

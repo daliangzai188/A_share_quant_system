@@ -4,16 +4,16 @@ import json
 import unittest
 from pathlib import Path
 
-from research.certify_acde_v12_release import (
-    EXPECTED_EQUITY_MULTIPLE,
-    EXPECTED_LEG_COUNTS,
-    EXPECTED_TRADE_COUNT,
-)
 from src.mechanical_compound import MECHANICAL_COMPOUND_STANDARD_ID
 from src.strict_asof import STRICT_ASOF_STANDARD_ID, STRICT_DISCOVERY
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+# V12 是已归档的历史证书，只核验当时冻结的数字，不再运行旧版生成器。
+EXPECTED_TRADE_COUNT = 176
+EXPECTED_EQUITY_MULTIPLE = 6046.316593512633
+EXPECTED_LEG_COUNTS = {"A": 78, "C": 46, "E": 36, "D": 16}
 
 
 class StrictPortfolioCertificationPolicyTests(unittest.TestCase):

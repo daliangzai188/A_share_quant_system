@@ -1,5 +1,5 @@
 """
-A+B+C+D 组合小资金 100 股测试。
+A+C+E 组合小资金 100 股测试。
 
 流程：
 1. 生成组合状态机计划。
@@ -32,7 +32,7 @@ from src.live_order_gateway import LiveOrderGateway
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="执行 A+B+C+D 组合 100 股小资金测试。")
+    parser = argparse.ArgumentParser(description="执行 A+C+E 组合 100 股小资金测试。")
     parser.add_argument("--config", default="config/config.json", help="运行时配置文件。")
     parser.add_argument(
         "--output-prefix",
@@ -78,7 +78,7 @@ def main() -> None:
     preview_paths = gateway.preview(capped_path, output_prefix)
     submit_paths = gateway.submit_small_cash_test(preview_paths["preview"], output_prefix)
 
-    print("A+B+C+D 组合小资金测试流程完成：")
+    print("A+C+E 组合小资金测试流程完成：")
     print(f"- combined_state: {plan_paths['state']}")
     print(f"- combined_decisions: {plan_paths['decisions']}")
     print(f"- small_test_orders: {capped_path}")

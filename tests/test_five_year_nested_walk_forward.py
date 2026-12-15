@@ -18,7 +18,8 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
         )
         self.assertEqual(config["mode"], "research_only")
         self.assertFalse(config["live_release_allowed"])
-        for leg in ("D", "A", "E", "C"):
+        self.assertEqual({item["leg"] for item in config["variants"]}, {"A", "C", "E"})
+        for leg in ("A", "C", "E"):
             baseline = [
                 item
                 for item in config["variants"]
@@ -26,11 +27,17 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
             ]
             self.assertEqual(len(baseline), 1)
             self.assertFalse(baseline[0]["eligible_for_optimization"])
-        d_baseline = next(
-            item for item in config["variants"] if item["id"] == "D_CURRENT_BASELINE"
+
+    def test_rejects_retired_strategy_in_imported_variants(self) -> None:
+        research = NestedWalkForwardResearch.__new__(NestedWalkForwardResearch)
+        research.config = json.loads(
+            Path("config/research/five_year_strategy_research.json").read_text(encoding="utf-8")
         )
-        # 当前D用整个元组descending，完全同分时ts_code也是降序。
-        self.assertEqual(d_baseline["rank_ascending"], [False, False, False])
+        research.variants = research.config["variants"]
+        research._validate_config()
+        research.variants.append({"id": "retired", "leg": "D", "entry_model": "t1_open"})
+        with self.assertRaisesRegex(ValueError, "A/C/E"):
+            research._validate_config()
 
     def test_research_builder_rejects_live_processed_directory(self) -> None:
         with self.assertRaisesRegex(ValueError, "完全隔离"):
@@ -83,7 +90,7 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
                 rows.append(
                     {
                         "trade_date": f"{year}{month:02d}15",
-                        "strategy_leg": "D",
+                        "strategy_leg": "A",
                         "variant_id": variant_id,
                         "status": "OK",
                         "account_return": train_return,
@@ -92,7 +99,7 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
         rows.append(
             {
                 "trade_date": "20220315",
-                "strategy_leg": "D",
+                "strategy_leg": "A",
                 "variant_id": variant_id,
                 "status": "OK",
                 "account_return": test_return,
@@ -104,8 +111,8 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
         research = NestedWalkForwardResearch.__new__(NestedWalkForwardResearch)
         research.outer_years = [2022]
         research.variants = [
-            {"id": "D_ONE", "leg": "D", "eligible_for_optimization": True},
-            {"id": "D_TWO", "leg": "D", "eligible_for_optimization": True},
+            {"id": "A_ONE", "leg": "A", "eligible_for_optimization": True},
+            {"id": "A_TWO", "leg": "A", "eligible_for_optimization": True},
         ]
         research.config = {
             "selection_gate": {
@@ -118,8 +125,8 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
                 "maximum_train_drawdown": -0.35,
             }
         }
-        one = self._variant_trades("D_ONE", 0.02, -0.9)
-        two = self._variant_trades("D_TWO", 0.01, 5.0)
+        one = self._variant_trades("A_ONE", 0.02, -0.9)
+        two = self._variant_trades("A_TWO", 0.01, 5.0)
 
         def choose(all_trades: dict[str, pd.DataFrame]) -> str:
             candidates = []
@@ -131,12 +138,12 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
                     candidates.append((score["selection_score"], item["id"]))
             return sorted(candidates, key=lambda value: (-value[0], value[1]))[0][1]
 
-        first = choose({"D_ONE": one, "D_TWO": two})
+        first = choose({"A_ONE": one, "A_TWO": two})
         one.loc[one["trade_date"].str.startswith("2022"), "account_return"] = 10.0
         two.loc[two["trade_date"].str.startswith("2022"), "account_return"] = -0.99
-        second = choose({"D_ONE": one, "D_TWO": two})
-        self.assertEqual(first, "D_ONE")
-        self.assertEqual(second, "D_ONE")
+        second = choose({"A_ONE": one, "A_TWO": two})
+        self.assertEqual(first, "A_ONE")
+        self.assertEqual(second, "A_ONE")
 
     def test_return_metrics_include_required_risk_fields(self) -> None:
         metrics = return_metrics([0.1, -0.05, 0.02], bootstrap=True)

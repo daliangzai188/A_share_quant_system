@@ -1,7 +1,7 @@
 """实盘组合认证门禁。
 
 认证失败只能阻断新的买入计划，绝不能阻断已有持仓的卖出。当前收益优先正式
-认证文件由``research/certify_strategy_c_third_branch_release.py``生成；旧来源身份
+认证文件由``research/certify_plan_jia_release.py``生成；旧来源身份
 脚本不得覆盖它。实盘状态机只负责按fail-closed口径读取和核对，不在运行时重新
 做历史回放。
 """
@@ -57,7 +57,6 @@ def certification_config_sha256(config: Mapping[str, Any]) -> str:
     }
     payload = {
         "active_strategy_profile": config.get("active_strategy_profile", {}),
-        "strategy_d": config.get("strategy_d", {}),
         "portfolio_certification": config.get("portfolio_certification", {}),
         "strict_asof": config.get("strict_asof", {}),
         "analysis": config.get("analysis", {}),

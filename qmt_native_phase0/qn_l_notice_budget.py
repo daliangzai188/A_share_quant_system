@@ -129,7 +129,7 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     m_codes = {str(p['code']).split('.')[0] for p in held or () if p['leg'] == 'M'}
     if (split and allowed and portfolio_framework(config) == FRAMEWORK_ACE_M_L
             and (config.get('strategy_l') or {}).get('enabled', True)
-            and held is not None and not legs.intersection({'A', 'C', 'E', 'D', 'L'})
+            and held is not None and legs.issubset({'M'})
             and ace_code.split('.')[0] not in m_codes):
         joint_plan = getattr(portfolio, 'al_joint_plan', None)
         if joint_plan is None:
@@ -154,7 +154,8 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
         'total_asset', 'available_cash', 'ace_market_value', 'm_market_value', 'l_market_value'))
     buffer = float(config.get('live_trade', {}).get('cash_buffer_amount', 1000))
     if (total <= 0 or cash > total or not all(math.isfinite(x) and x >= 0 for x in (total, cash, ace, m, l_value, buffer))
-            or l_value or bool(m) != ('M' in legs) or bool(ace) != bool(legs & {'A', 'C', 'E', 'D'})):
+            or not legs.issubset(portfolio.ALL_LEGS)
+            or l_value or bool(m) != ('M' in legs) or bool(ace) != bool(legs & set(portfolio.ACE_LEGS))):
         return f'{head}。预估开仓金额待盘前核定（收盘账户与持仓需核对）。'
 
     if ace_code and ace_code.split('.')[0] == str(plan['ts_code']).split('.')[0]:

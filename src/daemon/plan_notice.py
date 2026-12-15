@@ -12,7 +12,6 @@ from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing
 from src.open_plan_notification import ace_notice_has_plan, l_plan_details
 from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, position_in_family
-from src.rolling_signal_store import SIGNAL_READY
 from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, logger
 from src.daemon.state import _position_manual_exit_only, load_positions
 from src.daemon.plans import (
@@ -51,19 +50,6 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
     except Exception as exc:
         logger().warning("L计划摘要生成失败（不影响交易）：%s", exc)
         return "L：计划摘要没生成（不影响交易，以执行日志为准）。", "", {}
-
-
-def l_blocks_d_reason(action_date: str, positions: list[dict[str, Any]], day_label: str) -> str:
-    """新框架：L持仓或L当天有计划时D不启动（与组合状态机同口径）；现行框架返回空。"""
-    if framework_from_config() != FRAMEWORK_ACE_M_L:
-        return ""
-    from src.rolling_signal_store import latest_signal_for_buy_date
-
-    signal = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date)) or {}
-    if (str(signal.get("status", "")) == SIGNAL_READY and signal.get("ts_code")) or any(
-            position_in_family(position, L_LEG) for position in positions):
-        return f"L持仓或L开仓计划占用资金，D{day_label}不启动（D只在账户含M、L完全空仓时运行）"
-    return ""
 
 
 def _format_candidate_stock(candidate: dict[str, Any]) -> str:
@@ -173,7 +159,7 @@ def _close_recovery_message(action: str, signal_date: str, data_summary: str,
     if heading == f"📋 {action_label} 无新开仓计划":
         heading = f"📋 {action_label} 开仓计划｜无新开仓"
     lines = [data_summary + "。收盘数据已与 Tushare 逐只核对一致。", "", heading]
-    lines.extend(sections[key] for key in ("方案甲状态", "ACE", "D", "M", "L") if sections.get(key))
+    lines.extend(sections[key] for key in ("方案甲状态", "ACE", "M", "L") if sections.get(key))
     lines.append("持仓安排　" + (sections.get("持仓安排") or "无持仓"))
     old_sections = previous.get("sections")
     level = "active"

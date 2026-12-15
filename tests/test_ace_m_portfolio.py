@@ -97,14 +97,7 @@ class CombinedEngineAceMTests(unittest.TestCase):
         reason = "影子净值低于60日均线，方案甲停手" if not allowed else "正常开仓"
         engine.equity_curve_stop_check = lambda _today: SimpleNamespace(
             allowed=allowed, reason=reason, source="test", halt_valid=halt_valid)
-        engine.has_m_plan_today = lambda _today: False
         return engine
-
-    def test_m_plan_today_blocks_d(self) -> None:
-        engine = self._engine(allowed=True)
-        engine.has_m_plan_today = lambda _today: True
-        _state, decisions, _orders = engine.build_mode1_plan("20260921")
-        self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
 
     def test_valid_halt_keeps_a_plan_at_reduced_target(self) -> None:
         engine = self._engine(allowed=False, halt_valid=True, ac_leg="A")
@@ -112,16 +105,16 @@ class CombinedEngineAceMTests(unittest.TestCase):
         actions = set(decisions["action"])
         self.assertIn("ALLOW_ABC_BUY_PREVIEW", actions)
         self.assertIn("ACE_REDUCED_POSITION", actions)
-        self.assertIn("BLOCK_D_INTRADAY_MONITOR", actions)
+        self.assertFalse(any("_D_" in action for action in actions))
         self.assertFalse(orders.empty)
         self.assertEqual(state.iloc[0]["ace_gate_mode"], PM.GATE_REDUCED)
         self.assertAlmostEqual(float(state.iloc[0]["ace_mode_target_pct"]), 0.20)
 
-    def test_valid_halt_without_plan_does_not_start_d(self) -> None:
+    def test_valid_halt_without_plan_stays_idle(self) -> None:
         engine = self._engine(allowed=False, halt_valid=True)
         _state, decisions, _orders = engine.build_mode1_plan("20260921")
-        self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
-        self.assertIn("BLOCK_D_INTRADAY_MONITOR", set(decisions["action"]))
+        self.assertFalse(any("_D_" in action for action in decisions["action"]))
+        self.assertTrue(_orders.empty)
 
     def test_fail_closed_gate_still_blocks_everything(self) -> None:
         engine = self._engine(allowed=False, halt_valid=False, ac_leg="A")
@@ -129,7 +122,7 @@ class CombinedEngineAceMTests(unittest.TestCase):
         self.assertIn("BLOCK_ABC_BUY", set(decisions["action"]))
         self.assertTrue(orders.empty)
 
-    def test_m_position_does_not_block_ace_but_blocks_d(self) -> None:
+    def test_m_position_does_not_block_ace(self) -> None:
         m_pos = {"strategy_leg": "M", "status": "open", "ts_code": "300001.SZ", "planned_exit_date": "20260921",
                  "shares": 100}
         engine = self._engine(allowed=True, positions=[m_pos], ac_leg="A")
@@ -137,8 +130,7 @@ class CombinedEngineAceMTests(unittest.TestCase):
         self.assertIn("ALLOW_ABC_BUY_PREVIEW", set(decisions["action"]))
         engine = self._engine(allowed=True, positions=[m_pos])
         _state, decisions, _orders = engine.build_mode1_plan("20260921")
-        self.assertNotIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
-        self.assertTrue(any("M持仓" in r for r in decisions["reason"]))
+        self.assertFalse(any("_D_" in action for action in decisions["action"]))
 
     def test_ace_position_still_blocks_new_ace(self) -> None:
         a_pos = {"strategy_leg": "A", "status": "open", "ts_code": "000001.SZ", "planned_exit_date": "20260922",

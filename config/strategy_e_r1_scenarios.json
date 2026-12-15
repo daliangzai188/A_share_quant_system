@@ -199,6 +199,6 @@
     "bundle_leg_counts": {"A": 85, "C": 52, "E": 29, "D": 11},
     "source_report": "reports/current_portfolio_alignment/acde_d_active_lt20_open2_v15/release_summary.json",
     "user_approved_at": "2026-09-01",
-    "risk_note": "E规则仍为用户确认的V14弱区间直接空仓；本段组合指标随D弱广度第2次回封V15更新。最近三年历史回放仍属于同窗STRICT_DISCOVERY，不代表未来收益，禁止据此直接扩大资金。"
+    "risk_note": "E规则仍为用户确认的V14弱区间直接空仓；本段为旧V15组合存档，不用于当前对比。最近三年历史回放仍属于同窗STRICT_DISCOVERY，不代表未来收益，禁止据此直接扩大资金。"
   }
 }

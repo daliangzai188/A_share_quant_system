@@ -226,7 +226,7 @@ class LivePerformanceTests(unittest.TestCase):
         raw = pd.DataFrame(
             [
                 {
-                    "strategy_leg": "D",
+                    "strategy_leg": "C",
                     "entry_target_qty": 1000,
                     "entry_filled_qty": 1000,
                     "entry_target_amount": 10000,
@@ -237,7 +237,7 @@ class LivePerformanceTests(unittest.TestCase):
                 }
             ]
         )
-        metrics = execution_capacity_metrics(raw, {"active_legs": ["D"]})
+        metrics = execution_capacity_metrics(raw, {"active_legs": ["C"]})
         self.assertEqual(int(metrics.iloc[0]["trustworthy_plan_count"]), 0)
         self.assertEqual(int(metrics.iloc[0]["backfilled_plan_count"]), 1)
 

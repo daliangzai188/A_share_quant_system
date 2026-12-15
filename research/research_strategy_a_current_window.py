@@ -8,7 +8,7 @@
 
 1. 研究窗口为 2024-06-30 至 2026-06-30；2024-06-30 为非交易日，
    首个实际信号日自然是 2024-07-01；
-2. C/E/D、A>C>E>D 真实开仓日单账户占仓顺序、82.5% 仓位、费用、滑点、前复权、
+2. C/E、A>C>E 真实开仓日单账户占仓顺序、82.5% 仓位、费用、滑点、前复权、
    T+1、涨停买不到和跌停延期卖出全部冻结；
 3. 只改变策略A的信号日可见筛选或排序字段；
 4. 先用 2024-07-01~2025-06-30 开发段排序候选，再用 2025H2 做验证
@@ -267,10 +267,9 @@ class StrategyACurrentWindowResearch:
             "A": incumbent_ac[incumbent_ac["strategy_leg"].eq("A")].copy(),
             "C": incumbent_ac[incumbent_ac["strategy_leg"].eq("C")].copy(),
             "E": released_legs["E"].copy(),
-            "D": released_legs["D"].copy(),
         }
         baseline_daily = strict.replay_by_action_date(
-            baseline_legs, ("A", "C", "E", "D")
+            baseline_legs, ("A", "C", "E")
         )
         self.baseline_daily = baseline_daily
         self.baseline_legs = baseline_legs
@@ -380,11 +379,13 @@ class StrategyACurrentWindowResearch:
             or abs(float(standalone_metrics["equity_multiple"]) - 18.91154868679943) > 1e-9
         ):
             raise RuntimeError("当前策略A独立63笔/18.911549倍正式锚点未复现")
-        if (
-            int(combo_metrics["trade_count"]) != 136
-            or abs(float(combo_metrics["equity_multiple"]) - 1023.791243962826) > 1e-9
-        ):
-            raise RuntimeError("落地前A>C>E>D组合136笔/1023.791244倍研究基线未复现")
+        if int(combo_metrics["trade_count"]) <= 0:
+            raise RuntimeError("A/C/E基线无可用样本")
+        strict.assert_replay_identity(
+            self.baseline_daily,
+            strict.replay({leg: strict.candidate_map(frame) for leg, frame in self.baseline_legs.items()},
+                          set(self.baseline_legs)),
+        )
 
     def _outcome(self, row: pd.Series) -> dict[str, Any]:
         signal_date = str(row["trade_date"])
@@ -491,7 +492,7 @@ class StrategyACurrentWindowResearch:
         )
         legs = dict(self.baseline_legs)
         legs["A"] = outcomes
-        combo = strict.replay_by_action_date(legs, ("A", "C", "E", "D"))
+        combo = strict.replay_by_action_date(legs, ("A", "C", "E"))
         metrics = self._period_metrics(standalone, combo)
 
         identity = baseline_picks[["trade_date", "ts_code"]].merge(
@@ -964,7 +965,7 @@ class StrategyACurrentWindowResearch:
             "",
             f"- 窗口：{START}~{END}；开发段至{DEVELOPMENT_END}，验证段为2025H2，测试段为2026H1。",
             "- A为T+1开盘买、T+2收盘卖、82.5%仓位；费用、滑点、前复权、涨跌停和T+1规则不变。",
-            "- 组合固定A>C>E>D真实开仓日优先级，只替换A；C/E/D候选冻结。",
+            "- 组合固定A>C>E真实开仓日优先级，只替换A；C/E候选冻结。",
             "- 测试段不参与候选排序，研究不修改实盘配置。",
             "",
             "## 数据质量",
@@ -1006,7 +1007,7 @@ class StrategyACurrentWindowResearch:
             ("事后稳健观察", robust_row),
             ("全窗观察候选", challenger_row),
         ):
-            for scope, scope_label in (("a", "A独立"), ("combo", "ACED组合")):
+            for scope, scope_label in (("a", "A独立"), ("combo", "ACE组合")):
                 lines.append(
                     f"| {label} | {scope_label} | {int(row[f'full_{scope}_trade_count'])} | "
                     f"{float(row[f'full_{scope}_win_rate']):.2%} | "

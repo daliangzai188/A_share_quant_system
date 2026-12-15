@@ -100,11 +100,11 @@ class EquityCurveStopDefinitionTests(unittest.TestCase):
     def test_filter_drops_only_stop_day_entries(self) -> None:
         plans = {
             "A": pd.DataFrame({"action_date": ["20260901", "20260902"], "ts_code": ["1", "2"]}),
-            "D": pd.DataFrame(),
+            "C": pd.DataFrame(),
         }
         filtered = filter_plans_to_allowed_dates(plans, {"20260902"})
         self.assertEqual(filtered["A"]["ts_code"].tolist(), ["2"])
-        self.assertTrue(filtered["D"].empty)
+        self.assertTrue(filtered["C"].empty)
 
     def test_shadow_nav_forward_fills_days_without_records(self) -> None:
         detail = pd.DataFrame({"action_date": ["d1", "d3"], "equity_after": [510_000.0, 540_000.0]})
@@ -192,7 +192,7 @@ def make_engine(*, allowed: bool, positions: list[dict] | None = None, ac_leg: s
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E_D"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
     }
     engine.load_positions = lambda: list(positions or [])
     orders = pd.DataFrame(
@@ -212,44 +212,47 @@ def make_engine(*, allowed: bool, positions: list[dict] | None = None, ac_leg: s
     engine.load_today_e_signal = lambda _today: None
     engine.compute_e_preview = lambda _today: {"has_candidate": False, "has_scored_data": True, "neutral_segs": []}
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E_D"
+    engine.active_strategy_name = lambda: "A_C_E"
     engine.is_b_strategy_removed = lambda: True
     reason = "影子净值低于60日均线，方案甲停手" if not allowed else "正常开仓"
     engine.equity_curve_stop_check = lambda _today: SimpleNamespace(allowed=allowed, reason=reason, source="test")
-    # 2026-11-12 ACE+M：隔离本机 reports/strategy_m 产物，测试只看组合状态机本身。
-    engine.has_m_plan_today = lambda _today: False
     return engine
 
 
 class CombinedEngineStopGateTests(unittest.TestCase):
-    def test_stop_blocks_all_new_entries_and_d_monitor(self) -> None:
+    def test_invalid_gate_blocks_all_new_entries(self) -> None:
         engine = make_engine(allowed=False, ac_leg="A")
         _state, decisions, orders = engine.build_mode1_plan("20260921")
         actions = set(decisions["action"])
-        self.assertTrue({"BLOCK_ABC_BUY", "BLOCK_E_BUY", "BLOCK_D_INTRADAY_MONITOR"} <= actions)
+        self.assertTrue({"BLOCK_ABC_BUY", "BLOCK_E_BUY"} <= actions)
         self.assertFalse(any(action.startswith("ALLOW_") and action != "ALLOW_E_SIGNAL" for action in actions))
         self.assertNotIn("ALLOW_E_SIGNAL", actions)
         self.assertTrue(orders.empty)
-        block_reasons = decisions[decisions["action"].eq("BLOCK_D_INTRADAY_MONITOR")]["reason"].tolist()
+        block_reasons = decisions[decisions["action"].isin(["BLOCK_ABC_BUY", "BLOCK_E_BUY"])]["reason"].tolist()
         self.assertTrue(all("方案甲停手" in reason for reason in block_reasons))
 
     def test_allowed_gate_keeps_normal_a_plan(self) -> None:
         engine = make_engine(allowed=True, ac_leg="A")
         _state, decisions, _orders = engine.build_mode1_plan("20260921")
         self.assertIn("ALLOW_ABC_BUY_PREVIEW", set(decisions["action"]))
-        self.assertIn("BLOCK_D_INTRADAY_MONITOR", set(decisions["action"]))
+        self.assertEqual(_orders["strategy_leg"].tolist(), ["A"])
 
-    def test_allowed_gate_without_candidates_starts_d(self) -> None:
+    def test_allowed_gate_without_candidates_remains_idle(self) -> None:
         engine = make_engine(allowed=True)
-        _state, decisions, _orders = engine.build_mode1_plan("20260921")
-        self.assertIn("ALLOW_D_INTRADAY_MONITOR", set(decisions["action"]))
+        _state, decisions, orders = engine.build_mode1_plan("20260921")
+        self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY", "ALLOW_E_SIGNAL"})
+        self.assertTrue(orders.empty)
 
-    def test_existing_d_position_branch_still_wins(self) -> None:
-        position = {"strategy_leg": "D", "status": "open", "ts_code": "300001.SZ", "planned_exit_date": "20260922", "shares": 100}
-        engine = make_engine(allowed=False, positions=[position])
-        _state, decisions, _orders = engine.build_mode1_plan("20260921")
-        d_reasons = decisions[decisions["action"].eq("BLOCK_D_INTRADAY_MONITOR")]["reason"].tolist()
-        self.assertTrue(any("D持仓" in reason for reason in d_reasons))
+    def test_legacy_position_blocks_entry_until_cleared(self) -> None:
+        for status in ("open", "sell_pending"):
+            with self.subTest(status=status):
+                position = {"strategy_leg": "D", "status": status, "ts_code": "300001.SZ",
+                            "planned_exit_date": "20260921", "shares": 100}
+                engine = make_engine(allowed=True, positions=[position], ac_leg="A")
+                state, decisions, orders = engine.build_mode1_plan("20260921")
+                self.assertEqual(state.iloc[0]["open_position_count"], 1)
+                self.assertEqual(set(decisions["action"]), {"BLOCK_ABC_BUY", "BLOCK_E"})
+                self.assertTrue(orders.empty)
 
 
 class DaemonStopAndDrawdownTests(unittest.TestCase):

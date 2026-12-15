@@ -3,7 +3,7 @@
 
 口径：
   - 只研究 market_segment=chi_next 且 limit_pct_bucket=20cm 的候选。
-  - 只在当前 A/B/C/D/E2 组合不占用资金的日期触发。
+  - 只在当前 A/B/C/E2 组合不占用资金的日期触发。
   - 每个信号日最多选 1 只，T+1 开盘买入，T+2 收盘卖出。
   - 同一资金不允许重叠占用，上一笔 S 未完成退出前跳过新信号。
   - 本脚本只做历史研究，不接入实盘，不生成真实委托。
@@ -37,11 +37,13 @@ MIN_AVG_ACCOUNT_RETURN = 0.006
 
 OUTPUT_DIR = PROJECT_ROOT / "reports" / "strategy_s" / "chinext20"
 CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
-CURRENT_COMBO_CURVE_PATH = (
-    PROJECT_ROOT / "reports" / "strategy_expansion" / "abcd_expansion_selected_e2_equity_curve.csv"
-)
-CURRENT_E2_TRADES_PATH = (
-    PROJECT_ROOT / "reports" / "strategy_expansion" / "abcd_expansion_selected_e2_trades.csv"
+EXPANSION_DIR = PROJECT_ROOT / "reports" / "strategy_expansion"
+CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abc_expansion_selected_e2_equity_curve.csv"
+if not CURRENT_COMBO_CURVE_PATH.exists():
+    # 旧档仅取分项数据，不得沿用组合收益或已有净值。
+    CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abcd_expansion_selected_e2_equity_curve.csv"
+CURRENT_E2_TRADES_PATH = CURRENT_COMBO_CURVE_PATH.with_name(
+    CURRENT_COMBO_CURVE_PATH.name.replace("_equity_curve.csv", "_trades.csv")
 )
 
 SOURCE_FILES = [
@@ -168,10 +170,12 @@ def equity_stats(returns: pd.Series, initial_equity: float = INITIAL_EQUITY) -> 
 
 
 def load_current_combo_and_free_dates(open_dates: list[str]) -> tuple[pd.DataFrame, set[str]]:
-    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, dtype={"date": str})
+    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, usecols=["date", "abc_return", "expansion_return", "operation_status"], dtype={"date": str})
     curve["date"] = curve["date"].map(clean_date)
     curve = curve[(curve["date"] >= START_DATE) & (curve["date"] <= END_DATE)].copy()
-    curve["current_combo_return"] = pd.to_numeric(curve["combined_return"], errors="coerce").fillna(0.0)
+    abc = pd.to_numeric(curve["abc_return"], errors="raise").fillna(0.0)
+    expansion = pd.to_numeric(curve["expansion_return"], errors="raise").fillna(0.0)
+    curve["current_combo_return"] = (1 + abc) * (1 + expansion) - 1
 
     busy_dates = set(
         curve.loc[
@@ -180,8 +184,6 @@ def load_current_combo_and_free_dates(open_dates: list[str]) -> tuple[pd.DataFra
         ]
     )
     busy_dates |= set(curve.loc[curve["current_combo_return"].abs() > 0, "date"])
-    if "d_return" in curve.columns:
-        busy_dates |= set(curve.loc[pd.to_numeric(curve["d_return"], errors="coerce").fillna(0).abs() > 0, "date"])
     if "expansion_return" in curve.columns:
         busy_dates |= set(
             curve.loc[pd.to_numeric(curve["expansion_return"], errors="coerce").fillna(0).abs() > 0, "date"]
@@ -424,7 +426,7 @@ def write_report(summary: pd.DataFrame, best_trades: pd.DataFrame, best_combined
         "## 研究口径",
         f"- 时间范围：{START_DATE} 至 {END_DATE}",
         "- 股票范围：仅创业板，且涨跌幅制度为20CM的涨停候选。",
-        "- 触发位置：仅当前 A/B/C/D/E2 组合空闲时补位。",
+        "- 触发位置：仅当前 A/B/C/E2 组合空闲时补位。",
         "- 交易口径：T日收盘信号，T+1开盘买入，T+2收盘卖出；同一资金不重叠占用。",
         "- 本报告只是历史模拟研究，不代表可以直接实盘。",
         "",
@@ -444,7 +446,7 @@ def write_report(summary: pd.DataFrame, best_trades: pd.DataFrame, best_combined
         f"- 是否达到10x：{reached_10x}",
         "",
         "## 加入当前组合后的结果",
-        f"- 当前ABCDE2组合复利倍数：{current_combo_stats['equity_multiple']:.2f}x",
+        f"- 当前ABCE2组合复利倍数：{current_combo_stats['equity_multiple']:.2f}x",
         f"- 加入S后组合复利倍数：{float(best['combo_equity_multiple']):.2f}x",
         f"- 加入S后最大回撤：{float(best['combo_max_drawdown']):.2%}",
         f"- 是否改善组合复利：{improved_combo}",

@@ -386,11 +386,11 @@ class QMTBrokerAdapter(BrokerAdapter):
         *,
         start_time: str,
     ) -> None:
-        """让实时一分钟订阅与本轮严格D候选集合完全一致。"""
+        """只在调用方请求分钟行情时订阅，释放上次请求中不再需要的代码。"""
 
         if len(broker_codes) > MAX_SINGLE_QUOTE_SUBSCRIPTIONS:
             raise RuntimeError(
-                "QMT严格D一分钟订阅超过安全上限："
+                "QMT一分钟订阅超过安全上限："
                 f"{len(broker_codes)}>{MAX_SINGLE_QUOTE_SUBSCRIPTIONS}"
             )
 
@@ -398,7 +398,7 @@ class QMTBrokerAdapter(BrokerAdapter):
         stale = set(self._minute_quote_subscriptions) - requested
         failed_to_release = self._release_minute_quote_subscriptions(
             stale,
-            context="更新D候选池",
+            context="更新分钟行情请求",
         )
         if failed_to_release:
             raise RuntimeError(

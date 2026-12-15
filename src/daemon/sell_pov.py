@@ -24,6 +24,7 @@ from src.daemon.common import (
     logger,
 )
 from src.daemon.state import (
+    _MANAGED_EXIT_LEGS,
     _mark_live_position_closed,
     _position_manual_exit_only,
     _reduce_live_position_shares,
@@ -77,20 +78,19 @@ def _large_exit_force_eligible(
     return eligible, reference_amount, signal_amount
 
 
-# 这里只列“按T+N收盘退出”的策略腿。D接力的计划平仓日仍在T+2，接力日为T+1，
-# 因此不会被下面“planned_exit_date == today”选中，仍由09:23专用流程先卖后买。
-T2_CLOSE_STRATEGY_LEGS = frozenset(ALL_LEGS)
+# 这里只列“按T+N收盘退出”的策略腿。
+T2_CLOSE_STRATEGY_LEGS = _MANAGED_EXIT_LEGS
 
 
 def _configured_exit_pov_strategy_legs(live_cfg: dict[str, Any]) -> frozenset[str]:
     """读取允许容量型卖出POV的收盘退出策略腿。
 
     配置只能在已知收盘退出腿内取子集，避免拼写错误把未知持仓送入自动卖出。
-    缺省值包含普通D；是否真正启动POV仍须通过实时成交容量门禁。
+    是否真正启动POV仍须通过实时成交容量门禁。
     """
     raw = live_cfg.get("exit_pov_strategy_legs")
     if not isinstance(raw, list):
-        return T2_CLOSE_STRATEGY_LEGS
+        return frozenset(ALL_LEGS)
     normalized = {str(value).strip().upper() for value in raw}
     return frozenset(normalized & T2_CLOSE_STRATEGY_LEGS)
 
@@ -98,7 +98,7 @@ def _configured_exit_pov_strategy_legs(live_cfg: dict[str, Any]) -> frozenset[st
 def _fixed_large_runway_allowed(position: dict[str, Any], live_cfg: dict[str, Any]) -> bool:
     """固定金额14:15跑道是否适用于该策略腿。
 
-    普通D明确排除：D只能由实时成交容量触发，不能仅因绝对仓位达到950万元
+    未配置的策略只能由实时成交容量触发，不能仅因绝对仓位达到950万元
     就提前卖出，以免在流动性充足时无谓偏离T+2收盘收益口径。
     """
     raw = live_cfg.get("exit_pov_large_force_strategy_legs", list(ACE_STATIC_LEGS))
@@ -113,8 +113,7 @@ def _exit_pov_due_positions(
 ) -> list[dict[str, Any]]:
     """筛出今天到期且允许做容量型POV的真实策略仓。
 
-    普通D的planned_exit_date在T+2，所以T+2可进入；D接力发生在T+1，日期不等，
-    不会误进本函数。这里只接受open，已有卖单占用的sell_pending继续交给原卖出链路。
+    这里只接受open，已有卖单占用的sell_pending继续交给原卖出链路。
     """
     allowed_legs = _configured_exit_pov_strategy_legs(live_cfg)
     return [
@@ -132,7 +131,7 @@ def _exit_pov_capacity_triggered(
 ) -> bool:
     """判断仓位是否大于实时成交容量门槛；等于门槛仍按小仓位处理。
 
-    参数异常时回退到已锁定的1%，避免错误配置把所有普通D都提前拆卖。
+    参数异常时回退到已锁定的1%，避免错误配置把小仓位也提前拆卖。
     """
     try:
         pct = float(trigger_pct)
@@ -751,8 +750,8 @@ def _exit_pov_run_due_slices(
 def _exit_pov_monitor() -> None:
     """卖出端POV分批平仓线程：5分钟常规卸载，14:46后1分钟加速。
 
-    普通D与A/C/E一样仅在实时容量不足时介入；小仓位零介入并继续由
-    14:55主链路卖出。D接力日不是planned_exit_date，不会进入本线程。
+    容量型POV仅在实时容量不足时介入；小仓位零介入并继续由
+    14:55主链路卖出。
     启动前撤止盈预挂单释放冻结股份。每片均受外部流量、盘口深度、滑点
     和QMT实际可卖量约束，涨停也不再假设买盘无限或直接全量卖出。
     """
@@ -819,7 +818,7 @@ def _exit_pov_monitor() -> None:
                         _large_exit_force_eligible(pos, last, lt)
                     )
                 else:
-                    # 普通D只服从下方实时容量比较，绝不因固定950万元门槛提前卖。
+                    # 不适用固定金额门槛的持仓仅按下方实时容量比较。
                     force_large = False
                     force_ref_amount = 0.0
                     force_signal_amount = 0.0

@@ -7,7 +7,7 @@
 固定口径：
 
 1. 窗口为2024-06-30至2026-06-30，首个实际信号日自然为2024-07-01；
-2. D/A/C、D>A>E>C优先级、82.5%仓位、费用、滑点、前复权、T+1、
+2. A/C、A>C>E优先级、82.5%仓位、费用、滑点、前复权、T+1、
    涨停买不到和跌停延期卖出全部冻结；
 3. 只改变E的信号日可见排序、筛选条件或每日第一名之后的无回补门禁；
 4. 先用2024-07-01~2025-06-30开发段排序候选，再用2025H2做验证，
@@ -495,7 +495,7 @@ class StrategyECurrentWindowResearch:
 
     def _replay_e(self, e_map: dict[str, dict[str, Any]]) -> pd.DataFrame:
         return self.replayer.replay(
-            {"D": {}, "A": {}, "E": e_map, "C": {}}
+            {"A": {}, "C": {}, "E": e_map}
         )
 
     def _replay_combo(self, e_map: dict[str, dict[str, Any]]) -> pd.DataFrame:
@@ -1246,7 +1246,7 @@ class StrategyECurrentWindowResearch:
             "## 固定口径",
             "",
             f"- 窗口：{START}~{END}；开发段至{DEVELOPMENT_END}，验证段为2025H2，测试段为2026H1。",
-            "- 固定D>A>E>C、82.5%仓位、费用、滑点、前复权、T+1和涨跌停处理；只替换E。",
+            "- 固定A>C>E、82.5%仓位、费用、滑点、前复权、T+1和涨跌停处理；只替换E。",
             "- 测试段不参与候选排序；本轮不修改实盘配置。",
             "",
             "## 数据质量",

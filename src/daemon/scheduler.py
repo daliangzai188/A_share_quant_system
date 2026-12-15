@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from src.broker_execution_service import run_order_job
+from src.portfolio_ace_m import L_LEG, M_LEG
 from src.utils.logger import setup_logger
 from src.config_check import block_new_entries, clear_new_entry_block, entry_block_text, production_config_status
 from src.utils.config import load_json_config, mkdir_p
@@ -50,8 +51,6 @@ from src.daemon.common import (
     write_heartbeat,
 )
 from src.daemon.state import (
-    _d_relay_pair_active_today,
-    _d_relay_pair_load_state,
     _l_load_state,
     _m_load_state,
     _pov_active_today,
@@ -82,16 +81,6 @@ from src.daemon.close import (
     job_afternoon,
 )
 from src.daemon.takeprofit import _intraday_takeprofit_monitor
-from src.daemon.strategy_d import (
-    _d_relay_finalize,
-    _d_relay_reconcile_pending_buy,
-    _d_relay_reconcile_pending_sell,
-    _start_d_relay_pair_worker,
-    clear_strategy_d_intraday_transient_data,
-    job_premarket_sell,
-    reconcile_d_orphan_fills,
-    stop_strategy_d_monitor,
-)
 from src.daemon.reports import (
     _decision_chain_broadcast_loop,
     _notify_missed_open_window_if_needed,
@@ -116,7 +105,8 @@ from src.daemon.jobs import (
     job_premarket_buy,
     job_premarket_position_sync,
     job_preopen_plan,
-    startup_catchup_strategy_d,
+    job_premarket_sell,
+    startup_catchup_opening_buy,
 )
 from src.daemon import qmt as _daemon_qmt  # 账户心跳改写的变量要读它所在模块的最新值
 
@@ -662,14 +652,14 @@ class _PremarketTradeJobs:
 
         def run() -> None:
             job_morning()
-            for family, job in (("ACE", job_premarket_buy), ("L", job_l_premarket_buy), ("M", job_m_premarket_buy)):
+            for family, job in (("ACE", job_premarket_buy), (L_LEG, job_l_premarket_buy), (M_LEG, job_m_premarket_buy)):
                 self._dispatch(f"auction-{family}", job, auction_family=family)
 
         self._launch("premarket-auction", run)
 
     def start_confirmation(self) -> None:
         with self._opening_lock:
-            self._confirming.update(("L", "M"))
+            self._confirming.update((L_LEG, M_LEG))
 
         def confirm(family: str, job, start_pov) -> None:
             try:
@@ -682,17 +672,17 @@ class _PremarketTradeJobs:
                     start_pov()
 
         def run() -> None:
-            self._dispatch("after-auction-L", lambda: confirm("L", job_l_after_auction, _l_start_pov_worker),
-                           previous=self.auction.get("L"))
-            self._dispatch("after-auction-M", lambda: confirm("M", job_m_after_auction, _m_start_pov_worker),
-                           previous=self.auction.get("M"))
+            self._dispatch("after-auction-L", lambda: confirm(L_LEG, job_l_after_auction, _l_start_pov_worker),
+                           previous=self.auction.get(L_LEG))
+            self._dispatch("after-auction-M", lambda: confirm(M_LEG, job_m_after_auction, _m_start_pov_worker),
+                           previous=self.auction.get(M_LEG))
 
         self._launch("premarket-confirmation", run)
 
     def start_opening_workers(self) -> None:
         with self._opening_lock:
             self._opening = True
-            starters = [start for family, start in (("L", _l_start_pov_worker), ("M", _m_start_pov_worker))
+            starters = [start for family, start in ((L_LEG, _l_start_pov_worker), (M_LEG, _m_start_pov_worker))
                         if family not in self._confirming]
         for start in starters:
             start()
@@ -718,23 +708,19 @@ def run_job(scheduled_time: datetime.time, *, premarket: _PremarketTradeJobs | N
     elif scheduled_time == SCHED_PREMARKET_SELL:   # 09:23
         if trade_day:
             if _has_premarket_close_plan():
-                _pause_pipeline_for_trade("09:23集合竞价平仓计划")
+                _pause_pipeline_for_trade("09:23盘前平仓检查计划")
                 try:
                     job_premarket_sell()
                 finally:
-                    if _d_relay_pair_active_today():
-                        # 接力任务已有独立持久化状态和专用线程，不需要为了等待10:30
-                        # 一直占用“平仓优先”暂停门；数据流水线恢复不影响QMT卖买锁。
-                        _resume_pipeline_after_trade("D接力成对POV已接管后续执行")
-                    elif _has_due_close_plan_now() or _has_premarket_close_plan():
+                    if _has_due_close_plan_now() or _has_premarket_close_plan():
                         logger().warning("09:23平仓后仍检测到待平仓计划，流水线保持暂停；等待后续平仓确认或持仓清理。")
                     else:
-                        _resume_pipeline_after_trade("09:23集合竞价平仓处理完成")
+                        _resume_pipeline_after_trade("09:23盘前平仓检查处理完成")
             else:
-                logger().info("09:23 未检测到集合竞价平仓计划，流水线无需暂停。")
+                logger().info("09:23 未检测到盘前平仓检查计划，流水线无需暂停。")
                 job_premarket_sell()
         else:
-            logger().info("非交易日，跳过集合竞价平仓")
+            logger().info("非交易日，跳过盘前平仓检查")
     elif scheduled_time == SCHED_PREMARKET_SYNC:   # 09:26
         if trade_day:
             job_premarket_position_sync()
@@ -763,18 +749,11 @@ def run_job(scheduled_time: datetime.time, *, premarket: _PremarketTradeJobs | N
         job_afternoon() if trade_day else logger().info("非交易日，跳过盘中任务")
     elif scheduled_time == SCHED_POST_MARKET:   # 15:10
         if trade_day:
-            # D盘中分钟路径和重启检查点仅服务当日执行。收盘后先清理，避免历史
-            # 临时文件逐日累积或被下一交易日误用；实盘审计记录不在清理范围。
-            clear_strategy_d_intraday_transient_data("15:10收盘任务")
             # 收盘全量对账（只读+告警，独立于数据流水线，先跑）
             try:
                 reconcile_positions_with_broker()
             except Exception as e:
                 logger().error("收盘对账异常：%s", e)
-            try:
-                reconcile_d_orphan_fills()   # 兜底：盘中重启导致的孤儿D成交，收盘再扫一次
-            except Exception as e:
-                logger().error("收盘孤儿D恢复异常：%s", e)
             _start_post_market_pipeline(reason="15:10收盘流水线")
         else:
             logger().info("非交易日，跳过收盘流水线")
@@ -918,14 +897,11 @@ def _run_schedule_loop(log):
         scheduled_dt, scheduled_time = next_event_after(scheduled_dt, scheduled_time)
 
 
-def _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has_position, log):
-    """启动恢复全部完成后，恢复POV/接力/M线程并启动看门狗、止盈、卖出POV等常驻线程（从 main 拆出，语句原样）。"""
-    # 只有在事务意图、D接力/POV断点、孤儿成交和到期持仓全部完成恢复后，
+def _start_trading_threads(resume_pov_worker, startup_has_position, log):
+    """启动恢复全部完成后，恢复POV/M/L线程并启动看门狗、止盈、卖出POV等常驻线程（从 main 拆出，语句原样）。"""
+    # 只有在事务意图、POV断点和到期持仓全部完成恢复后，
     # 才允许启动任何持续交易线程。这个顺序防止重启瞬间看门狗、止盈和POV
     # 同时抢旧状态，导致重复委托或漏平仓。
-    if resume_d_relay_worker:
-        log.warning("全部启动恢复已完成，现恢复D接力成对POV执行线程。")
-        _start_d_relay_pair_worker()
     if resume_pov_worker:
         log.warning("全部启动恢复已完成，现恢复普通买入POV执行线程。")
         _start_pov_worker()
@@ -990,7 +966,7 @@ def _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has
         name="quote-watch",
     ).start()
     if startup_has_position:
-        log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过D/E盘中补开仓逻辑。")
+        log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过E盘中补开仓逻辑。")
         threading.Thread(
             target=_print_account_status,
             args=(log,),
@@ -1003,17 +979,6 @@ def main() -> None:
     setup()
     log = logger()
     log.info("A_System 守护进程启动（PID %d）", os.getpid() if (os := __import__("os")) else 0)
-    startup_now = now_beijing()
-    # 若前一日15:10任务因关机而没执行，下一次启动必须补清历史D检查点。
-    # 盘中重启时保留当天文件供严格恢复；收盘后重启则连当天文件一并清除。
-    clear_strategy_d_intraday_transient_data(
-        "守护进程启动兜底",
-        preserve_trade_date=(
-            startup_now.strftime("%Y%m%d")
-            if startup_now.time() < datetime.time(15, 0)
-            else ""
-        ),
-    )
     # 启动即覆盖上个进程遗留的 verified，防 keeper 在本进程尚未验证账户时误报恢复。
     write_broker_health("starting")
 
@@ -1024,7 +989,6 @@ def main() -> None:
         log.info("收到信号 %d，退出", signum)
         _notify("system_error", "🔌 守护进程已停止",
                 "守护进程被主动停止，实盘自动交易已暂停。如需恢复请重新启动。")
-        stop_strategy_d_monitor("主守护进程退出")
         write_broker_health("stopped")
         write_heartbeat("stopped")
         sys.exit(0)
@@ -1054,35 +1018,7 @@ def main() -> None:
 
     ensure_trade_calendar_fresh()
 
-    resume_d_relay_worker = False
     resume_pov_worker = False
-
-    # D接力成对POV断点恢复：状态文件锁定D、候选和所有确认金额；重启后先恢复
-    # 未知委托终态。这里只识别恢复任务，不启动执行线程；必须等孤儿成交恢复和
-    # 启动平仓核对都结束，才继续“卖一片、买一片”。
-    try:
-        if is_trade_day(now_beijing().date()) and _d_relay_pair_active_today():
-            if datetime.time(9, 25) <= now_beijing().time() < datetime.time(10, 30):
-                log.warning("检测到未完成的D接力成对POV状态；待全部启动恢复完成后续跑。")
-                resume_d_relay_worker = True
-            elif now_beijing().time() >= datetime.time(10, 30):
-                # 进程可能恰在10:30收口前崩溃。重启后先处理未知委托终态，再把
-                # D余仓留到原计划日，不能让ACTIVE状态悬空到收盘。
-                relay_state = _d_relay_pair_load_state()
-                relay_broker_cfg = load_json_config(
-                    PROJECT_ROOT / "config" / "config.json"
-                ).get("broker", {})
-                _d_relay_reconcile_pending_sell(
-                    relay_state, relay_broker_cfg, cancel_nonterminal=True
-                )
-                _d_relay_reconcile_pending_buy(
-                    relay_state, relay_broker_cfg, cancel_nonterminal=True
-                )
-                if str(relay_state.get("status", "")).upper() != "BLOCKED":
-                    _d_relay_finalize(relay_state, "daemon在10:30后重启，已恢复委托终态并收口")
-    except Exception as e:
-        log.critical("D接力成对POV状态恢复检查异常：%s", e)
-        raise RuntimeError("D接力恢复未完成，禁止启动其他交易线程") from e
 
     # 普通POV平滑执行断点恢复：同样只登记待恢复任务，不能抢在持仓/平仓恢复前下单。
     try:
@@ -1095,19 +1031,7 @@ def main() -> None:
         log.critical("POV状态恢复检查异常：%s", e)
         raise RuntimeError("POV恢复未完成，禁止启动其他交易线程") from e
 
-    # ── 启动时恢复孤儿D成交（必须在平仓检查/持仓判定之前）─────────────────────
-    # 2026-07-23 事故：盘中重启daemon后,旧会话D已成交委托(北方长龙301357)失忆——
-    # 本地无记录→被当外部持仓→无人平仓,且D补启动误判空仓可能重复买入。
-    # 此步从QMT当日委托(remark=D_FIRST_BOARD)自动找回已成交、本地无记录的D单,
-    # 回写持仓账本;回写后has_open_local_position()=True,D补启动自然不再拉起。
-    try:
-        if not reconcile_d_orphan_fills():
-            raise RuntimeError("孤儿D成交查询/归属未完成")
-    except Exception as e:
-        log.critical("孤儿D成交恢复异常：%s", e)
-        raise RuntimeError("孤儿D成交恢复未完成，禁止启动交易线程") from e
-
-    # 原生交易对账、分仓投影及孤儿成交恢复成功后，超出买入时段的POV也必须
+    # 原生交易对账与持仓投影成功后，超出买入时段的POV也必须
     # 写入终态和真实金额；不能把异常退出留下的任务永久展示为仍在执行。
     _finalize_expired_pov_for_startup()
 
@@ -1128,7 +1052,7 @@ def main() -> None:
     except Exception as e:
         log.warning("启动时全策略净值快照异常：%s", e)
 
-    _start_trading_threads(resume_d_relay_worker, resume_pov_worker, startup_has_position, log)
+    _start_trading_threads(resume_pov_worker, startup_has_position, log)
 
     # ── 启动时先播报当前缓存候选，再按需后台补采 ─────────────────────────────
     try:
@@ -1180,11 +1104,11 @@ def main() -> None:
 
     if not startup_has_position:
         try:
-            startup_catchup_strategy_d()
+            startup_catchup_opening_buy()
         except Exception as e:
-            log.error("启动补检D策略异常：%s", e)
+            log.error("启动补检开仓任务异常：%s", e)
     else:
-        log.info("启动补检：已有持仓，跳过D监控/E延迟开仓补启动。")
+        log.info("启动补检：已有持仓，跳过E延迟开仓补启动。")
 
     # 到这里才代表账户门禁、启动持仓核对、任务线程和补检全部完成。
     # 统一在“程序调度+账户查询”双就绪后通知；不再在QMT刚握手成功时提前通知。

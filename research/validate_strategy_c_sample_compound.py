@@ -116,7 +116,6 @@ def run(spec_path: Path) -> dict[str, Any]:
         window=window,
         feature_path=paths["strict_feature_pool"],
         sentiment_path=paths["market_sentiment"],
-        d_event_path=paths["d_event_source"],
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=monthly_config["market_controller"][
             "minimum_limit_up_count"
@@ -136,8 +135,6 @@ def run(spec_path: Path) -> dict[str, Any]:
     rebuilt_plan = build_variant_plan(
         selected_definition,
         signal_pool=context["signal_pool"],
-        d_events=context["d_events"],
-        allowed_action_dates=context["allowed_actions"],
         cutoff=cutoff,
         outcome_cache=StaticOutcomeCache(),
     )
@@ -209,8 +206,8 @@ def run(spec_path: Path) -> dict[str, Any]:
         stress_inputs = {
             "OLD_C": ({"C": formal_legs["C"]}, ("C",)),
             "NEW_C": ({"C": rebuilt_plan}, ("C",)),
-            "OLD_ACED": (formal_legs, FIXED_PRIORITY),
-            "NEW_ACED": (candidate_legs, FIXED_PRIORITY),
+            "OLD_ACE": (formal_legs, FIXED_PRIORITY),
+            "NEW_ACE": (candidate_legs, FIXED_PRIORITY),
         }
         for scenario, (legs, priority) in stress_inputs.items():
             stressed_legs = _stress_plans(legs, float(rate))
@@ -241,7 +238,7 @@ def run(spec_path: Path) -> dict[str, Any]:
                 standalone_detail, "NEW_C", window.start, window.end
             ),
             *_top_profit_removal(
-                portfolio_detail, "NEW_ACED", window.start, window.end
+                portfolio_detail, "NEW_ACE", window.start, window.end
             ),
         ]
     )
@@ -263,9 +260,9 @@ def run(spec_path: Path) -> dict[str, Any]:
         ),
         "formal_plan_hashes_unchanged": current_hashes
         == manifest["formal_plan_sha256"],
-        "a_e_d_unchanged": all(
+        "a_e_unchanged": all(
             current_hashes[leg] == manifest["formal_plan_sha256"][leg]
-            for leg in ("A", "E", "D")
+            for leg in ("A", "E")
         ),
         "added_branch_factor_contract": added_factor_ok,
         "no_duplicate_action_date": not rebuilt_plan["action_date"].duplicated().any(),
@@ -296,14 +293,14 @@ def run(spec_path: Path) -> dict[str, Any]:
             )
             and float(
                 stress.loc[
-                    stress["scenario"].eq("NEW_ACED")
+                    stress["scenario"].eq("NEW_ACE")
                     & stress["slippage_rate_each_side"].eq(rate),
                     "equity_multiple",
                 ].iloc[0]
             )
             > float(
                 stress.loc[
-                    stress["scenario"].eq("OLD_ACED")
+                    stress["scenario"].eq("OLD_ACE")
                     & stress["slippage_rate_each_side"].eq(rate),
                     "equity_multiple",
                 ].iloc[0]
@@ -322,7 +319,7 @@ def run(spec_path: Path) -> dict[str, Any]:
             stress.loc[stress["scenario"].eq("NEW_C"), "equity_multiple"].min()
         ),
         "stress_min_portfolio_equity_multiple": float(
-            stress.loc[stress["scenario"].eq("NEW_ACED"), "equity_multiple"].min()
+            stress.loc[stress["scenario"].eq("NEW_ACE"), "equity_multiple"].min()
         ),
         "formal_strategy_modified": False,
         "code_committed": False,

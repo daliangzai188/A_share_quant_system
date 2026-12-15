@@ -146,7 +146,7 @@ class RecomputedLedgerTests(unittest.TestCase):
 
     CONFIG = {
         "analysis": {"commission_rate": 0.0003, "stamp_tax_rate": 0.001, "transfer_fee_rate": 0.00001},
-        "live_performance_report": {"minimum_commission": 5.0, "active_legs": ["A", "C", "D", "E"]},
+        "live_performance_report": {"minimum_commission": 5.0, "active_legs": ["A", "C", "E", "M", "L"]},
         "strategy_equity_ledger": {"legacy_v2_baseline_cutoff_entry_date": "20260810"},
     }
 
@@ -178,7 +178,7 @@ class RecomputedLedgerTests(unittest.TestCase):
         self._write_v2(["20260728|001358.SZ|E2|20260727"], last_equity=270_000.0 + 26_000.0)
         self._write_summary([
             _row("20260728|001358.SZ|E|20260727", "E", "20260728", "20260729", 22.0, 48.0),
-            _row("20260810|600815.SH|D|20260810", "D", "20260810", "20260812", 3.6, 3.7, 60000),
+            _row("20260810|600815.SH|C|20260810", "C", "20260810", "20260812", 3.6, 3.7, 60000),
         ])
         result = self._update()
         self.assertAlmostEqual(result.equity, 270_000.0 + _net(3.6, 3.7, 60000), places=2)
@@ -215,7 +215,7 @@ class RecomputedLedgerTests(unittest.TestCase):
         self._write_v2([], last_equity=270_000.0)
         self._write_summary([
             _row("20260901|000002.SZ|C|20260831", "C", "20260901", "20260903", 10.0, 9.0, 10000),
-            _row("20260810|000001.SZ|D|20260810", "D", "20260810", "20260812", 10.0, 11.0, 10000),
+            _row("20260810|000001.SZ|C|20260810", "C", "20260810", "20260812", 10.0, 11.0, 10000),
         ])
         result = self._update()
         win, loss = _net(10.0, 11.0, 10000), _net(10.0, 9.0, 10000)
@@ -287,7 +287,7 @@ class RecomputedLedgerTests(unittest.TestCase):
 
     def test_loss_of_included_trade_preserves_last_verified_equity_and_peak(self) -> None:
         self._write_v2([], last_equity=270_000)
-        self._write_summary([_row("20260810|600815.SH|D|20260810", "D", "20260810", "20260812", 3.6, 3.7, 61800)])
+        self._write_summary([_row("20260810|600815.SH|C|20260810", "C", "20260810", "20260812", 3.6, 3.7, 61800)])
         verified = self._update()
         previous = json.loads(self.state.read_text())
         self._write_summary([])
@@ -296,11 +296,11 @@ class RecomputedLedgerTests(unittest.TestCase):
         self.assertEqual(lost.equity, verified.equity)
         self.assertEqual(lost.peak_equity, verified.peak_equity)
         self.assertEqual(json.loads(self.state.read_text())["included_trade_keys"], previous["included_trade_keys"])
-        self.assertEqual(lost.missing_previously_included_trade_keys, ("20260810|600815.SH|D|20260810",))
+        self.assertEqual(lost.missing_previously_included_trade_keys, ("20260810|600815.SH|C|20260810",))
 
     def test_restoring_missing_trade_clears_history_gap_without_rebaselining(self) -> None:
         self._write_v2([], last_equity=270_000)
-        rows = [_row("20260810|600815.SH|D|20260810", "D", "20260810", "20260812", 3.6, 3.7, 61800)]
+        rows = [_row("20260810|600815.SH|C|20260810", "C", "20260810", "20260812", 3.6, 3.7, 61800)]
         self._write_summary(rows)
         original = self._update()
         self._write_summary([])
@@ -325,7 +325,7 @@ class RecomputedLedgerTests(unittest.TestCase):
     def test_partial_history_loss_preserves_peak_and_original_trade_set(self) -> None:
         self._write_v2([], last_equity=270_000)
         rows = [
-            _row("20260810|600815.SH|D|20260810", "D", "20260810", "20260812", 3.6, 3.7),
+            _row("20260810|600815.SH|C|20260810", "C", "20260810", "20260812", 3.6, 3.7),
             _row("20260817|603118.SH|L|20260814", "L", "20260817", "20260818", 19.26, 18.91),
         ]
         self._write_summary(rows)

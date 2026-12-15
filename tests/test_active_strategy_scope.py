@@ -1,0 +1,73 @@
+"""退役的计划、缓存与历史备注不应再拥有新开仓权限。"""
+import ast
+import json
+from pathlib import Path
+
+import pytest
+
+from src.broker_adapter import OrderRequest
+from src.broker_execution_service import IntentBrokerExecutionService
+from src.portfolio_ace_m import ACE_LEG_PRIORITY, ALL_LEGS
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_production_and_replay_use_the_same_active_legs():
+    cfg = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
+    assert ACE_LEG_PRIORITY == ("A", "C", "E")
+    assert ALL_LEGS == ("A", "C", "E", "M", "L")
+    assert tuple(cfg["portfolio_certification"]["strategy_priority_order"]) == ACE_LEG_PRIORITY
+    assert tuple(cfg["live_performance_report"]["active_legs"]) == ALL_LEGS
+    assert "strategy_d" not in cfg
+    assert not any(k.startswith("d_relay_") for k in cfg["live_trade"])
+    assert not (ROOT / "scripts/monitor_strategy_d_intraday.py").exists()
+    assert not list((ROOT / "src").glob("strategy_d*.py"))
+
+
+def _intent(leg, side, remark="", name="A_SYSTEM", source="test-1"):
+    service = object.__new__(IntentBrokerExecutionService)
+    service.account_fingerprint_provider = lambda: "TEST"
+    request = OrderRequest(ts_code="000001.SZ", broker_code="000001.SZ", side=side,
+                           quantity=100, price_type="LIMIT", price=10, strategy_leg=leg,
+                           remark=remark, business_date="20261215", source_key=source, strategy_name=name)
+    return service._intent_spec(request)
+
+
+@pytest.mark.parametrize("leg,remark", [("D", ""), (" d ", ""), ("", "A_SYSTEM_D"), ("", "D策略")])
+def test_stale_buy_fails_before_submission_while_historical_exit_survives(leg, remark):
+    with pytest.raises(RuntimeError, match="拒绝新买入"):
+        _intent(leg, "BUY", remark)
+    assert _intent(leg, "SELL", remark).strategy_leg == "D"
+
+
+@pytest.mark.parametrize("leg", ALL_LEGS)
+def test_active_legs_retain_order_identity(leg):
+    assert _intent(leg, "BUY").strategy_leg == leg
+
+
+@pytest.mark.parametrize("old", [
+    {"name": "A_SYSTEM_D_RELAY_PAIR"}, {"remark": "D接力买-20261009-01"},
+    {"source": "D_FIRST_BOARD|20261009|000001.SZ"}, {"name": "STRATEGY_D"},
+])
+def test_old_funding_channel_cannot_buy_under_an_active_leg(old):
+    with pytest.raises(RuntimeError, match="拒绝新买入"):
+        _intent("A", "BUY", **old)
+
+def test_no_retired_monitor_or_intraday_feed_in_daemon():
+    """禁止从守护进程订阅旧策略分钟行情，独立验收工具仍可按需读取。"""
+    from src.daemon import LAYERS
+
+    assert "strategy_d" not in LAYERS
+    paths = [ROOT / "scripts/trading_daemon.py", *sorted((ROOT / "src/daemon").glob("*.py"))]
+    for path in paths:
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        calls = {node.func.attr for node in ast.walk(tree)
+                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)}
+        assert "get_minute_bars" not in calls, path
+        assert all("strategy_d_monitor" not in node.name and "d_relay_pair" not in node.name
+                   for node in ast.walk(tree) if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))), path
+    for path in ("start_windows.py", "stop_windows.py", "qmt_native/build_inqmt.py",
+                 "qmt_native/inqmt/qn_host.py", "config/tools/runtime_state_backup.json"):
+        source = (ROOT / path).read_text(encoding="utf-8")
+        assert "monitor_strategy_d_intraday" not in source and "strategy_d_monitor" not in source
+        assert "d_relay_pair_state" not in source and "strategy_d/intraday_signals" not in source

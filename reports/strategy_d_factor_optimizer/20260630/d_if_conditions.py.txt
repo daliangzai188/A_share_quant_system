@@ -1,4 +1,0 @@
-# 机器生成的D最佳单条件；由人工确认发布后才用于盘中D候选排序
-allow_d = False
-if factors['reseal_time_bucket'] == '0930_1000' and factors['break_close_depth_bucket'] == 'LT0_2PCT' and factors['segment_bucket'] == 'GROWTH_BOARD':  # DIF_6501c8c095f9
-    allow_d = True

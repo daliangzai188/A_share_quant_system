@@ -35,7 +35,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.data_cleaner import DataCleaner
-from src.equity_curve_stop import (SHADOW_LEGS, _apply_framework_to_baselines, decision_for_next_action_date,
+from src.equity_curve_stop import (_apply_framework_to_baselines, decision_for_next_action_date,
                                    load_decision, load_settings,
                                    next_open_date, shadow_nav_from_detail, utc_now_iso, write_decision,
                                    write_shadow_nav)
@@ -226,11 +226,9 @@ def main():
     from src.acde_rolling_candidates import StaticOutcomeCache
     from src.acde_rolling_framework import FIXED_PRIORITY, ResearchWindow, replay_action_date_cash_portfolio
     monthly = load_monthly_config(PROJECT_ROOT / 'config/acde_rolling_optimization.json')
-    empty_d_events = work / 'empty_d_events.csv'
-    pd.DataFrame(columns=['trade_date', 'ts_code']).to_csv(empty_d_events, index=False)
     window = ResearchWindow('EQUITY_CURVE_STOP_SHADOW', replay_start, signal_date, 'shadow', False)
     context = plan_context(window=window, feature_path=work / 'strict_feature_pool.csv',
-                           sentiment_path=work / 'market_sentiment.csv', d_event_path=empty_d_events,
+                           sentiment_path=work / 'market_sentiment.csv',
                            calendar_path=calendar_path,
                            minimum_limit_up_count=int(monthly['market_controller']['minimum_limit_up_count']))
     baselines, _candidates = variant_sets()
@@ -239,9 +237,9 @@ def main():
     cache = StaticOutcomeCache()
     legs = {}
     for leg in FIXED_PRIORITY:
-        legs[leg] = (build_variant_plan(baselines[leg], signal_pool=context['signal_pool'], d_events=context['d_events'],
-                                        allowed_action_dates=context['allowed_actions'], cutoff=signal_date,
-                                        outcome_cache=cache) if leg in SHADOW_LEGS else pd.DataFrame())
+        legs[leg] = build_variant_plan(baselines[leg], signal_pool=context['signal_pool'],
+                                        cutoff=signal_date,
+                                        outcome_cache=cache)
     execution = execution_kwargs(monthly)
     if float(execution['initial_cash']) != float(state['initial_cash']):
         raise RuntimeError('配置的影子账初始资金与种子不一致，拒绝计算')
@@ -293,11 +291,11 @@ def main():
         # same pushes as production (delivered through the QMT log forwarder)
         if decision['allowed']:
             notify('✅ 方案甲恢复开仓：%s' % next_date,
-                   '%s。%s起A/C/E/D恢复正常目标上限；实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
+                   '%s。%s起A/C/E恢复正常目标上限；实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
                        decision['reason'], next_date), level='timeSensitive')
         else:
             notify('⏸ 方案甲停手：%s起ACE按20%%小仓执行' % next_date,
-                   '影子净值%s=%.4f，低于其60日均线%.4f。2026-11-12起停手期A/C/E按20%%目标仓位照常开仓（D不启动），'
+                   '影子净值%s=%.4f，低于其60日均线%.4f。2026-11-12起停手期A/C/E按20%%目标仓位照常开仓，'
                    'M不受影响；已有持仓照常到期卖出；影子净值回到均线上方后恢复正常目标上限，'
                    '实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
                        decision.get('lag_date', ''), float(decision.get('lag_nav') or 0), float(decision.get('lag_ma') or 0)),

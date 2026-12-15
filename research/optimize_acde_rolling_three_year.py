@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ACDE滚动研究兼容入口。
+"""ACE滚动研究兼容入口。
 
 schema_version=2时转交月度36个完整自然月执行器；旧schema_version=1仅保留历史审计。
 """
@@ -43,7 +43,6 @@ from src.acde_rolling_candidates import (  # noqa: E402
     VariantDefinition,
     a_variants,
     c_variants,
-    d_variants,
     e_variants,
     plan_signature,
     previous_close_market_gate,
@@ -55,7 +54,6 @@ from src.strict_asof import (  # noqa: E402
     PointInTimeContract,
     audit_point_in_time_frame,
 )
-from src.strategy_d_factor_rules import load_factor_release  # noqa: E402
 from src.strategy_e import load_e_spec  # noqa: E402
 from src.utils.config import load_json_config  # noqa: E402
 
@@ -63,7 +61,6 @@ from src.utils.config import load_json_config  # noqa: E402
 LOGGER = logging.getLogger("optimize_acde_rolling_three_year")
 DEFAULT_CONFIG = ROOT / "config/acde_rolling_optimization.json"
 STRATEGY_CONFIG = ROOT / "config/strategy_config.json"
-D_RELEASE_CONFIG = ROOT / "config/strategy_d_factor_release.json"
 EXPECTED_FILL_METHOD = "asof_turnover_space_proxy_v2"
 
 
@@ -84,13 +81,13 @@ def optional_float(value: Any, default: float = 0.0) -> float:
 def load_config(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if int(payload.get("schema_version", 0)) != 1:
-        raise ValueError("ACDE滚动优化配置schema_version不支持")
+        raise ValueError("ACE滚动优化配置schema_version不支持")
     if payload.get("mode") != "research_only":
-        raise ValueError("ACDE滚动优化必须保持research_only")
+        raise ValueError("ACE滚动优化必须保持research_only")
     if bool(payload.get("formal_strategy_auto_apply", True)):
-        raise ValueError("ACDE滚动优化禁止自动修改正式策略")
+        raise ValueError("ACE滚动优化禁止自动修改正式策略")
     if tuple(payload.get("priority", [])) != FIXED_PRIORITY:
-        raise ValueError("ACDE滚动优化腿序必须固定为A>C>E>D")
+        raise ValueError("ACE滚动优化腿序必须固定为A>C>E")
     windows = payload.get("windows", {})
     if windows.get("metric_date") != "action_date":
         raise ValueError("三窗口指标必须按action_date归属")
@@ -120,221 +117,6 @@ def read_dates(path: Path, column: str) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame(columns=[column])
     return pd.read_csv(path, usecols=[column], dtype={column: str}, low_memory=False)
-
-
-def audit_d_target_denominator(
-    *,
-    paths: dict[str, Path],
-    calendar: pd.DataFrame,
-    event_source: pd.DataFrame,
-    required_start: str,
-    required_end: str,
-    frozen_contract: dict[str, Any] | None,
-) -> dict[str, Any]:
-    """硬校验D完整触板母池、已登记异常和fail-closed路径。"""
-
-    required_path_names = (
-        "d_missing_year_target_ledger",
-        "d_recent_target_ledger",
-        "d_known_data_gaps",
-        "d_missing_year_summary",
-        "d_recent_summary",
-        "d_merge_summary",
-    )
-    missing_files = [
-        name for name in required_path_names
-        if name not in paths or not paths[name].exists()
-    ]
-    if missing_files:
-        return {
-            "passed": False,
-            "reason": "MISSING_D_QUALITY_SOURCE",
-            "missing_files": missing_files,
-        }
-
-    ledgers: list[pd.DataFrame] = []
-    ledger_counts: dict[str, int] = {}
-    failures: list[str] = []
-    for name in ("d_missing_year_target_ledger", "d_recent_target_ledger"):
-        frame = pd.read_csv(paths[name], dtype=str, low_memory=False)
-        required_columns = {
-            "trade_date",
-            "ts_code",
-            "minute_status",
-            "path_complete",
-            "event_count",
-            "execution_status",
-        }
-        missing = sorted(required_columns.difference(frame.columns))
-        if missing:
-            failures.append(f"{name}:MISSING_COLUMNS={missing}")
-            continue
-        frame["trade_date"] = frame["trade_date"].map(normalize_date)
-        frame["ts_code"] = frame["ts_code"].astype(str)
-        frame["target_key"] = frame["trade_date"] + "|" + frame["ts_code"]
-        if frame["target_key"].duplicated().any():
-            failures.append(f"{name}:DUPLICATE_TARGET_KEY")
-        ledger_counts[name] = int(len(frame))
-        ledgers.append(frame)
-    if len(ledgers) != 2:
-        return {
-            "passed": False,
-            "reason": "INVALID_D_TARGET_LEDGER",
-            "failures": failures,
-        }
-
-    targets = pd.concat(ledgers, ignore_index=True)
-    if targets["target_key"].duplicated().any():
-        failures.append("CROSS_LEDGER_DUPLICATE_TARGET_KEY")
-    expected_dates = set(open_dates(calendar, required_start, required_end))
-    target_dates = set(targets["trade_date"].astype(str))
-    missing_target_dates = sorted(expected_dates - target_dates)
-    unexpected_target_dates = sorted(target_dates - expected_dates)
-    if missing_target_dates:
-        failures.append(f"MISSING_TARGET_DATES={missing_target_dates[:10]}")
-    if unexpected_target_dates:
-        failures.append(f"UNEXPECTED_TARGET_DATES={unexpected_target_dates[:10]}")
-
-    known_payload = json.loads(paths["d_known_data_gaps"].read_text(encoding="utf-8"))
-    registered_gaps = list(known_payload.get("gaps", []))
-    registered_mismatches = list(known_payload.get("price_mismatches", []))
-    registered_rows = [*registered_gaps, *registered_mismatches]
-    registered_keys = {str(item.get("target_key", "")) for item in registered_rows}
-    if "" in registered_keys:
-        failures.append("KNOWN_GAP_EMPTY_TARGET_KEY")
-    if any(
-        str(item.get("handling", "")) != "FAIL_CLOSED_KEEP_IN_DENOMINATOR"
-        for item in registered_rows
-    ):
-        failures.append("KNOWN_GAP_HANDLING_NOT_FAIL_CLOSED")
-
-    ready_status = "READY_1M_PATH_NO_QUEUE_DEPTH"
-    abnormal = targets.loc[~targets["minute_status"].astype(str).eq(ready_status)].copy()
-    abnormal_keys = set(abnormal["target_key"].astype(str))
-    if abnormal_keys != registered_keys:
-        failures.append("REGISTERED_ABNORMAL_KEYS_MISMATCH")
-    gap_keys = {str(item["target_key"]) for item in registered_gaps}
-    mismatch_keys = {str(item["target_key"]) for item in registered_mismatches}
-    actual_gap_keys = set(
-        abnormal.loc[
-            abnormal["minute_status"].astype(str).eq("MISSING_MINUTE_DATA"),
-            "target_key",
-        ].astype(str)
-    )
-    actual_mismatch_keys = set(
-        abnormal.loc[
-            abnormal["minute_status"].astype(str).eq(
-                "MISMATCH_DAILY_TOUCH_NOT_CONFIRMED"
-            ),
-            "target_key",
-        ].astype(str)
-    )
-    if actual_gap_keys != gap_keys:
-        failures.append("VENDOR_GAP_KEYS_MISMATCH")
-    if actual_mismatch_keys != mismatch_keys:
-        failures.append("PRICE_MISMATCH_KEYS_MISMATCH")
-    path_complete = (
-        abnormal["path_complete"].fillna("").astype(str).str.lower().isin(
-            {"true", "1", "yes"}
-        )
-    )
-    if path_complete.any():
-        failures.append("ABNORMAL_TARGET_PATH_NOT_FAIL_CLOSED")
-    if not pd.to_numeric(abnormal["event_count"], errors="coerce").fillna(-1).eq(0).all():
-        failures.append("ABNORMAL_TARGET_EVENT_COUNT_NOT_ZERO")
-    if not abnormal["execution_status"].fillna("").astype(str).eq("NO_PATH_SIGNAL").all():
-        failures.append("ABNORMAL_TARGET_EXECUTION_NOT_NO_PATH_SIGNAL")
-
-    events = event_source.copy()
-    events["trade_date"] = events["trade_date"].map(normalize_date)
-    events["ts_code"] = events["ts_code"].astype(str)
-    events["target_key"] = events["trade_date"] + "|" + events["ts_code"]
-    if "event_id" not in events.columns or events["event_id"].duplicated().any():
-        failures.append("D_EVENT_ID_MISSING_OR_DUPLICATE")
-    if set(events["target_key"].astype(str)) - set(
-        targets.loc[targets["minute_status"].astype(str).eq(ready_status), "target_key"]
-        .astype(str)
-    ):
-        failures.append("D_EVENT_NOT_TRACEABLE_TO_READY_TARGET")
-    if set(events["target_key"].astype(str)) & abnormal_keys:
-        failures.append("D_ABNORMAL_TARGET_LEAKED_INTO_EVENT_SOURCE")
-
-    missing_summary = json.loads(
-        paths["d_missing_year_summary"].read_text(encoding="utf-8")
-    )
-    recent_summary = json.loads(paths["d_recent_summary"].read_text(encoding="utf-8"))
-    merge_summary = json.loads(paths["d_merge_summary"].read_text(encoding="utf-8"))
-    expected_ledger_counts = (
-        int(missing_summary["mother_pool"]["first_board_touch_count"]),
-        int(recent_summary["mother_pool"]["first_board_touch_count"]),
-    )
-    actual_ledger_counts = (
-        ledger_counts["d_missing_year_target_ledger"],
-        ledger_counts["d_recent_target_ledger"],
-    )
-    if actual_ledger_counts != expected_ledger_counts:
-        failures.append("D_LEDGER_COUNT_DIFFERS_FROM_FROZEN_SUMMARY")
-    if int(merge_summary.get("event_count", -1)) != len(events):
-        failures.append("D_EVENT_COUNT_DIFFERS_FROM_MERGE_SUMMARY")
-    if str(merge_summary.get("output_sha256", "")) != sha256_path(paths["d_event_source"]):
-        failures.append("D_EVENT_SHA_DIFFERS_FROM_MERGE_SUMMARY")
-
-    result = {
-        "passed": not failures,
-        "reason": "OK" if not failures else "D_TARGET_DENOMINATOR_AUDIT_FAILED",
-        "failures": failures,
-        "target_count": int(len(targets)),
-        "target_trade_day_count": int(targets["trade_date"].nunique()),
-        "required_trade_day_count": int(len(expected_dates)),
-        "ready_path_target_count": int(
-            targets["minute_status"].astype(str).eq(ready_status).sum()
-        ),
-        "registered_vendor_gap_count": int(len(gap_keys)),
-        "registered_price_mismatch_count": int(len(mismatch_keys)),
-        "fail_closed_abnormal_count": int(len(abnormal)),
-        "event_count": int(len(events)),
-        "event_trade_day_count": int(events["trade_date"].nunique()),
-        "known_abnormal_keys": sorted(registered_keys),
-        "source_sha256": {
-            name: sha256_path(paths[name]) for name in required_path_names
-        },
-    }
-    result["source_sha256"]["d_event_source"] = sha256_path(paths["d_event_source"])
-    result["source_sha256"]["trade_calendar"] = sha256_path(paths["trade_calendar"])
-    result["known_abnormal_keys_sha256"] = hashlib.sha256(
-        json.dumps(
-            result["known_abnormal_keys"],
-            ensure_ascii=False,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    ).hexdigest()
-    contract_failures: list[str] = []
-    if not frozen_contract:
-        contract_failures.append("MISSING_FROZEN_D_QUALITY_CONTRACT")
-    else:
-        for key in (
-            "target_count",
-            "target_trade_day_count",
-            "ready_path_target_count",
-            "registered_vendor_gap_count",
-            "registered_price_mismatch_count",
-            "fail_closed_abnormal_count",
-            "event_count",
-            "event_trade_day_count",
-            "known_abnormal_keys_sha256",
-        ):
-            if result.get(key) != frozen_contract.get(key):
-                contract_failures.append(f"D_QUALITY_CONTRACT_{key}")
-        for name, expected_sha in frozen_contract.get("source_sha256", {}).items():
-            if result["source_sha256"].get(name) != str(expected_sha):
-                contract_failures.append(f"D_QUALITY_CONTRACT_SHA256_{name}")
-    if contract_failures:
-        result["failures"].extend(contract_failures)
-        result["passed"] = False
-        result["reason"] = "D_FROZEN_QUALITY_CONTRACT_FAILED"
-    result["frozen_contract_present"] = bool(frozen_contract)
-    result["frozen_contract_passed"] = not contract_failures
-    return result
 
 
 def build_readiness(config: dict[str, Any], as_of: str) -> dict[str, Any]:
@@ -381,33 +163,12 @@ def build_readiness(config: dict[str, Any], as_of: str) -> dict[str, Any]:
         required_start=previous_signal_date,
         required_end=windows.main.end,
     )
-    d_events = pd.read_csv(
-        paths["d_event_source"],
-        dtype={"trade_date": str, "ts_code": str},
-        low_memory=False,
-    )
-    d_coverage = coverage_audit(
-        d_events,
-        date_column="trade_date",
-        required_start=windows.main.start,
-        required_end=windows.main.end,
-    )
-    d_denominator_audit = audit_d_target_denominator(
-        paths=paths,
-        calendar=calendar,
-        event_source=d_events,
-        required_start=windows.main.start,
-        required_end=windows.main.end,
-        frozen_contract=config.get("d_quality_contracts", {}).get(as_of),
-    )
 
     gates = {
         "strict_asof_source": bool(strict_audit.get("passed")),
         "strict_daily_three_year_coverage": bool(daily_coverage.get("passed")),
         "strict_feature_three_year_coverage": bool(feature_coverage.get("passed")),
         "market_sentiment_three_year_coverage": bool(sentiment_coverage.get("passed")),
-        "d_minute_event_three_year_coverage": bool(d_coverage.get("passed")),
-        "d_target_denominator_fail_closed": bool(d_denominator_audit.get("passed")),
         "action_date_calendar_nonempty": bool(action_dates),
     }
     blocking = [name for name, passed in gates.items() if not passed]
@@ -429,8 +190,6 @@ def build_readiness(config: dict[str, Any], as_of: str) -> dict[str, Any]:
             "strict_daily": daily_coverage,
             "strict_feature_pool": feature_coverage,
             "market_sentiment": sentiment_coverage,
-            "d_minute_events": d_coverage,
-            "d_target_denominator": d_denominator_audit,
         },
         "input_fingerprints": {
             name: {"path": str(path.relative_to(ROOT)), "sha256": sha256_path(path)}
@@ -441,9 +200,9 @@ def build_readiness(config: dict[str, Any], as_of: str) -> dict[str, Any]:
         "optimization_started": not blocking,
         "status": "READY_FOR_THREE_YEAR_OPTIMIZATION" if not blocking else "BLOCKED_BY_DATA_READINESS",
         "next_action": (
-            "逐腿冻结其他三腿并开始候选搜索"
+            "逐腿冻结其他两腿并开始候选搜索"
             if not blocking
-            else "先补齐阻断门禁的数据；禁止用日线代理冒充D分钟回封事件"
+            else "先补齐阻断门禁的数据"
         ),
     }
 
@@ -471,21 +230,9 @@ def write_artifact_manifest(
         ROOT / "config/config.json",
         ROOT / "config/strategy_config.json",
         ROOT / "config/strategy_e_r1_scenarios.json",
-        ROOT / "config/strategy_d_factor_release.json",
-        ROOT / "config/research/strategy_d_intraday_collection.json",
-        ROOT / "config/research/strategy_d_intraday_known_data_gaps.json",
         ROOT / "research/optimize_acde_rolling_three_year.py",
         ROOT / "research/build_ac_daily_candidates.py",
-        ROOT / "research/build_strategy_d_intraday_event_ledger.py",
-        ROOT / "research/build_strategy_d_reseal_events_window.py",
         ROOT / "research/certify_current_executable_portfolio.py",
-        ROOT / "research/collect_strategy_d_intraday_tushare_1m.py",
-        ROOT / "research/collect_strategy_d_stk_limit_history.py",
-        ROOT / "research/merge_strategy_d_reseal_event_windows.py",
-        ROOT / "research/research_strategy_d_explosion_features.py",
-        ROOT / "research/research_strategy_d_full_window_features_and_gates.py",
-        ROOT / "research/research_strategy_d_reseal_combinations.py",
-        ROOT / "research/research_strategy_d_six_schools.py",
         ROOT / "scripts/run_paper_ab_filtered_daily_ops.py",
         ROOT / "research/run_paper_ab_filtered_observation_window.py",
         ROOT / "research/validate_other_live_strategies_strict.py",
@@ -497,15 +244,11 @@ def write_artifact_manifest(
         ROOT / "src/mechanical_compound.py",
         ROOT / "src/paper_candidate_generator.py",
         ROOT / "src/secret_config.py",
-        ROOT / "src/strategy_d_factor_rules.py",
-        ROOT / "src/strategy_d_intraday_ledger.py",
-        ROOT / "src/strategy_d_spec.py",
         ROOT / "src/strategy_e.py",
         ROOT / "src/strict_asof.py",
         ROOT / "src/trading_fees.py",
         ROOT / "src/utils/config.py",
         ROOT / "tests/test_acde_rolling_framework.py",
-        ROOT / "tests/test_strategy_d_stk_limit_history.py",
         ROOT / "tests/test_strict_action_date_replay.py",
     ]
     # Python的间接导入链会随业务模块演进；在显式的数据生成链之外，
@@ -855,7 +598,7 @@ def selected_plan_change_ledger(
             continue
         merged.insert(0, "strategy_leg", leg)
         merged["change_type"] = merged["_merge"].map(
-            {"left_only": "REMOVED", "right_only": "ADDED", "both": "REPLACED"}
+            {"left_only": "REMOVED", "right_only": "ADDED", "both": "REPLACE"}
         ).astype(str)
         ledgers.append(merged.drop(columns="_merge"))
     if not ledgers:
@@ -948,40 +691,25 @@ def run_three_year_optimization(
         signal_dates=all_signal_dates,
         allowed_signal_dates=allowed_signals,
     )
-    d_events = pd.read_csv(
-        paths["d_event_source"],
-        dtype={"trade_date": str, "ts_code": str},
-        low_memory=False,
-    )
-    d_events["trade_date"] = d_events["trade_date"].astype(str).str.replace(
-        r"\.0$", "", regex=True
-    )
-    if d_events["event_id"].duplicated().any():
-        raise RuntimeError("D三年事件账本event_id重复")
-    d_events = d_events[d_events["trade_date"].between(windows.main.start, windows.main.end)].copy()
-
     base_config = load_json_config(STRATEGY_CONFIG)
     system_config = load_json_config(ROOT / "config/config.json")
     analysis_config = system_config["analysis"]
     certification_config = system_config["portfolio_certification"]
     e_spec = load_e_spec(ROOT)
-    d_release = load_factor_release(D_RELEASE_CONFIG)
     baseline_a, candidates_a = a_variants(base_config)
     baseline_c, candidates_c = c_variants(base_config)
     baseline_e, candidates_e = e_variants(e_spec)
-    baseline_d, candidates_d = d_variants(d_release)
     baselines = {
         item.strategy_leg: item
-        for item in (baseline_a, baseline_c, baseline_e, baseline_d)
+        for item in (baseline_a, baseline_c, baseline_e)
     }
     candidate_definitions = {
         "A": candidates_a,
         "C": candidates_c,
         "E": candidates_e,
-        "D": candidates_d,
     }
     catalog = variant_catalog_payload(
-        [*baselines.values(), *candidates_a, *candidates_c, *candidates_e, *candidates_d]
+        [*baselines.values(), *candidates_a, *candidates_c, *candidates_e]
     )
     (output_dir / "variant_catalog.json").write_text(
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -996,8 +724,6 @@ def run_three_year_optimization(
         baseline_frames[leg] = build_variant_plan(
             baselines[leg],
             signal_pool=signal_pool,
-            d_events=d_events,
-            allowed_action_dates=allowed_actions,
             cutoff=windows.main.end,
             outcome_cache=outcome_cache,
         )
@@ -1007,8 +733,6 @@ def run_three_year_optimization(
             frame = build_variant_plan(
                 variant,
                 signal_pool=signal_pool,
-                d_events=d_events,
-                allowed_action_dates=allowed_actions,
                 cutoff=windows.main.end,
                 outcome_cache=outcome_cache,
             )
@@ -1029,7 +753,7 @@ def run_three_year_optimization(
     )
 
     # 每条腿都必须相对同一个不可变正式基线做“一次只替换一腿”评估。
-    # 不能把前一条研究胜者串行写进后一条腿的基线，否则E/D等候选的组合门禁
+    # 不能把前一条研究胜者串行写进后一条腿的基线，否则E等候选的组合门禁
     # 会依赖尚未正式发布的C/A候选。
     current_legs = {leg: frame.copy() for leg, frame in baseline_frames.items()}
     selected_frames: dict[str, pd.DataFrame] = {}
@@ -1279,9 +1003,8 @@ def run_three_year_optimization(
         "三年主窗口与两年确认窗口重叠，两年确认不是独立样本外。",
         "两年确认只否决三年主窗选出的唯一第一名；否决后不得改选三年第二名。",
         "最近半年只在唯一胜者选出后执行失效否决，不参与排名，也不改选第二名。",
-        "D一分钟OHLCV没有历史买一队列深度；始终封板的未知队列按未成交处理。",
         (
-            "当前实盘基准没有四腿共用的涨停数硬门禁；"
+            "当前实盘基准没有三腿共用的涨停数硬门禁；"
             "完整冰点/修复/混沌/主升/高潮/退潮风格路由尚未形成可发布规则。"
         ),
         (
@@ -1308,17 +1031,6 @@ def run_three_year_optimization(
             ),
         )
 
-    d_style_stress_ids = {
-        "D_STRONG_BREAK_LT75_ACTIVE_GE20",
-        "D_STRONG_BREAK_LT75_TOUCH_GE40",
-    }
-    d_style_stress_diagnostics = [
-        compact_candidate_summary(row)
-        for row in evaluation_rows
-        if row.get("evaluation_status") == "EVALUATED"
-        and str(row.get("variant_id")) in d_style_stress_ids
-    ]
-
     result = {
         "schema_version": 1,
         "mode": "research_only",
@@ -1326,9 +1038,6 @@ def run_three_year_optimization(
         "priority": list(FIXED_PRIORITY),
         "windows": windows.to_dict(),
         "readiness_sha256": sha256_path(output_dir / "readiness.json"),
-        "readiness_d_target_denominator": readiness["data_audits"][
-            "d_target_denominator"
-        ],
         "market_controller": {
             **controller,
             "action_day_count": len(action_dates),
@@ -1341,7 +1050,6 @@ def run_three_year_optimization(
         },
         "candidate_space_version": config["candidate_space"]["version"],
         "candidate_space": copy.deepcopy(config["candidate_space"]),
-        "d_style_stress_diagnostics": d_style_stress_diagnostics,
         "decisions": decisions,
         "selected_bundle_gate": bundle_gate,
         "formal_update_recommendation": {
@@ -1422,13 +1130,10 @@ def run_three_year_optimization(
             "transfer_fee_rate_each_side": float(analysis_config.get("transfer_fee_rate", 0.00001)),
             "stamp_tax_schedule_sell_side": analysis_config.get("stamp_tax_schedule", []),
             "minimum_commission_modeled": False,
-            "d_fill_stress_multiplier": 0.80,
             "limit_up_open_buy_rejected": True,
             "limit_down_close_sell_delayed": True,
-            "d_unknown_queue_fill": "FAIL_CLOSED_NOT_FILLED",
             "note": (
-                "A/C/E按买卖各0.1%固定滑点并扣日期化费用；D按涨停价买、"
-                "卖出价0.1%滑点、日期化费用及80%成交压力。未建模5元最低佣金，"
+                "A/C/E按买卖各0.1%固定滑点并扣日期化费用。未建模5元最低佣金，"
                 "因此本结果不适合直接外推到很小单笔资金。"
             ),
         },
@@ -1457,7 +1162,7 @@ def metric_table_row(label: str, metric: dict[str, Any]) -> str:
 
 def render_optimization_report(payload: dict[str, Any]) -> str:
     lines = [
-        "# A>C>E>D 三年滚动优化研究结果",
+        "# A>C>E 三年滚动优化研究结果",
         "",
         "> 本报告为研究结果，未修改正式策略、发布冻结或实盘BUY出口。",
         "",
@@ -1563,42 +1268,6 @@ def render_optimization_report(payload: dict[str, Any]) -> str:
                 f"{item['recent_portfolio_equity_multiple']:.4f} "
                 f"({item['recent_portfolio_trade_count']}笔) | "
                 f"{gate_result} |"
-            )
-    d_style_stress = payload.get("d_style_stress_diagnostics", [])
-    if d_style_stress:
-        lines.extend(
-            [
-                "",
-                "## D强势环境纯度压力测试",
-                "",
-                "> 下表把炸板质量过滤再叠加盘中强势广度；仅用于检查D风格纯度，不参与改选第二名。",
-                "",
-                "| 候选 | 三年D | 三年组合 | 两年D | 两年组合 | 结论 |",
-                "| --- | ---: | ---: | ---: | ---: | --- |",
-            ]
-        )
-        baseline_d = payload["baseline"]["standalone"]["D"]
-        baseline_portfolio = payload["baseline"]["portfolio"]
-        for item in d_style_stress:
-            conclusion = (
-                "通过"
-                if item["replacement_gate_passed"]
-                else "未通过：" + (
-                    item["main_gate_reasons"]
-                    or item["recent_confirmation_reasons"]
-                    or item["failure_flags"]
-                )
-            )
-            lines.append(
-                f"| {item['variant_id']} | "
-                f"{baseline_d['main']['equity_multiple']:.4f}→"
-                f"{item['main_standalone_equity_multiple']:.4f} | "
-                f"{baseline_portfolio['main']['equity_multiple']:.4f}→"
-                f"{item['main_portfolio_equity_multiple']:.4f} | "
-                f"{baseline_d['recent']['equity_multiple']:.4f}→"
-                f"{item['recent_standalone_equity_multiple']:.4f} | "
-                f"{baseline_portfolio['recent']['equity_multiple']:.4f}→"
-                f"{item['recent_portfolio_equity_multiple']:.4f} | {conclusion} |"
             )
     lines.extend(
         [
@@ -1726,7 +1395,7 @@ def render_report(payload: dict[str, Any]) -> str:
     windows = payload["windows"]
     audits = payload["data_audits"]
     lines = [
-        "# A>C>E>D 三窗口滚动优化准备报告",
+        "# A>C>E 三窗口滚动优化准备报告",
         "",
         f"- 状态：{payload['status']}",
         f"- 固定腿序：{' > '.join(payload['priority'])}",
@@ -1755,17 +1424,6 @@ def render_report(payload: dict[str, Any]) -> str:
             f"{audits['market_sentiment'].get('available_start', '')}～{audits['market_sentiment'].get('available_end', '')} | "
             f"{audits['market_sentiment'].get('required_start', '')}～{audits['market_sentiment'].get('required_end', '')} |"
         ),
-        (
-            f"| D一分钟回封事件 | {'通过' if payload['readiness_gates']['d_minute_event_three_year_coverage'] else '失败'} | "
-            f"{audits['d_minute_events'].get('available_start', '')}～{audits['d_minute_events'].get('available_end', '')} | "
-            f"{audits['d_minute_events'].get('required_start', '')}～{audits['d_minute_events'].get('required_end', '')} |"
-        ),
-        (
-            f"| D母池分母与异常fail-closed | {'通过' if payload['readiness_gates']['d_target_denominator_fail_closed'] else '失败'} | "
-            f"{audits['d_target_denominator'].get('target_count', 0)}个目标 / "
-            f"{audits['d_target_denominator'].get('fail_closed_abnormal_count', 0)}个异常 | "
-            f"{audits['d_target_denominator'].get('required_trade_day_count', 0)}个交易日 |"
-        ),
         "",
     ]
     if payload["blocking_gates"]:
@@ -1774,8 +1432,7 @@ def render_report(payload: dict[str, Any]) -> str:
                 "## 当前阻断",
                 "",
                 "- " + "；".join(payload["blocking_gates"]),
-                "- D缺失段不能用收盘日线近似替代，否则会改变回封时间、炸板深度和盘中市场状态口径。",
-                "- 数据补齐前保持A/C/E/D当前正式参数不变。",
+                "- 数据补齐前保持A/C/E当前正式参数不变。",
                 "",
             ]
         )
@@ -1783,7 +1440,7 @@ def render_report(payload: dict[str, Any]) -> str:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="ACDE滚动研究兼容入口；schema_version=2自动执行月度流程")
+    parser = argparse.ArgumentParser(description="ACE滚动研究兼容入口；schema_version=2自动执行月度流程")
     parser.add_argument("--as-of", default=None, help="月度自然月末或历史节点，格式YYYYMMDD")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--output-dir", type=Path, default=None)

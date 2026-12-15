@@ -18,7 +18,7 @@ from qmt_inner.protocol import SUBMIT_EXPIRED_MESSAGE, link_down_status
 from src.market_rules import order_submit_deadline
 
 from src.config_check import new_entry_block_reason
-from src.portfolio_ace_m import REMARK_LEG_MATCH_ORDER, fund_family
+from src.portfolio_ace_m import ALL_LEGS, REMARK_LEG_MATCH_ORDER, fund_family
 from src.broker_adapter import (
     AccountSnapshot,
     BrokerAdapter,
@@ -532,6 +532,16 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             raise RuntimeError(
                 f"统一交易意图缺少strategy_leg:{request.ts_code} {request.remark}"
             )
+        # 旧计划、旧缓存和委托备注只能用于对账及退出，不能恢复已退役策略的开仓权。
+        if request.side.strip().upper() == "BUY":
+            # 旧接力请求会把接收资金的 A/C/E 填在 strategy_leg，须同时核对来源。
+            retired = str(request.strategy_name or "").strip().upper() in {"STRATEGY_D", "A_SYSTEM_D_RELAY_PAIR"}
+            retired = retired or any(
+                str(value or "").strip().upper().startswith(("D_FIRST_BOARD", "D接力买-"))
+                for value in (source_key, request.remark)
+            )
+            if strategy_leg not in ALL_LEGS or retired:
+                raise RuntimeError(f"非在用策略，拒绝新买入:{strategy_leg} {request.ts_code}")
         if not source_key:
             raise RuntimeError(
                 f"统一交易意图缺少source_key:{request.ts_code} {request.remark}"
@@ -919,7 +929,7 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         )
 
     def _reject_for_active_buy(self, request: OrderRequest, spec: TradeIntentSpec, intent_id: str) -> OrderResult | None:
-        # 同一资金族（ACE=A/C/E/D，M，新框架再加 L）同一时间只许一笔未终态买入意图。各族资金分开、按规则各自定仓，
+        # 同一资金族（ACE=A/C/E，M，新框架再加 L）同一时间只许一笔未终态买入意图。各族资金分开、按规则各自定仓，
         # 回测里同一天各自在开盘买入（2026-11-12 ACE+M；2026-11-26 ACE+M+L），所以一族的买单不挡另一族
         # （2026-11-18：M 09:20竞价单挡住了E 09:24竞价单和09:30第一片POV）。
         conflicts = [

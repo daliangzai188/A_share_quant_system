@@ -1,5 +1,5 @@
 """定时任务（跨模块编排）：08:50推送、09:00计划、09:20预挂、09:26同步、09:30开盘、14:40撤买单、
-盘中重启补启动D。
+盘中重启恢复开仓任务。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
 """
@@ -11,13 +11,10 @@ from typing import Any
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
-from src.strategy_d_factor_rules import release_uses_factor_union
-from src.strategy_d_spec import intraday_history_is_complete
 from src.daemon.common import (
     PROJECT_ROOT,
     _entry_amount_text,
     _floor_buy_quantity_by_amount,
-    _fmt_wan,
     _notify,
     _track_execution,
     is_trade_day,
@@ -26,19 +23,14 @@ from src.daemon.common import (
 )
 from src.daemon.state import (
     _append_pending_buys,
-    _d_relay_pair_active_today,
-    _d_relay_pair_load_state,
-    _d_relay_pair_save_state,
     _pov_active_today,
     load_pending_buys,
 )
 from src.daemon.plans import (
     _a_allocation,
     _combined_open_action_for_current_mode,
-    _d_blocking_buy_actions,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
-    d_intraday_monitor_gate,
     has_combined_action,
     has_open_local_position,
     has_position_bought_today,
@@ -73,15 +65,6 @@ from src.daemon.buy import (
 )
 from src.daemon.buy_l import _reserve_ace_auction_for_l
 from src.daemon.close import check_and_close_positions
-from src.daemon.strategy_d import (
-    _d_relay_block,
-    _d_relay_reconcile_pending_sell,
-    _start_d_relay_pair_worker,
-    _strategy_d_checkpoint_recovery_check,
-    _strategy_d_monitor_running,
-    _strategy_d_release_signal_clock,
-    job_strategy_d,
-)
 from src.daemon.reports import (
     OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
     _retry_morning_plan_notification_if_needed,
@@ -90,13 +73,23 @@ from src.daemon.reports import (
 )
 
 
+def job_premarket_sell() -> None:
+    """09:23 重查逾期持仓，防止09:20平仓检查被延迟。"""
+    if now_beijing().time() < datetime.time(9, 23):
+        logger().warning("09:23平仓检查提前唤醒，本轮跳过。")
+        return
+    try:
+        check_and_close_positions()
+    except Exception as exc:
+        logger().error("09:23 平仓检查异常：%s", exc)
+
+
 def job_premarket_position_sync() -> None:
     """09:26 集合竞价成交确认：确认09:20买单 + 同步09:23平仓成交。
 
     9:25集合竞价撮合完成后，券商委托/持仓会更新：
     1. 先确认09:20预挂买单，成交则立刻记录本地持仓；未成交但仍排队则不撤单。
-    2. D接力卖单按QMT真实成交股数/均价回写部分持仓与可买资金，不用“代码消失”猜测；
-    3. 其他本地持仓统一按“连续3次完整快照缺少对应code”同步；接力候选由09:30专用成对POV接管。
+    2. 本地持仓统一按“连续3次完整快照缺少对应code”同步。
     """
     logger().info("===== 盘前持仓同步（09:26）=====")
 
@@ -113,34 +106,6 @@ def job_premarket_position_sync() -> None:
         logger().error("09:26 盘前买单成交确认异常：%s —— 请手动核对！", e)
 
     broker_cfg = config.get("broker", {})
-    try:
-        relay_state = _d_relay_pair_load_state()
-        if relay_state and str(relay_state.get("status", "")).upper() in {
-            "PREPARED", "AUCTION_SUBMITTED", "ACTIVE", "BUY_CREDIT_PENDING"
-        }:
-            if not _d_relay_reconcile_pending_sell(
-                relay_state, broker_cfg, cancel_nonterminal=True
-            ):
-                logger().error("09:26 D接力竞价卖单未安全收口，暂停后续卖出及接力买入，直到卖单核实。")
-            elif str(relay_state.get("status", "")).upper() != "BLOCKED":
-                relay_state["status"] = "ACTIVE"
-                _d_relay_pair_save_state(relay_state)
-                logger().info(
-                    "✅ [D接力09:26] 竞价确认完成：D已卖%d股、释放%s，剩余%d股；"
-                    "09:30后按确认资金成对POV。",
-                    int(relay_state.get("confirmed_sell_qty", 0) or 0),
-                    _fmt_wan(float(relay_state.get("confirmed_sell_amount", 0.0) or 0.0)),
-                    int(relay_state.get("d", {}).get("remaining_shares", 0) or 0),
-                )
-    except Exception as exc:
-        logger().exception("09:26 D接力竞价确认异常：%s", exc)
-        try:
-            relay_state = _d_relay_pair_load_state()
-            if relay_state:
-                _d_relay_block(relay_state, f"09:26竞价确认异常:{exc}")
-        except Exception:
-            pass  # 可以忽略：上面已记录完整异常；D接力2026-08-07起已关闭，标记阻断失败不影响后续流程
-
     try:
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
@@ -179,7 +144,7 @@ def job_premarket_position_sync() -> None:
 def job_preopen_plan() -> None:
     """09:00 提前生成组合状态机计划。
 
-    A/C/E 的盘前开仓信息都来自上个交易日收盘后已有数据，D策略除外。
+    A/C/E 的盘前开仓信息都来自上个交易日收盘后已有数据。
     因此开仓计划不需要等到09:20才计算；09:00先生成，09:20复核后可以直接挂单。
     """
     logger().info("===== 盘前计划生成（09:00）=====")
@@ -534,10 +499,6 @@ def job_premarket_buy() -> None:
         logger().info("09:20 今日无开仓计划，跳过集合竞价买入预挂。")
         return
 
-    if has_combined_action(decisions, "PLAN_SELL_D_FIRST"):
-        logger().info("09:20 组合状态机要求先卖D，跳过集合竞价买入预挂。")
-        return
-
     config     = load_json_config(PROJECT_ROOT / "config" / "config.json")
     qmt_enabled = bool(config.get("broker_adapter_enabled")) and bool(config.get("qmt_enabled"))
     if not qmt_enabled:
@@ -676,36 +637,21 @@ def job_morning() -> None:
 
     combined = load_combined_decisions()
     decisions = combined[0] if combined is not None else None
-    combined_orders_path = combined[1] if combined is not None else None
     if decisions is None:
-        logger().error("组合状态机决策生成失败，早盘不启动D，也不执行A/C买入预览。")
+        logger().error("组合状态机决策生成失败，早盘不执行A/C买入预览。")
         return
 
-    # ② D 待卖持仓最高优先级。09:20只播报，等待09:23集合竞价平仓入口执行。
-    if has_combined_action(decisions, "PLAN_SELL_D_FIRST"):
-        logger().info("组合状态机要求先卖D；等待09:23集合竞价平仓，不在09:20非交易时段提交委托。")
-        return
-
-    # ③ A/C 买入信号 —— 本方法先完成09:20复核，调度器随后调用 job_premarket_buy 提交。
+    # ② A/C 买入信号 —— 本方法先完成09:20复核，调度器随后调用 job_premarket_buy 提交。
     if has_combined_action(decisions, "ALLOW_ABC_BUY_PREVIEW"):
         logger().info("组合状态机允许A/C买入；09:20复核完成后立即集合竞价预挂，09:30确认成交/必要时补单。")
     else:
         logger().info("组合状态机未允许A/C买入，跳过。")
 
-    # ④ E T+1 开仓 —— 09:20复核后启动延迟线程，09:24按竞价容量提交。
+    # ③ E T+1 开仓 —— 09:20复核后启动延迟线程，09:24按竞价容量提交。
     if has_combined_action(decisions, "ALLOW_E_BUY"):
         logger().info("组合状态机允许E开仓；09:20复核后启动09:24竞价容量买入，09:30确认成交/必要时补单。")
     else:
         logger().info("组合状态机未允许E开仓，跳过。")
-
-    # ⑤ 策略D监控 —— 与A/C/E全日互斥。只有“无持仓、无非D正式候选、
-    # 无非D开仓计划”三项同时成立，D才从09:30启动扫描、记录和开仓。
-    d_allowed, d_gate_reason = d_intraday_monitor_gate(decisions)
-    if d_allowed:
-        logger().info("D路径采集总门通过：%s", d_gate_reason)
-        job_strategy_d(decisions)
-    else:
-        logger().info("组合状态机未允许D盘中监控，跳过：%s", d_gate_reason)
 
     logger().info("===== 盘前任务完成 =====")
 
@@ -724,14 +670,6 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
         confirm_pending_premarket_buys()
     except Exception as e:
         logger().error("盘前买单成交确认异常：%s —— 请手动核对！", e)
-
-    if _d_relay_pair_active_today():
-        # D接力拥有独立的资金中性状态账：卖D确认一片后才买候选一片。
-        # 普通09:30补买和普通买入POV都必须让位，避免动用原有17.5%现金或重复建仓。
-        logger().warning("09:30 D接力成对POV接管本次开仓，普通开盘补买路径跳过。")
-        _start_d_relay_pair_worker()
-        logger().info("===== 开盘买入任务完成 =====")
-        return
 
     if _pov_active_today():
         # POV平滑段正在分片买入剩余仓位:补买路径必须让位,否则重复建仓。
@@ -753,7 +691,7 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
     if recovery_only:
         logger().warning(
             "开盘恢复确认已完成；当前已过普通开盘补买宽限，不新建A/C买单，"
-            "后续只允许既有E延迟规则或D盘中兜底重新判断。"
+            "后续只允许既有E延迟规则重新判断。"
         )
         logger().info("===== 开盘买入恢复任务完成 =====")
         return
@@ -765,44 +703,9 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
         logger().error("组合状态机决策生成失败，09:30不执行买入。")
         return
 
-    if has_combined_action(decisions, "PLAN_SELL_D_FIRST"):
-        logger().info("组合状态机要求先卖D，09:30不执行新的买入。")
-        return
-
     # 与09:20共用同一个动作解析器，避免新增策略腿后两个入口名单漂移：
-    # 当前正式腿序为 A > C > E > D，一个组合计划只执行最高优先动作一次。
+    # 当前正式腿序为 A > C > E，一个组合计划只执行最高优先动作一次。
     open_action = _combined_open_action_for_current_mode(decisions)
-
-    # 正常路径在09:20已启动D线程；这里处理09:20任务遗漏或daemon盘中恢复。
-    # 仍须重新通过“空仓+无其他腿候选/计划”总门。若已经错过09:30，监控器
-    # 优先恢复原子检查点；检查点不可用时再严格回补QMT 09:30至当前1m路径。
-    d_allowed, d_gate_reason = d_intraday_monitor_gate(decisions)
-    if d_allowed:
-        current = now_beijing()
-        current_hhmm = current.hour * 100 + current.minute
-        checkpoint_check = _strategy_d_checkpoint_recovery_check(current)
-        if intraday_history_is_complete(current_hhmm):
-            recovery_text = "从连续竞价起点启动"
-        elif checkpoint_check.ok:
-            recovery_text = f"从严格校验通过的原子路径恢复({checkpoint_check.reason})"
-        else:
-            recovery_text = (
-                f"检查点不可恢复({checkpoint_check.reason})，"
-                "启动后由监控器回补并逐根认证QMT 09:30至当前1m路径"
-            )
-        logger().info(
-            "09:30开盘复核：D路径采集总门通过（%s），确认D监控%s；"
-            "回补认证完成前禁止BUY。",
-            d_gate_reason,
-            recovery_text,
-        )
-        job_strategy_d(decisions)
-    elif (
-        has_combined_action(decisions, "ALLOW_D_INTRADAY_MONITOR")
-        or bool(_d_blocking_buy_actions(decisions))
-        or has_combined_action(decisions, "BLOCK_D_INTRADAY_MONITOR")
-    ):
-        logger().error("09:30 D启动总门未通过：%s", d_gate_reason)
 
     if open_action:
         buy_gate_ok, buy_gate_reason = _new_buy_execution_gate()
@@ -838,10 +741,9 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
             accepted_buy = False
         elif now_beijing().time() >= OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF:
             # 调度器如果在09:35后才补跑09:30任务，不再从旧计划新建POV。
-            # 原候选虽不追买，但仍按全日互斥规则继续阻断D至当日结束。
             logger().warning(
                 "%s实际执行时已过普通候选09:35恢复宽限；不再新建买入POV，"
-                "不追买原候选；D今日保持关闭。",
+                "不追买原候选。",
                 action_label,
             )
         else:
@@ -861,7 +763,7 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
         )
 
     if not attempted_buy:
-        logger().info("09:30无A/C/E买入计划；D是否扫描已由空仓及全策略候选总门单独判定。")
+        logger().info("09:30无A/C/E买入计划。")
     elif not accepted_buy and not has_position_bought_today("ACE"):
         if open_action == "ALLOW_E_BUY":
             logger().warning(
@@ -870,23 +772,19 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
             _start_e_retry_thread(combined_orders_path, decisions)
         else:
             logger().warning(
-                "09:30 %s开仓未提交成功/未成交；不追补其他静态候选。"
-                "该候选仍按全日互斥规则阻断D，今日D不扫描也不开仓。",
+                "09:30 %s开仓未提交成功/未成交；不追补其他静态候选。",
                 open_action,
             )
 
     logger().info("===== 开盘买入任务完成 =====")
 
 
-def startup_catchup_strategy_d() -> None:
-    """盘中重启守护进程时，补启动错过 09:20 的 D 监控。
+def startup_catchup_opening_buy() -> None:
+    """盘中重启守护进程时，恢复竞价与开盘确认，按时限处理E延迟开仓。
 
     09:20-09:25 属于本系统的集合竞价预挂窗口，若守护进程在此时段重启，
     这里会先复核再补挂计划买单；09:25之后不再补挂集合竞价单，等09:30开盘流程处理；
-    只读取组合状态机；只有它明确证明今日无持仓、无非D候选/计划时才补启动D。
-    09:30后优先恢复同版本原子检查点；检查点不可用时由D监控从QMT回补并严格
-    认证09:30至当前的完整1m路径，认证完成前不允许BUY。
-    对于 E 开仓：若 9:30 后市场仍开盘（14:00 前），允许延迟重试（涨幅≤2%%）。
+    对于 E 开仓：若 9:30 后市场仍开盘（13:30 前），允许延迟重试（涨幅≤2%%）。
     """
     now = now_beijing()
     if not is_trade_day(now.date()):
@@ -915,38 +813,30 @@ def startup_catchup_strategy_d() -> None:
         and load_pending_buys()
     ):
         # 只恢复09:20已提交委托的成交/撤残单/POV归属，绝不因重启在9:35后
-        # 新建普通开盘买单。恢复后若确实零成交，再继续下方E/D兜底判断。
+        # 新建普通开盘买单。恢复后若确实零成交，再继续下方E延迟开仓判断。
         logger().warning("启动补检：发现09:20遗留待确认买单，先恢复真实成交与终态，不追补新普通买单。")
         job_opening_buy(recovery_only=True)
         if has_position_bought_today() or has_open_local_position() or _pov_active_today():
             return
     if not (datetime.time(9, 20) <= now.time() < datetime.time(14, 55)):
         return
-    if _d_relay_pair_active_today():
-        logger().info("启动补检：今日D接力成对POV仍在执行/待恢复，恢复专用线程并阻断其他开仓路径。")
-        if now.time() < datetime.time(10, 30):
-            _start_d_relay_pair_worker()
-        return
     if _pov_active_today():
-        logger().info("启动补检：今日实际成交额POV仍在执行/待恢复，不启动E延迟买入或D兜底，避免重复开仓。")
+        logger().info("启动补检：今日实际成交额POV仍在执行/待恢复，不启动E延迟买入，避免重复开仓。")
         _start_pov_worker()
         return
-    if _strategy_d_monitor_running():
-        logger().info("启动补检：D盘中兜底监控已在运行，无需重复启动。")
+    if now.time() >= datetime.time(13, 30):
         return
-    logger().info("启动补检(daemon重启触发)：现在处于D盘中兜底时段，读取今日组合状态机缓存，判断是否需要补启动D。")
+    logger().info("启动补检：读取今日组合状态机缓存，判断是否需要恢复E延迟开仓。")
     # 启动补检不是正式计划生成点，不能在非关键时段再重跑一次组合状态机。
-    # 09:00 会生成当天计划；09:20 复核后会直接读缓存挂单。这里若重新运行
-    # run_combined_live_plan.py，容易和启动候选播报/信号审计同时抢 CPU 与文件，
-    # 造成 180 秒超时，并拖慢 QMT 心跳。缓存不存在时保守跳过，等下一轮定时任务处理。
+    # 与启动候选播报/信号审计共用09:00缓存，仅在缓存缺失时尝试重建一次。
     combined = read_cached_combined_decisions()
     decisions = combined[0] if combined is not None else None
     combined_orders_path = combined[1] if combined is not None else None
     if decisions is None:
         # 整机宕机跨过09:00时不会存在今日缓存。此时已经错过A/C/M普通开盘
-        # 窗口，再等待“下一轮定时任务”实际要到14:40，D兜底也会整天丢失。
+        # 窗口，仅在E仍允许延迟开仓时恢复组合缓存。
         # 本地盘运行后组合生成不再依赖旧Z:共享盘；这里限一次同步重建，仅生成
-        # 计划，不追补过期买单，然后继续走既有E延迟/D兜底判断。
+        # 计划，不追补过期买单，然后继续走既有E延迟开仓判断。
         logger().warning(
             "启动补检：今日组合状态机缓存缺失/读取失败，限一次重建今日计划；"
             "不会追补已过期的普通开盘买单。"
@@ -955,7 +845,7 @@ def startup_catchup_strategy_d() -> None:
         decisions = combined[0] if combined is not None else None
         combined_orders_path = combined[1] if combined is not None else None
         if decisions is None:
-            logger().error("启动补检：今日组合状态机重建仍失败，无法安全判断E/D兜底。")
+            logger().error("启动补检：今日组合状态机重建仍失败，无法安全判断E延迟开仓。")
             _notify(
                 "buy_result",
                 "🛑 启动后无法恢复今日开仓状态机",
@@ -963,70 +853,15 @@ def startup_catchup_strategy_d() -> None:
                 level="critical",
             )
             return
-    if has_combined_action(decisions, "PLAN_SELL_D_FIRST"):
-        logger().info("启动补检：今日有D持仓待卖出(优先处理)，不再启动新的D买入监控。")
-        return
-    # E延迟开仓是原候选自己的恢复链，必须先于D互斥门处理；有E候选时D会被
-    # 正确关闭，但不能因此连E自己的重试也一起跳过。
     if (
         has_combined_action(decisions, "ALLOW_E_BUY")
         and now.time() < datetime.time(13, 30)
         and not _e_retry_running()
     ):
         logger().warning(
-            "启动补检：E候选仍在13:30延迟窗口内，恢复E重试；"
-            "按全日互斥规则D今日不启动、不扫描、不记录、不下单。"
+            "启动补检：E候选仍在13:30延迟窗口内，恢复E重试。"
         )
         _start_e_retry_thread(combined_orders_path, decisions)
-
-    d_tracking_allowed, d_tracking_reason = d_intraday_monitor_gate(decisions)
-    if not d_tracking_allowed:
-        logger().info("启动补检：D全活动总门未通过，跳过：%s", d_tracking_reason)
-        return
-
-    try:
-        d_release, d_signal_clock = _strategy_d_release_signal_clock()
-    except Exception as exc:
-        logger().error(
-            "启动补检：D正式发布时钟读取失败，按fail-closed不启动D：%s",
-            exc,
-        )
-        return
-    now_hhmm_value = now.hour * 100 + now.minute
-    if (
-        release_uses_factor_union(d_release)
-        and now_hhmm_value > d_signal_clock.last_signal_hhmm
-    ):
-        logger().warning(
-            "启动补检：D总门通过（%s），但release=%s的有效回封桶=%s、"
-            "最后信号分钟=%02d:%02d，当前已过窗口；不启动全市场扫描或QMT分钟线"
-            "回补，避免执行不可能产生正式候选的行情请求。",
-            d_tracking_reason,
-            str(d_release.get("release_id", "")),
-            ",".join(d_signal_clock.reseal_time_buckets) or "全时段",
-            d_signal_clock.last_signal_hhmm // 100,
-            d_signal_clock.last_signal_hhmm % 100,
-        )
-        return
-
-    d_history_complete = intraday_history_is_complete(now_hhmm_value)
-    d_checkpoint_check = _strategy_d_checkpoint_recovery_check(now)
-    if d_history_complete:
-        recovery_text = "进程仍处于09:30完整路径起点"
-    elif d_checkpoint_check.ok:
-        recovery_text = f"原子路径检查点预检通过({d_checkpoint_check.reason})"
-    else:
-        recovery_text = (
-            f"daemon于{now.strftime('%H:%M')}恢复且检查点不可恢复"
-            f"({d_checkpoint_check.reason})；将从QMT回补09:30至当前完整1m路径"
-        )
-    logger().warning(
-        "启动补检：D总门通过（%s）；%s。立即启动D监控，"
-        "回补逐分钟认证完成前禁止BUY，恢复前已错过的信号不追买。",
-        d_tracking_reason,
-        recovery_text,
-    )
-    job_strategy_d(decisions)
 
 
 def job_cancel_unfilled_buy_orders() -> None:
@@ -1034,7 +869,6 @@ def job_cancel_unfilled_buy_orders() -> None:
 
     ⚠️ 只撤买单（order_type==STOCK_BUY/23）。挂出去还没成交的平仓卖单一律不撤，
        无法确定方向的委托也跳过（宁可漏撤买单，也绝不误撤卖单导致持仓被动过夜）。
-    D策略买单由独立监控进程并行处理，此处兜底。
     """
     log = logger()
     log.info("===== 14:40 撤未成交买单（不动卖单）=====")

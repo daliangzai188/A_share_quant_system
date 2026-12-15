@@ -30,7 +30,7 @@ from research.research_strategy_c_new_branch_quality import (
     _template_contract_mask,
     build_candidate_config,
 )
-from research.research_strategy_c_sample_compound import sha256_path
+from research.research_strategy_c_sample_compound import frozen_ace_multiple, sha256_path
 from research.acde_monthly_research import (
     _context,
     _execution_kwargs,
@@ -91,7 +91,7 @@ def run(spec_path: Path) -> dict[str, Any]:
     ):
         raise ValueError("C新分支收益分布研究必须禁止自动落地")
     if tuple(spec["frozen_rules"]["priority"]) != FIXED_PRIORITY:
-        raise ValueError("C新分支收益分布研究必须固定A>C>E>D")
+        raise ValueError("C新分支收益分布研究必须固定A>C>E")
 
     factor_spec_path = ROOT / str(spec["factor_candidate_spec"])
     exit_spec_path = ROOT / str(spec["exit_candidate_spec"])
@@ -110,7 +110,6 @@ def run(spec_path: Path) -> dict[str, Any]:
         window=window,
         feature_path=paths["strict_feature_pool"],
         sentiment_path=paths["market_sentiment"],
-        d_event_path=paths["d_event_source"],
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=monthly_config["market_controller"][
             "minimum_limit_up_count"
@@ -130,6 +129,7 @@ def run(spec_path: Path) -> dict[str, Any]:
         )
         for leg, path in formal_paths.items()
     }
+    baseline_multiple = frozen_ace_multiple(formal_legs, context, window, execution)
     base_config = load_json_config(ROOT / "config/strategy_config.json")
     cache = StaticOutcomeCache()
     gates = spec["distribution_quality_gates"]
@@ -156,8 +156,6 @@ def run(spec_path: Path) -> dict[str, Any]:
         hold3_plan = build_variant_plan(
             definition,
             signal_pool=context["signal_pool"],
-            d_events=context["d_events"],
-            allowed_action_dates=context["allowed_actions"],
             cutoff=cutoff,
             outcome_cache=cache,
         )
@@ -229,7 +227,7 @@ def run(spec_path: Path) -> dict[str, Any]:
                 > float(gates["c_equity_multiple_strictly_above_formal"])
                 + tolerance,
                 "portfolio_compound": float(portfolio_metrics["equity_multiple"])
-                > float(gates["portfolio_equity_multiple_strictly_above_formal"])
+                > baseline_multiple
                 + tolerance,
             }
             reasons = [name for name, value in passed.items() if not value]
@@ -295,6 +293,7 @@ def run(spec_path: Path) -> dict[str, Any]:
             "candidate_templates": templates,
             "candidate_exit_offsets": exit_offsets,
             "candidate_declared_count": declared_count,
+            "baseline_ace_equity_multiple": baseline_multiple,
             "formal_plan_sha256": formal_hashes,
         },
     )
@@ -354,7 +353,7 @@ def run(spec_path: Path) -> dict[str, Any]:
             [
                 period_metrics(new_branch_detail, "NEW_BRANCH"),
                 period_metrics(c_detail, "NEW_C"),
-                period_metrics(portfolio_detail, "NEW_ACED"),
+                period_metrics(portfolio_detail, "NEW_ACE"),
             ],
             ignore_index=True,
         ).to_csv(output_root / "year_metrics.csv", index=False)
@@ -426,7 +425,7 @@ def run(spec_path: Path) -> dict[str, Any]:
         for rate in monthly_config["execution"]["stress_slippage_rates"]:
             for scenario, legs, priority in (
                 ("NEW_C", {"C": plan}, ("C",)),
-                ("NEW_ACED", selected_legs, FIXED_PRIORITY),
+                ("NEW_ACE", selected_legs, FIXED_PRIORITY),
             ):
                 detail = replay_action_date_cash_portfolio(
                     _stress_plans(legs, float(rate)),

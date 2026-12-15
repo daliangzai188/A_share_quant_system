@@ -94,7 +94,7 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(monthly_realized_pnl(completed, ["202607", "202608", "202609"]),
                          [("202607", 0.0, 0), ("202608", -38610.0, 2), ("202609", -3924.0, 1)])
 
-    def test_alignment_catches_missing_extra_stop_day_and_d_conflict(self) -> None:
+    def test_alignment_catches_missing_extra_stop_day_and_retired_leg(self) -> None:
         replay = pd.DataFrame([
             {"action_date": "20261012", "ts_code": "000001.SZ", "strategy_leg": "A", "position_opened": True},
             {"action_date": "20261013", "ts_code": "000002.SZ", "strategy_leg": "C", "position_opened": True},
@@ -115,7 +115,8 @@ class ConditionTests(unittest.TestCase):
             "alignment:missing:20261013:000002.SZ",
             "alignment:missing:20261015:000004.SZ",
             "alignment:extra:20261014:000003.SZ",
-            "alignment:d_conflict:20261015:300001.SZ",
+            "alignment:extra:20261015:300001.SZ",
+            "alignment:extra:20261016:300002.SZ",
             "alignment:stop_day:20261019:600001.SH",
         ])
 
@@ -278,7 +279,7 @@ class DailyCheckTests(unittest.TestCase):
                  "execution_status": "已平仓", "entry_vwap": 10.1, "benchmark_open": 10.0,
                  "exit_vwap": 10.9, "benchmark_close": 11.0, "total_slippage_bps": 150.0}
                 for i, day in enumerate(days)]
-        rows.append(dict(rows[0], strategy_leg="D", total_slippage_bps=900.0))  # D是盘中腿，不算
+        rows.append(dict(rows[0], strategy_leg="L", total_slippage_bps=900.0))  # L独立统计
         live = pd.DataFrame(rows)
         empty = pd.DataFrame(columns=["exit_date", "net_pnl"])
         with patch.object(self.module, "_live_trades", return_value=(live, empty)), \

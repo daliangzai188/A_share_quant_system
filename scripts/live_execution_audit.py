@@ -13,7 +13,6 @@ CSV(reports/live_execution_audit.csv)每次按全部已平仓持仓重算:bench_
 sell_bench_rule=止盈价/收盘价,exit_close=卖出日收盘价;本次缺行情算不出的保留上次的结果。
 新平仓才推送(同一笔交易的分片按股数合并成一行,写"比规则好/差x%";当天平仓但缺卖出价的也列出来),
 每周五推累计周报(对照重放模型预期:16万级约0.09%/笔,千万级约0.25%/笔)。
-D 腿口径不同(9:23竞价卖≈开盘价),暂不纳入,标注跳过。
 """
 from __future__ import annotations
 
@@ -30,6 +29,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.portfolio_ace_m import ALL_LEGS  # noqa: E402
 from src.market_rules import limit_up_price, price_limit_pct  # noqa: E402
 
 POSITIONS = PROJECT_ROOT / "data" / "processed" / "positions.json"
@@ -281,8 +281,8 @@ def main() -> None:
         if not oid:
             continue
         leg = str(p.get("strategy_leg", "")).upper()
-        if leg == "D":
-            continue  # D=9:23竞价卖开盘价口径,基准不同,暂不纳入
+        if leg not in ALL_LEGS:
+            continue  # 只统计当前策略
         if (float(p.get("sell_price", 0) or 0) <= 0 and str(p.get("sell_date", "")) == today
                 and float(p.get("buy_price", 0) or 0) > 0 and oid not in previous):
             key = (str(p.get("name", "") or p.get("ts_code", "")), leg)

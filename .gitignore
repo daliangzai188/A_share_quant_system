@@ -57,8 +57,6 @@ reports/live_trade/qmt_live_readiness.csv
 reports/live_trade/qmt_live_readiness.md
 # 交易状态查询会持续覆盖，且可能包含当前资金/持仓摘要，只保留在本机。
 reports/live_trade/trading_status_latest.json
-# D实时对齐认证随前向委托/成交持续变化，只保留本机，不作为冻结发布产物。
-reports/strategy_d/runtime_alignment_latest.json
 # QMT迁移现场验收记录含本机路径及当时的账户/持仓摘要，只保留本机审计。
 reports/qmt_inner_migration/
 
@@ -95,7 +93,6 @@ reports/runtime/
 # 干净克隆所需参考输入；不放行实盘账本。
 !reports/ac_daily_candidates/ac_daily_candidates.csv
 !reports/strategy_expansion/abcd_expansion_selected_e2_equity_curve.csv
-!reports/strategy_d/d_daily_candidates.csv
 !reports/strategy_e_samples/e_r1_daily_candidates_full.csv
 !reports/current_portfolio_alignment/strict_asof_portfolio_report.md
 
@@ -137,13 +134,7 @@ data/database/*
 !data/templates/
 !data/research/
 data/research/*
-# 研究参考名单（测试和历史回归要用）和2026-10-10历史补充研究的冻结证据（带校验码），都是小文件，不是行情
-!data/research/strategy_d_intraday/
-data/research/strategy_d_intraday/*
-!data/research/strategy_d_intraday/minute_target_manifest.csv
-!data/research/strategy_d_intraday/mother_pool.csv
-!data/research/strategy_d_intraday/mother_pool_full_window.csv
-!data/research/strategy_d_intraday/minute_target_manifest_full_window.csv
+# 2026-10-10历史补充研究的冻结证据（带校验码），都是小文件，不是行情
 !data/research/history_supplement_20261010/
 
 # vmtools：编译产物和截图不进 git（2026-11-22）

@@ -43,10 +43,9 @@ from src.trading_fees import account_return_after_fees
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 
 
-LEGS = ("D", "A", "E", "C")
-DAILY_PRIORITY = ("A", "E", "C")
+LEGS = ("A", "C", "E")
+DAILY_PRIORITY = LEGS
 BASELINE_VARIANT = {
-    "D": "D_CURRENT_BASELINE",
     "A": "A_CURRENT_BASELINE",
     "E": "E_CURRENT_BASELINE",
     "C": "C_CURRENT_BASELINE",
@@ -217,7 +216,6 @@ class ExecutionEngine:
         self.result_cache: dict[tuple[str, str, str, int], ExecutionResult] = {}
         analysis = self.config.get("analysis", {})
         self.position_pct = 0.825
-        self.d_fill_stress = 0.80
         self.commission_rate = float(analysis.get("commission_rate", 0.0003))
         self.transfer_fee_rate = float(analysis.get("transfer_fee_rate", 0.00001))
         self.stamp_tax_schedule = analysis.get("stamp_tax_schedule")
@@ -263,9 +261,7 @@ class ExecutionEngine:
         key = (entry_model, signal_date, code, int(hold))
         if key in self.result_cache:
             return self.result_cache[key]
-        if entry_model == "d_limit":
-            result = self._execute_d(row, hold)
-        elif entry_model == "t1_open":
+        if entry_model == "t1_open":
             result = self._execute_open(row, hold)
         else:
             raise ValueError(f"未知入场模型：{entry_model}")
@@ -374,24 +370,6 @@ class ExecutionEngine:
             position_pct=self.position_pct,
         )
 
-    def _execute_d(self, row: pd.Series, hold: int) -> ExecutionResult:
-        signal_date = normalize_date(row["trade_date"])
-        code = str(row["ts_code"])
-        buy_price = float(row.get("limit_close", 0) or 0)
-        if buy_price <= 0:
-            return ExecutionResult("BAD_PRICE", buy_date=signal_date)
-        name, list_date = self.stock_meta(code, str(row.get("name", "") or ""))
-        return self._sell(
-            signal_date=signal_date,
-            code=code,
-            name=name,
-            list_date=list_date,
-            buy_date=signal_date,
-            buy_price=buy_price,
-            hold=hold,
-            position_pct=self.position_pct * self.d_fill_stress,
-        )
-
 
 class NestedWalkForwardResearch:
     def __init__(
@@ -431,6 +409,8 @@ class NestedWalkForwardResearch:
         ids = [str(item["id"]) for item in self.variants]
         if len(ids) != len(set(ids)):
             raise ValueError("五年研究版本ID重复")
+        if any(item["leg"] not in LEGS or item["entry_model"] != "t1_open" for item in self.variants):
+            raise ValueError("研究配置只接受 A/C/E 收盘计划与次日开盘入场")
         for leg in LEGS:
             if BASELINE_VARIANT[leg] not in ids:
                 raise ValueError(f"{leg}缺少当前基准版本")
@@ -451,9 +431,8 @@ class NestedWalkForwardResearch:
             ):
                 selection_columns.extend(str(value) for value in item.get(key, {}))
             selection_columns.extend(str(value) for value in item.get("rank_columns", []))
-        # d_open_times_preference 是 open_times 的确定性派生字段，不是结果字段。
         assert_selection_columns_strict(
-            [value for value in selection_columns if value != "d_open_times_preference"],
+            selection_columns,
             context="NestedWalkForwardResearch.variants",
         )
 
@@ -474,9 +453,6 @@ class NestedWalkForwardResearch:
         training_end = canonical_text(pool["model_training_end_date"])
         if not (training_end < pool["trade_date"]).all():
             raise RuntimeError("五年研究池出现成交模型同日或未来训练")
-        pool["d_open_times_preference"] = pd.to_numeric(
-            pool["open_times"], errors="coerce"
-        ).eq(2).astype(int)
         pool["_year"] = pool["trade_date"].str[:4].astype(int)
         return pool
 
@@ -861,6 +837,8 @@ class NestedWalkForwardResearch:
         enabled: set[str] | None = None,
     ) -> pd.DataFrame:
         enabled = set(LEGS) if enabled is None else set(enabled)
+        if not enabled.issubset(LEGS) or (not trades.empty and not trades["strategy_leg"].isin(LEGS).all()):
+            raise ValueError("组合研究只接受 A/C/E 候选，旧结果请重新生成")
         start = f"{min(self.outer_years)}0101"
         raw_last = max(path.stem for path in (self.root / "data/raw/daily").glob("*.csv"))
         dates = [date for date in self.execution.trade_dates if start <= date <= raw_last]
@@ -884,16 +862,12 @@ class NestedWalkForwardResearch:
                     }
                 )
                 continue
-            exiting_today = bool(occupied_until and signal_date == occupied_until)
             occupied_until = occupied_leg = ""
             selected: dict[str, Any] | None = None
-            if "D" in enabled and not exiting_today:
-                selected = maps["D"].get(signal_date)
-            if selected is None:
-                for leg in DAILY_PRIORITY:
-                    if leg in enabled and signal_date in maps[leg]:
-                        selected = maps[leg][signal_date]
-                        break
+            for leg in DAILY_PRIORITY:
+                if leg in enabled and signal_date in maps[leg]:
+                    selected = maps[leg][signal_date]
+                    break
             if selected is None:
                 rows.append(
                     {
@@ -949,7 +923,7 @@ class NestedWalkForwardResearch:
             metrics = return_metrics(
                 sample.get("account_return", pd.Series(dtype=float)),
                 bootstrap=True,
-                seed=20260820 + LEGS.index(leg),
+                seed={"A": 20260821, "C": 20260823, "E": 20260822}[leg],  # 原有逐腿抽样种子。
             )
             yearly = self.yearly_stability(sample) if not sample.empty else self.yearly_stability(pd.DataFrame(columns=["status", "trade_date", "account_return"]))
             statistical_reasons: list[str] = []

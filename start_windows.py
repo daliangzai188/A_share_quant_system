@@ -76,7 +76,6 @@ if not automatic_recovery:
         print("已收到人工启动指令：人工停机标记已清除，恢复异常自愈与每日运行兜底。")
 log = root / "logs" / "trading_daemon.log"
 pid_file = root / ".daemon_pid"
-d_monitor_pid_file = root / "logs" / "strategy_d_monitor.pid"
 keeper_pid_file = root / ".keeper_pid"   # 守护器；由本脚本自动拉起，stop_windows.py 连带停止
 daemon = root / "scripts" / "trading_daemon.py"
 log.parent.mkdir(exist_ok=True)
@@ -218,12 +217,8 @@ def stop_pid_file(path: Path, label: str) -> bool:
     print(f"Old {label} stopped (PID {old_pid})")
     return True
 
-stopped_d = stop_pid_file(d_monitor_pid_file, "D monitor")
-# 不再每次启动都用 PowerShell 全进程扫描孤儿 D 监控。那一步很慢，且不是状态确认。
-# D 监控的正常生命周期由 pid 文件和 taskkill /T 进程树停止保证；真出现孤儿进程时再单独排查。
-stopped_orphan_d = False
 stopped_daemon = stop_pid_file(pid_file, "daemon process")
-if stopped_d or stopped_orphan_d or stopped_daemon:
+if stopped_daemon:
     print("Old process state verified; starting new daemon.")
 
 log_start_pos = log.stat().st_size if log.exists() else 0
@@ -364,7 +359,7 @@ def color_for_line(text: str) -> str:
     ]
     warning_words = ["⚠️", "| WARNING |", "WARNING", "仅供参考", "暂不开仓"]
     # 只按日志级别标记(❌/ERROR级)判红,不再按"失败/异常"等字面词——
-    # 否则说明性日志(如"D规则:买不进就放弃、不用第2名将就")含"失败"会被误标红，
+    # 否则说明性日志(如"买不进就放弃、不用第2名将就")含"失败"会被误标红，
     # 让用户误以为出错。真正的错误由 ERROR 级别前缀(❌/| ERROR |)着色。
     # CRITICAL/🛑 是阻断交易线程的最高优先级信息，默认模式必须显示；
     # 2026-09-15 曾因这里只识别ERROR，终端停在连接成功处，看起来像进程卡死。

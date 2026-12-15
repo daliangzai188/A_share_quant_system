@@ -36,12 +36,12 @@ RESEARCH_PREFIXES = ("research", "optimize", "search", "analyze", "compare", "st
                      "validate", "certify")
 PRODUCTION_DIRS = ("src", "scripts")
 NON_PRODUCTION_DIRS = ("research", "tools")
-PACKAGE_INITS = ("src", "src.utils", "src.daemon", "src.strategy_d_monitor", "qmt_inner", "research", "tools")  # 包本身，不算模块
+PACKAGE_INITS = ("src", "src.utils", "src.daemon", "qmt_inner", "research", "tools")  # 包本身，不算模块
 SIZING_NUMBERS = ("0.825", "0.175", "0.995", "0.85")  # ACE 82.5%/硬顶85%、M 17.5%、合计99.5%
 SIZING_SOURCE = "src.portfolio_ace_m"                   # 仓位规则唯一出处
 # 交易所板块规则（板块、涨跌停幅度、代码后缀、申报股数）唯一出处；按代码前缀判断板块的写法只许出现在这里（2026-11-15）
 MARKET_RULES_SOURCE = "src.market_rules"
-LEG_LETTERS = {"A", "C", "D", "E", "M"}   # 策略腿；腿和腿序的唯一出处是 SIZING_SOURCE（src.portfolio_ace_m）
+LEG_LETTERS = {"A", "C", "E", "M", "L"}   # 策略腿；腿和腿序的唯一出处是 SIZING_SOURCE（src.portfolio_ace_m）
 BOARD_PREFIX_CHECK = re.compile(r'startswith\(\(?\s*"(?:4|8|9|6|0|2|3|688|689|300|301|920|830|870|000|001|002|003)"|prefix\[:1\] in')
 
 

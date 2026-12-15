@@ -1,10 +1,7 @@
-"""A>C>E>D 历史计划生成的唯一入口：影子账、停手判定、逐笔对账、三级警告、认证和研究共用。
+"""A>C>E 历史计划生成的唯一入口：影子账、停手判定、逐笔对账、三级警告、认证和研究共用。
 
-内容：计划上下文（交易日、上一交易日市场门禁、严格信号池、D事件）、正式基线规则集合、
+内容：计划上下文（交易日、上一交易日市场门禁、严格信号池）、正式基线规则集合、
 按规则生成各腿计划、按固定腿序做单账户现金回放所用的执行参数。
-2026-11-14 从 scripts/optimize_acde_rolling_three_year.py（build_variant_plan）和
-src/acde_monthly_research.py（两者现移到 research/；_context、_execution_kwargs、_variant_sets、_build_plans、_replay、load_monthly_config）
-原样搬来，代码未改，只把下划线开头的内部名字改成正式名字。
 """
 from __future__ import annotations
 
@@ -20,10 +17,8 @@ from src.acde_rolling_candidates import (
     a_variants,
     build_a_picks,
     build_c_picks,
-    build_d_plans,
     build_e_picks,
     c_variants,
-    d_variants,
     e_variants,
     previous_close_market_gate,
     static_plan_outcomes,
@@ -36,7 +31,6 @@ from src.acde_rolling_framework import (
     open_dates,
     replay_action_date_cash_portfolio,
 )
-from src.strategy_d_factor_rules import load_factor_release
 from src.strategy_e import load_e_spec
 from src.utils.config import load_json_config
 
@@ -45,25 +39,21 @@ ROOT = Path(__file__).resolve().parents[1]
 TOLERANCE = 1e-12
 
 
-def _compact_date(value: object) -> str:
-    return str(value or "").replace(".0", "").replace("-", "")[:8]
-
-
 def load_monthly_config(path: Path) -> dict[str, Any]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     if int(payload.get("schema_version", 0)) != 2:
-        raise ValueError("月度ACDE配置schema_version必须为2")
+        raise ValueError("月度ACE配置schema_version必须为2")
     if payload.get("mode") != "research_only" or bool(
         payload.get("formal_strategy_auto_apply", True)
     ):
-        raise ValueError("月度ACDE必须保持research_only且禁止自动落地")
+        raise ValueError("月度ACE必须保持research_only且禁止自动落地")
     if tuple(payload.get("priority", [])) != FIXED_PRIORITY:
-        raise ValueError("月度ACDE腿序必须固定为A>C>E>D")
+        raise ValueError("月度ACE腿序必须固定为A>C>E")
     if payload.get("schedule", {}).get("frequency") != "monthly":
-        raise ValueError("月度ACDE配置不得继续使用半年节点")
+        raise ValueError("月度ACE配置不得继续使用半年节点")
     windows = payload.get("windows", {})
     if windows.get("selection_window") != "main_only" or windows.get("metric_date") != "action_date":
-        raise ValueError("月度ACDE只能按真实action_date使用唯一三年主窗口")
+        raise ValueError("月度ACE只能按真实action_date使用唯一三年主窗口")
     return payload
 
 
@@ -93,7 +83,6 @@ def plan_context(
     window: ResearchWindow,
     feature_path: Path,
     sentiment_path: Path,
-    d_event_path: Path,
     calendar_path: Path,
     minimum_limit_up_count: int,
 ) -> dict[str, Any]:
@@ -112,15 +101,11 @@ def plan_context(
         signal_dates=set(market_gate["state_date"].astype(str)),
         allowed_signal_dates=allowed_signals,
     )
-    d_events = pd.read_csv(d_event_path, dtype={"trade_date": str, "ts_code": str}, low_memory=False)
-    d_events["trade_date"] = d_events["trade_date"].map(_compact_date)
-    d_events = d_events[d_events["trade_date"].between(window.start, window.end)].copy()
     return {
         "calendar": calendar,
         "action_dates": dates,
         "allowed_actions": allowed_actions,
         "signal_pool": signal_pool,
-        "d_events": d_events,
         "market_gate": market_gate,
     }
 
@@ -128,12 +113,10 @@ def plan_context(
 def variant_sets() -> tuple[dict[str, VariantDefinition], dict[str, list[VariantDefinition]]]:
     base_config = load_json_config(ROOT / "config/strategy_config.json")
     e_spec = load_e_spec(ROOT)
-    d_release = load_factor_release(ROOT / "config/strategy_d_factor_release.json")
     pairs = (
         a_variants(base_config),
         c_variants(base_config),
         e_variants(e_spec),
-        d_variants(d_release),
     )
     baselines = {pair[0].strategy_leg: pair[0] for pair in pairs}
     candidates = {pair[0].strategy_leg: pair[1] for pair in pairs}
@@ -152,8 +135,6 @@ def build_plans(
         leg: build_variant_plan(
             variants[leg],
             signal_pool=context["signal_pool"],
-            d_events=context["d_events"],
-            allowed_action_dates=context["allowed_actions"],
             cutoff=cutoff,
             outcome_cache=outcome_cache,
         )
@@ -179,8 +160,6 @@ def build_variant_plan(
     variant: VariantDefinition,
     *,
     signal_pool: pd.DataFrame,
-    d_events: pd.DataFrame,
-    allowed_action_dates: set[str],
     cutoff: str,
     outcome_cache: StaticOutcomeCache,
 ) -> pd.DataFrame:
@@ -207,23 +186,15 @@ def build_variant_plan(
             cache=outcome_cache,
             e_spec=variant.payload,
         )
-    elif leg == "D":
-        frame = build_d_plans(
-            d_events,
-            variant.payload,
-            allowed_action_dates=allowed_action_dates,
-            cutoff=cutoff,
-        )
     else:
         raise ValueError(f"未知策略腿：{leg}")
     frame = frame.copy()
     if frame.empty:
         frame["action_date"] = pd.Series(dtype="object")
         return frame
-    source_column = "signal_date" if leg == "D" else "buy_date"
-    if source_column not in frame.columns:
-        raise RuntimeError(f"{leg}计划缺少显式action_date来源字段{source_column}")
-    frame["action_date"] = frame[source_column].map(normalize_date)
+    if "buy_date" not in frame.columns:
+        raise RuntimeError(f"{leg}计划缺少显式action_date来源字段buy_date")
+    frame["action_date"] = frame["buy_date"].map(normalize_date)
     if frame["action_date"].eq("").any():
         raise RuntimeError(f"{leg}计划存在空action_date")
     return frame

@@ -3,9 +3,9 @@
   "status": "PASS",
   "scenario": "acde_plan_jia_stop_gate_20260919",
   "release_id": "ACDE_PLAN_JIA_STOP_GATE_20260919",
-  "generated_at": "2026-12-15T06:30:27.547105+00:00",
+  "generated_at": "2026-12-15T07:42:49.723596+00:00",
   "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
-  "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓）、D历史0笔，回测逐笔对齐与两次独立构建一致",
+  "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓），回测逐笔对齐与两次独立构建一致",
   "not_covered": [
     "策略M（规则、候选、预挂与补单执行）",
     "ACE+M+L新框架（E修复环境过滤、M新排序、L选股和执行、组合资金、连亏降仓及三级警报）",
@@ -40,7 +40,7 @@
     "stop_history_start_20190101": true,
     "certification_release_id": true,
     "certification_expected_scenario": true,
-    "priority_a_c_e_d": true
+    "priority_a_c_e": true
   },
   "combo_metrics_match": true,
   "combo_metrics": {
@@ -73,14 +73,13 @@
   "stop_days_in_window": 7,
   "deterministic_double_replay": true,
   "live_decision_equals_certification": true,
-  "config_sha256": "6f2e0372ee6a18a1d3df208f8d4cc5dca0d8bcc4a5ea7383b5b32de6a3eb5b15",
+  "config_sha256": "d924be3312649f97eb2f9abe42fc87d4a849b92989d76af992622c93ce3c9757",
   "code_files": [
     "config/acde_rolling_optimization.json",
     "config/config.json",
     "config/research/research.json",
     "config/strategy_config.json",
     "config/strategy_e_r1_scenarios.json",
-    "config/strategy_d_factor_release.json",
     "qmt_inner/__init__.py",
     "qmt_inner/engine.py",
     "qmt_inner/protocol.py",
@@ -96,7 +95,6 @@
     "scripts/collect_all_data.py",
     "scripts/generate_live_limit_pool_daily_ops.py",
     "scripts/live_execution_audit.py",
-    "scripts/monitor_strategy_d_intraday.py",
     "scripts/report_rolling_live_performance.py",
     "scripts/run_combined_live_plan.py",
     "scripts/run_paper_ab_filtered_daily_ops.py",
@@ -142,7 +140,6 @@
     "src/daemon/sell.py",
     "src/daemon/sell_pov.py",
     "src/daemon/state.py",
-    "src/daemon/strategy_d.py",
     "src/daemon/takeprofit.py",
     "src/data_cleaner.py",
     "src/data_collector.py",
@@ -186,18 +183,6 @@
     "src/secret_config.py",
     "src/shadow_candidate_ledger.py",
     "src/strategy_c_exit.py",
-    "src/strategy_d_checkpoint.py",
-    "src/strategy_d_factor_rules.py",
-    "src/strategy_d_intraday_ledger.py",
-    "src/strategy_d_minute_alignment.py",
-    "src/strategy_d_monitor/__init__.py",
-    "src/strategy_d_monitor/checkpoint.py",
-    "src/strategy_d_monitor/market.py",
-    "src/strategy_d_monitor/orders.py",
-    "src/strategy_d_monitor/signals.py",
-    "src/strategy_d_monitor/support.py",
-    "src/strategy_d_relay_execution.py",
-    "src/strategy_d_spec.py",
     "src/strategy_e.py",
     "src/strategy_equity_ledger.py",
     "src/strategy_identity.py",
@@ -219,7 +204,7 @@
     "src/utils/logger.py",
     "src/utils/time_utils.py"
   ],
-  "code_sha256": "b961b15aa4d86f2eb44fe2e790ebb089f0e4fdb96f58ba2e3f35d433c8d32f66",
+  "code_sha256": "cc924e2dee28a94cc5814cb1bba050b5e4a17749f1397fff7a2d4dee6a33665c",
   "input_files": [
     "data/research/monthly_acde/20260831/strict_feature_pool.csv",
     "data/research/monthly_acde/20260831/market_sentiment.csv",
@@ -231,6 +216,6 @@
     "reports/current_portfolio_alignment/acde_plan_jia_20260919/shadow_nav_and_gate.csv"
   ],
   "input_sha256": "6fc8cc51ba07769229d775cc9053056462d0034267d7e9d09f6ca68f5c2d5b4a",
-  "source_summary_sha256": "a97f3da56f6b487dbbf4160938bf15fa813fca230c3a799ba8edd9c03b9c7ac5",
-  "risk_note": "认证只证明方案甲正式规则、停手门禁与回测逻辑逐笔对齐；2023-09~2026-08属于同窗研究，2018-04~2026-09连续样本外研究见docs/equity_curve_stop.md，均不承诺未来收益。D历史按0笔失败关闭，实盘D另受实时门禁约束。"
+  "source_summary_sha256": "ab68e91ee999480bd012f18dec7ae7f10cfea6ebbb59250ed3982745f950bad4",
+  "risk_note": "认证只证明方案甲正式规则、停手门禁与回测逻辑逐笔对齐；2023-09~2026-08属于同窗研究，2018-04~2026-09连续样本外研究见docs/equity_curve_stop.md，均不承诺未来收益。"
 }

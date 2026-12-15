@@ -54,7 +54,7 @@ M_IDLE_WEIGHT = M_PCT_WHEN_ACE_IDLE
 M_BESIDE_ACE_WEIGHT = M_PCT_BESIDE_ACE
 TOTAL_WEIGHT_CAP = TOTAL_POSITION_CAP_PCT
 M_SLIPPAGE = 0.001
-ACE_LEGS = ACE_STATIC_LEGS  # 只回放收盘计划的三条腿（D不在影子账里）
+ACE_LEGS = ACE_STATIC_LEGS  # 只回放收盘计划的三条腿
 
 
 def _truthy(value: Any) -> bool:
@@ -96,12 +96,24 @@ def ace_plans_by_day(legs: Mapping[str, pd.DataFrame], order: Sequence[str] = AC
 
     by_day: dict[str, list[dict]] = {}
     for leg in order:
+        if leg not in ACE_LEGS:
+            raise ValueError(f"未知 ACE 策略腿：{leg}")
         frame = legs.get(leg)
         if frame is None or frame.empty or "action_date" not in frame.columns:
             continue
         for record in frame.to_dict("records"):
             by_day.setdefault(str(record["action_date"]), []).append(record)
     return by_day
+
+
+def _daily_ace_plans(ace_plans: Mapping[str, Sequence[Mapping[str, Any]]], day: str) -> list[Mapping[str, Any]]:
+    """拒绝旧缓存混入已退役策略，避免占用资金或改变同日 M/L 的定仓。"""
+    plans = list(ace_plans.get(day, []) or [])
+    for plan in plans:
+        leg = plan.get("strategy_leg")
+        if leg not in ACE_LEGS:
+            raise ValueError(f"{day} 存在非在役 ACE 计划：{leg}")
+    return plans
 
 
 def replay_ace_m(
@@ -178,7 +190,7 @@ def replay_ace_m(
             return True
 
         ace_today = False
-        plans = list(ace_plans.get(day, []) or [])
+        plans = _daily_ace_plans(ace_plans, day)
         if plans:
             weight = ACE_FULL_WEIGHT if ace_allowed.get(day, True) else float(ace_halted_weight)
             if weight > 0:
@@ -493,7 +505,7 @@ def replay_ace_m_l(
                            "ts_code": code, "ret": proceeds / cost - 1, "weight": cost / base})
             return True
 
-        plans = list(ace_plans.get(day, []) or [])
+        plans = _daily_ace_plans(ace_plans, day)
         ace_today = bool(plans)
         first = plans[0] if ace_today and not holds("ACE") else None
         ace_code = str(first.get("ts_code") or "") if first else ""

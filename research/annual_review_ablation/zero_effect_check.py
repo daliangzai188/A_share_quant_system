@@ -20,17 +20,17 @@ opened = sorted(calendar[pd.to_numeric(calendar["is_open"], errors="coerce").eq(
 eligible = [d for d in opened[1:] if d >= "20190101"]
 context = _context(window=ResearchWindow("ZERO", eligible[0], END, "shadow", False),
                    feature_path=DS / "strict_feature_pool.csv", sentiment_path=DS / "market_sentiment.csv",
-                   d_event_path=OUT / "empty_d_events.csv", calendar_path=calendar_path,
+                   calendar_path=calendar_path,
                    minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]))
 baselines, _ = _variant_sets()
 cache = StaticOutcomeCache()
 execution = _execution_kwargs(monthly)
 def plan(leg, payload):
     return build_variant_plan(VariantDefinition(leg, "ZERO_" + leg, "零影响清理", payload, 1, True, "零影响清理"),
-                              signal_pool=context["signal_pool"], d_events=context["d_events"],
-                              allowed_action_dates=context["allowed_actions"], cutoff=END, outcome_cache=cache)
+                              signal_pool=context["signal_pool"],
+                              cutoff=END, outcome_cache=cache)
 def nav_of(legs):
-    full = {leg: legs.get(leg, pd.DataFrame()) for leg in ("A", "C", "E", "D")}
+    full = {leg: legs.get(leg, pd.DataFrame()) for leg in ("A", "C", "E")}
     detail = replay_action_date_cash_portfolio(full, action_dates=context["action_dates"], priority=FIXED_PRIORITY, **execution)
     return shadow_nav_from_detail(detail, context["action_dates"], initial_cash=float(execution["initial_cash"]))
 REDUNDANT = {"limit_times_bucket", "limit_times_detail_bucket", "market_emotion_state_bucket", "segment_limit_down_count_bucket",

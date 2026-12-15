@@ -1,7 +1,7 @@
 """生产代码体量上限（2026-11-15，项目优化验收）：单个文件不超过3000行，没有超过200行的函数。
 
 统计口径同 tests/golden/project_metrics.py（实盘入口按导入关系能走到的全部模块，含虚拟机QMT外程序）。
-超了就按职责拆：文件拆成同包下的几个模块（参照 src/daemon/、src/strategy_d_monitor/），函数把成段的步骤提成
+超了就按职责拆：文件拆成同包下的几个模块（参照 src/daemon/），函数把成段的步骤提成
 小函数（不改行为，提交前过对照标准）。
 """
 from __future__ import annotations

@@ -191,7 +191,7 @@ class ConfigGateTests(unittest.TestCase):
         from unittest.mock import Mock
         from src.broker_adapter import OrderRequest
         from src.broker_execution_service import IntentSerializedBrokerProxy
-        service = object.__new__(IntentSerializedBrokerProxy)   # 业务线程（含D盘中共享代理）拿到的统一执行代理
+        service = object.__new__(IntentSerializedBrokerProxy)   # 业务线程拿到的统一执行代理
         service._intent_service = Mock()
         service._adapter_provider = Mock()
 

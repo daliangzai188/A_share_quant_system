@@ -1,8 +1,8 @@
 # coding: utf-8
 """Offline replay of the live A/C/E shadow with the system's own code (copy outside the sync folder).
-  python replay_acde.py ACDE_COPY WORK END [--reuse]
+  python replay_acde.py ACE_COPY WORK END [--reuse]
 
-ACE+M 基准回放要的 ACE 输入（ace/shadow_nav.csv、ace/plans.pkl）就是它算的：用一份冻结代码（ACDE_COPY，含 data/raw）
+ACE+M 基准回放要的 ACE 输入（ace/shadow_nav.csv、ace/plans.pkl）就是它算的：用一份冻结代码（ACE_COPY，含 data/raw）
 里的生产函数 build_shadow_replay（影子账）重放 A/C/E。--reuse 时直接用 WORK/dataset 里现成的研究池，否则先用
 FiveYearResearchDatasetBuilder 从 2019-01-01 建到 END。
 

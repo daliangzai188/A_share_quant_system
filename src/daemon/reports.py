@@ -49,7 +49,6 @@ from src.daemon.common import (
     to_float,
 )
 from src.daemon.state import (
-    _d_relay_pair_active_today,
     _is_recent_auto_ghost_clear,
     _position_manual_exit_only,
     _pov_active_today,
@@ -91,16 +90,14 @@ from src.daemon.buy import (
 from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import (
     _ace_no_open_plan_reason, _format_candidate_stock, _format_strategy_candidate,
-    closing_budget_inputs, deliver_open_plan_notice, l_blocks_d_reason, l_plan_line, plan_holding_line, read_open_plan_push,
+    closing_budget_inputs, deliver_open_plan_notice, l_plan_line, plan_holding_line, read_open_plan_push,
 )
-from src.daemon.strategy_d import _strategy_d_monitor_running
 from src.close_data_check import is_close_data_reason, plan_notice, stop_label
 from src.open_plan_notification import ace_notice_has_plan, combined_plan_title, m_close_execution_note, m_plan_notice
 
 
 # 普通开盘计划只允许在09:20竞价预挂、09:30确认以及09:30~09:35恢复宽限内
-# 新建执行；E有独立的13:30延迟截止。该时间只决定原候选是否还能执行，
-# 不再释放D：只要当日存在正式候选/开仓计划，D全日不启动。
+# 新建执行；E有独立的13:30延迟截止。该时间只决定原候选是否还能执行。
 OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF = datetime.time(9, 35)
 OPEN_PLAN_EXECUTION_CUTOFF_BY_LEG: dict[str, datetime.time] = {
     "E": datetime.time(13, 30),
@@ -225,7 +222,7 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
         ("成交概率打分", processed / "live_limit_up_fill_scored.csv", ["trade_date", "ts_code", "fill_probability", "allow_buy_reliable", "is_fill_score_reliable"], True, False),
         ("市场情绪", processed / "live_market_emotion_features.csv", ["trade_date", "market_segment", "market_chain_count", "segment_emotion_state"], True, False),
         ("题材热度", processed / "live_theme_heat_features.csv", ["trade_date", "ts_code", "theme_name", "theme_heat_rank", "theme_limit_count"], True, False),
-        # 资金流/龙虎榜是纯记录性增强因子，A/C/E/D选股都不以它们为条件（龙虎榜策略已判死）。
+        # 资金流/龙虎榜是纯记录性增强因子，A/C/E选股都不以它们为条件（龙虎榜策略已判死）。
         # 龙虎榜是交易所晚发布数据，tushare 常整日无数据/无权限（2026-07-23 卡住收盘流水线到18点+）；
         # 故 require_available=False：当日不可用只记录、不阻塞收盘完成与明日计划推送（2026-07-23 修）。
         ("资金流增强", processed / "sector_moneyflow_features.csv", ["trade_date", "ts_code", "sector_moneyflow_score"], False, False),
@@ -312,7 +309,7 @@ def report_next_trade_factor_readiness(signal_date: str) -> bool:
             "、".join(native_skipped),
         )
     else:
-        logger().info("✅ 明日开盘因子已齐：A/C/E/D所需关键文件均已准备")
+        logger().info("✅ 明日开盘因子已齐：A/C/E所需关键文件均已准备")
     logger().info("----- 明日开盘因子就绪检查结束 -----")
     return True
 
@@ -522,13 +519,6 @@ def _read_close_candidate_artifact(strategy: str, signal_date: str) -> dict[str,
             / "strategy_e"
             / f"e_signal_{signal_date}_candidates.csv"
         )
-    elif leg == "D":
-        path = (
-            PROJECT_ROOT
-            / "reports"
-            / "strategy_d"
-            / f"intraday_signals_{signal_date}.csv"
-        )
     else:
         raise ValueError(f"不支持的策略腿：{strategy}")
 
@@ -542,11 +532,7 @@ def _read_close_candidate_artifact(strategy: str, signal_date: str) -> dict[str,
         "detail": "",
     }
     if path is None or not path.exists():
-        result["detail"] = (
-            "未发现当日盘中信号文件，不能据此断言D无候选"
-            if leg == "D"
-            else "未发现当日候选产物，候选状态未知"
-        )
+        result["detail"] = "未发现当日候选产物，候选状态未知"
         return result
 
     try:
@@ -558,21 +544,7 @@ def _read_close_candidate_artifact(strategy: str, signal_date: str) -> dict[str,
         return result
 
     result["calculated"] = True
-    if leg == "D":
-        if "signal_type" not in frame.columns:
-            candidates = pd.DataFrame()
-        else:
-            candidates = frame[
-                frame["signal_type"].astype(str).str.upper().eq("BUY")
-            ].copy()
-        watch_count = (
-            int(frame["signal_type"].astype(str).str.upper().eq("WATCH").sum())
-            if "signal_type" in frame.columns
-            else 0
-        )
-        result["detail"] = f"盘中BUY记录={len(candidates)}，WATCH记录={watch_count}"
-    else:
-        candidates = frame.copy()
+    candidates = frame.copy()
 
     if not candidates.empty and "candidate_rank" in candidates.columns:
         candidates = candidates.assign(
@@ -644,60 +616,6 @@ def _m_close_summary(signal_date: str) -> str:
         return f"统计失败：{exc}"
 
 
-def _d_no_signal_context(signal_date: str) -> str:
-    """缺少D信号文件时只解释已有门禁证据，不把次日判定倒推给当天。"""
-    import pandas as pd
-
-    base = PROJECT_ROOT / "reports" / "live_trade" / "combined"
-    path = base / f"combined_decisions_{signal_date}.csv"
-    try:
-        frame = pd.read_csv(path, low_memory=False)
-        if "action" in frame.columns:
-            blocked = frame[frame["action"].astype(str).eq("BLOCK_D_INTRADAY_MONITOR")]
-            if not blocked.empty:
-                reasons = list(dict.fromkeys(
-                    str(value).strip() for value in blocked.get("reason", [])
-                    if pd.notna(value) and str(value).strip()
-                ))
-                return "按当日决策不启动｜" + ("；".join(reasons) or "D盘中监控被当日门禁阻断")
-    except (OSError, ValueError, pd.errors.EmptyDataError):
-        pass  # 可以忽略：没有可读的当日D决策证据时继续核对其它已有依据，不据此推断零候选
-    if str(signal_date) != today_beijing().strftime("%Y%m%d"):
-        return ""
-    try:
-        positions = [
-            p for p in load_positions()
-            if str(p.get("status", "")).lower() in {"open", "sell_pending"}
-        ]
-        if positions:
-            return "当前不启动｜仍有策略持仓（含M），D只在账户策略仓全部空仓时运行；未发现当日信号文件"
-        orders = pd.read_csv(base / f"combined_planned_orders_{signal_date}.csv", low_memory=False)
-        if {"side", "strategy_leg"}.issubset(orders.columns):
-            buys = orders[
-                orders["side"].astype(str).str.upper().eq("BUY")
-                & orders["strategy_leg"].astype(str).str.upper().isin(ACE_STATIC_LEGS)
-            ]
-            if not buys.empty:
-                return "当前不启动｜已有当日A/C/E正式静态计划，D按全日互斥规则不启动；未发现当日信号文件"
-    except RuntimeError as exc:
-        logger().warning("D运行状态说明无法核对本地持仓（仅展示）：%s", exc)
-        return ""
-    except (OSError, ValueError, pd.errors.EmptyDataError):
-        pass  # 可以忽略：本地计划证据缺失或不可读时保留未知，继续核对日期匹配的停手判定
-    try:
-        from src.equity_curve_stop import live_gate, load_decision, load_settings
-
-        config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        decision = load_decision(load_settings(config, PROJECT_ROOT))
-        if str(decision.get("action_date", "")) == str(signal_date):
-            check = live_gate(config, PROJECT_ROOT, signal_date)
-            if not check.allowed:
-                return f"当前不启动｜当日方案甲停手或判定未通过：{check.reason}；未发现当日信号文件"
-    except (OSError, ValueError, TypeError):
-        pass  # 可以忽略：可选展示依据无法读取时返回未知，不生成计划、不改变D门禁
-    return ""
-
-
 def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
     """汇总已有候选产物和组合口径，只用于终端和推送展示。"""
 
@@ -710,22 +628,17 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
             "A": "① A主策略",
             "C": "② C强势龙头",
             "E": "③ E策略",
-            "D": "④ D盘中兜底",
         }
         lines = [
             "┃━━━━━━━━━━ 收盘流水线候选产物统计 ━━━━━━━━━━",
             f"┃ 信号日：{signal_date}",
-            "┃ 口径：只读取当日产物；不重算、不参与下单；执行层按A>C>E>D真实开仓日互斥",
+            "┃ 口径：只读取当日产物；不重算、不参与下单；执行层按A>C>E真实开仓日互斥",
         ]
         for leg in ACE_LEG_PRIORITY:
             item = summaries[leg]
             count = item["candidate_count"]
             if not item["calculated"]:
-                context = (
-                    _d_no_signal_context(signal_date)
-                    if leg == "D" and not item["artifact_exists"] else ""
-                )
-                content = context or f"未完成统计｜{item['detail']}"
+                content = f"未完成统计｜{item['detail']}"
             elif count == 0:
                 content = "已计算｜候选0只"
                 if item["detail"]:
@@ -737,7 +650,7 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
                 if item["detail"]:
                     content += f"｜{item['detail']}"
             lines.append(f"┃ {labels[leg]}：{content}")
-        lines.append(f"┃ ⑤ M 20cm强势接力：{_m_close_summary(signal_date)}")
+        lines.append(f"┃ ④ M 20cm强势接力：{_m_close_summary(signal_date)}")
         try:
             config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         except (OSError, ValueError) as exc:
@@ -749,7 +662,7 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
         _push_close_candidate_summary_once(
             signal_date,
             "\n".join(line[2:] for line in lines[3:-1])
-            + "\n只读统计，不参与下单。ACE按A>C>E>D互斥。",
+            + "\n只读统计，不参与下单。ACE按A>C>E互斥。",
         )
     except Exception as exc:
         logger().warning("收盘流水线候选产物统计失败（不影响信号和下单）：%s", exc)
@@ -913,8 +826,11 @@ def report_next_day_candidates() -> None:
             signal_date_str = str(orders["signal_date"].dropna().iloc[0])
 
         buy_orders = (
-            orders[orders["side"].astype(str).str.upper() == "BUY"].copy()
-            if not orders.empty and "side" in orders.columns else pd.DataFrame()
+            orders[
+                orders["side"].astype(str).str.upper().eq("BUY")
+                & orders["strategy_leg"].astype(str).str.strip().str.upper().isin(AC_LEGS)
+            ].copy()
+            if not orders.empty and {"side", "strategy_leg"}.issubset(orders.columns) else pd.DataFrame()
         )
 
         logger().info("【%s】%s  信号日期：%s", header_label, action_date_str, signal_date_str)
@@ -1367,18 +1283,11 @@ def _format_live_plan_line(
 def _exit_method_desc(strategy: str, exit_rule: str) -> str:
     """按对应策略的平仓逻辑给出平仓时点/方式描述。
 
-    - 普通D：T+2小仓位14:55卖；实时容量不足的大仓位先POV、14:55卖余仓。
-    - D接力：T+1的09:23只卖竞价安全部分，其余在09:30后资金中性成对POV。
     - T+1开盘卖（含 *_open）：09:30 开盘平仓，买10/买5挂限价。
-    - T+N收盘卖（默认 A/C/D/E *_close）：14:55卖出实际余仓。
-    口径与 check_and_close_positions / job_premarket_sell 一致。
+    - T+N收盘卖（默认 A/C/E *_close）：14:55卖出实际余仓。
+    口径与 check_and_close_positions 一致。
     """
-    s = str(strategy).upper()
     rule = str(exit_rule).lower()
-    if s == "D":
-        if "open" in rule:
-            return "D接力：09:23竞价安全部分＋09:30后卖D/买候选成对POV"
-        return "普通D按T+2收盘退出：小仓位14:55卖；容量不足的大仓位先POV，14:55卖实际余仓"
     if "open" in rule:
         return "09:30开盘平仓（买10/买5挂限价）"
     return (
@@ -1393,14 +1302,13 @@ def _ordinary_open_plan_expired(
 ) -> bool:
     """判断任意静态候选的执行/补仓窗口是否已结束且没有任何执行活动。
 
-    普通候选默认09:35停止追买，E使用13:30专用截止；D是盘中实时策略，
-    不走本函数。候选过期只影响原计划执行与播报，不释放D的全日互斥门禁。
+    普通候选默认09:35停止追买，E使用13:30专用截止。
     """
 
     if not final_buy:
         return False
     leg = str(final_buy.get("strategy", "")).strip().upper().replace("龙头", "")
-    if not leg or leg == "D":
+    if leg not in ACE_STATIC_LEGS:
         return False
     execution_cutoff = OPEN_PLAN_EXECUTION_CUTOFF_BY_LEG.get(
         leg, OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF
@@ -1451,10 +1359,10 @@ def _local_position_blocks_open_plan_broadcast(
 
 
 def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_orders: Any) -> None:
-    """打印【最终结果】：先判A>C>E静态计划；三腿均无候选时才允许D盘中执行。"""
+    """打印【最终结果】：按A>C>E判断静态计划。"""
     try:
-        cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        mode_name = "A_C_E_D"
+        load_json_config(PROJECT_ROOT / "config" / "config.json")
+        mode_name = "_".join(ACE_LEG_PRIORITY)
         readable = f"{action_date_compact[:4]}-{action_date_compact[4:6]}-{action_date_compact[6:]}" \
             if len(action_date_compact) == 8 else action_date_compact
 
@@ -1467,7 +1375,7 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
                 "======================== 最终结果 ========================",
                 f"操作日({readable})  正式组合：{mode_name}",
                 f"判定：{stop_reason}",
-                f"开仓计划：⏸ 无 —— {blocked_by}；A/C/E候选仅供审计，D不启动",
+                f"开仓计划：⏸ 无 —— {blocked_by}；A/C/E候选仅供审计",
                 "已有持仓的退出仍按原规则执行，须通过账户及成交核验。",
                 "=" * 60,
             ]))
@@ -1477,6 +1385,9 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
         abc_rows: list[dict[str, Any]] = []
         if buy_orders is not None and not buy_orders.empty:
             for _, r in buy_orders.iterrows():
+                leg = str(r.get("strategy_leg", "")).strip().upper()
+                if leg not in AC_LEGS:
+                    continue  # 旧缓存不能将退役策略归入A或挤掉有效的E计划。
                 shares = int(r.get("round_lot_shares", r.get("estimated_shares", 0)) or 0)
                 price = float(r.get("reference_price", 0.0) or 0.0)
                 if shares <= 0 or price <= 0:
@@ -1492,7 +1403,7 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
                 except Exception:
                     exit_date = ""
                 abc_rows.append({
-                    "strategy": str(r.get("strategy_leg", "")) or "ABC",
+                    "strategy": leg,
                     "ts_code": str(r.get("ts_code", "")),
                     "name": str(r.get("name", "")),
                     "shares": shares,
@@ -1517,8 +1428,8 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
                 "exit_rule": str(e_sig.get("planned_exit_rule", "T+2_close")),
             }
         # 腿序 A > C > E：A/C计划均先于E。
-        _a_rows = [r for r in abc_rows if str(r.get("strategy", "")).strip().upper() != "C"]
-        _c_rows = [r for r in abc_rows if str(r.get("strategy", "")).strip().upper() == "C"]
+        _a_rows = [r for r in abc_rows if r["strategy"] == "A"]
+        _c_rows = [r for r in abc_rows if r["strategy"] == "C"]
         if _a_rows:
             mode1_buys = _a_rows
         elif _c_rows:
@@ -1543,10 +1454,10 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
             note = "有旧策略仓尚未实际清空，取消衔接开仓"
         elif not mode1_buys:
             final_buys = []
-            note = "账户无旧策略仓，A/C/E均无开仓计划；后续仅按组合状态机判断D盘中路径"
+            note = "账户无旧策略仓，A/C/E均无开仓计划"
         else:
             final_buys = mode1_buys
-            note = "按腿序A>C>E取第一个收盘后候选；存在任一候选/计划时D全日关闭"
+            note = "按腿序A>C>E取第一个收盘后候选"
 
         expired_buys = (
             list(final_buys)
@@ -1580,8 +1491,7 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
             out.append(
                 "开仓计划：❌ 当前无 —— 原计划"
                 f"{expired.get('strategy','')} {expired.get('ts_code','')} {expired.get('name','')}"
-                "已过执行窗口且未成交；不追买。该候选仍按全日互斥规则阻断D，"
-                "D今日不扫描也不开仓"
+                "已过执行窗口且未成交；不追买。"
             )
         elif not final_buys:
             out.append("开仓计划：❌ 无 —— A/C/E均无开仓计划")
@@ -1856,80 +1766,34 @@ def _build_candidate_choice_lines(
     return lines
 
 
-def _d_rule_block_reason(action_date: str, day_label: str, positions: list[dict[str, Any]]) -> str:
-    """操作日D因方案甲状态或M占用而不启动的原因（只读、只做展示）；空串=规则允许D从09:30启动。
-
-    与组合状态机 BLOCK_D_INTRADAY_MONITOR 同口径（M计划=SIGNAL_READY且有候选，同 has_m_plan_today）；
-    持仓和A/C/E计划另由流程图【0】【1】表示。positions 是调用方已读的未平仓持仓。"""
-    try:
-        gate_mode = _ace_gate_mode_for(action_date)
-        if gate_mode == ACE_GATE_REDUCED:
-            return (f"方案甲停手期（影子净值低于60日均线），ACE按"
-                    f"{_entry_pct_text(ace_base_target_pct(gate_mode), 1.0)}小仓执行，D{day_label}不启动")
-        if gate_mode != ACE_GATE_FULL:
-            return f"方案甲判定无效（缺失、过期或版本不符），A/C/E/D都不开新仓，D{day_label}不启动"
-        from src.rolling_signal_store import latest_signal_for_buy_date
-
-        signal = latest_signal_for_buy_date(M_SIGNAL_RECENT_PATH, str(action_date)) or {}
-        if (str(signal.get("status", "")) == SIGNAL_READY and signal.get("candidates")) or any(
-                position_in_family(position, M_LEG) for position in positions):
-            return f"M持仓或M开仓计划占用资金，D{day_label}不启动（D只在账户含M完全空仓时运行）"
-        return l_blocks_d_reason(action_date, positions, day_label)   # ACE+M+L：L持仓或L计划同样不让D启动
-    except Exception as exc:
-        return f"D能否启动读取失败（只影响本条显示，不影响交易）：{exc}"
-
-
-def _d_chain_text(blocked, d_holding, selected_leg, d_block_reason, day_label) -> str:
-    """开仓决策链里D这一行：写明D为什么不启动；只做展示。"""
-    if d_holding:
-        return "已有D策略仓，串行资金门禁生效"
-    if blocked:
-        return "不启动｜券商仍有本系统策略仓"
-    if selected_leg:
-        return f"不启动｜{day_label}已有{selected_leg}正式开仓计划，按全日互斥D不扫描、不记录、不下单"
-    if d_block_reason:
-        return f"不启动｜{d_block_reason}"
-    return "规则允许启动｜09:30起盘中扫描，满足正式条件才开仓"
-
-
 def _log_decision_chain_lines(
     signal_date, blocked, execution_expired, original_final_buy, broadcast_selected, execution_block_reason,
-    action_date, path_tag, d_holding, candidate_text, hold_line, equity_curve_stop_reason, final_buy,
-    selected_leg, day_label, live_sizing, d_block_reason="",
+    action_date, path_tag, candidate_text, hold_line, equity_curve_stop_reason, final_buy,
+    selected_leg, day_label, live_sizing,
 ):
-    """拼出决策优先级流程图、逐腿决策链和最终开仓计划，作为一条多行日志输出（从 _log_decision_chain_summary 拆出）。
-    2026-11-24：D被方案甲停手、M占用等挡住时，【2】和D那一行写明原因（以前只写“不触发｜无候选”，像是扫描过没找到）。"""
+    """拼出决策优先级流程图、逐腿决策链和最终开仓计划，作为一条多行日志输出。"""
     # 流程图、逐腿决策链、最终计划必须作为同一条多行日志原子输出；
     # 周期播报时三块一起出现，不能只剩最终摘要。
     bottom = "┃━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    d_allowed = not blocked and not selected_leg and not d_block_reason
     lines = [
         "┃━━━━━━━━━━━━ 决策优先级流程图 ━━━━━━━━━━━━",
         f"┃ 信号日：{signal_date}；操作日：{action_date or '未知'}",
-        "┃ 当前互斥顺序：①持仓 > ②非D候选/计划(A>C>E) > ③D盘中",
+        "┃ ACE互斥顺序：①已有持仓 > ②候选/计划(A>C>E)",
         "┃",
-        "┃ 【0】券商仍有本系统策略仓？",
-        f"┃   ├─ 是 → 不开新仓，确认实际清仓后再等待下一候选{path_tag if blocked else ''}",
+        "┃ 【0】券商仍有ACE策略仓？",
+        f"┃   ├─ 是 → ACE不开新仓，确认实际清仓后再等待下一候选{path_tag if blocked else ''}",
         "┃   └─ 否",
         "┃        ↓",
         "┃ 【1】今日存在A/C/E正式候选或开仓计划？",
-        "┃   ├─ 是 → 按A>C>E取首个计划执行；D全日不扫描、不记录、不下单"
+        "┃   ├─ 是 → 按A>C>E取首个计划执行"
         + (path_tag if selected_leg and not blocked else ""),
-        "┃   └─ 否",
-        "┃        ↓",
-        "┃ 【2】D今日能启动吗？（方案甲停手期、M有持仓或开仓计划时不启动）",
-        "┃   ├─ 否 → D全日不扫描、不记录、不下单"
-        + (f"｜{d_block_reason}{path_tag}" if d_block_reason else ""),
-        "┃   └─ 能 → 09:30起盘中扫描/记录，满足正式条件才允许开仓",
-        f"┃        ├─ D已成交 → 写入持仓并回到【0】{path_tag if d_holding else ''}",
-        f"┃        └─ D未成交/未触发 → 空仓{path_tag if d_allowed else ''}",
+        f"┃   └─ 否 → ACE不开新仓{path_tag if not selected_leg and not blocked else ''}",
         bottom,
         "┃",
         "┃━━━━━━━━━━━━━━ 开仓决策链 ━━━━━━━━━━━━━━",
         f"┃ ① A主策略：{candidate_text['A']}",
         f"┃ ② C强势龙头：{candidate_text['C']}",
         f"┃ ③ E策略：{candidate_text['E']}",
-        f"┃ ④ D盘中兜底：{_d_chain_text(blocked, d_holding, selected_leg, d_block_reason, day_label)}",
         "┃ 账户空仓时首选："
         + (
             _format_strategy_candidate(
@@ -1949,8 +1813,7 @@ def _log_decision_chain_lines(
         lines.append(
             "┃ ★ 当前不开仓：原计划"
             f"{_format_strategy_candidate(str(original_final_buy.get('strategy', '?')), original_final_buy)}"
-            "已过执行窗口且未成交，不追补；该候选仍按全日互斥规则阻断D，"
-            "D今日不扫描也不开仓"
+            "已过执行窗口且未成交，不追补。"
         )
     elif execution_block_reason and original_final_buy:
         lines.append(
@@ -1962,7 +1825,7 @@ def _log_decision_chain_lines(
         lines.append(
             f"┃ ★ 不开新仓：{stop_label(equity_curve_stop_reason)}，候选"
             f"{_format_strategy_candidate(str(original_final_buy.get('strategy', '?')), original_final_buy)}"
-            f"不执行，D也不启动｜{equity_curve_stop_reason}"
+            f"不执行｜{equity_curve_stop_reason}"
         )
     elif final_buy:
         if str(final_buy.get("strategy", "")) == "A":
@@ -1970,8 +1833,7 @@ def _log_decision_chain_lines(
             lines.append("┃ 分仓规则：方案甲正常期，A、L同日异票开仓按L六A四，停手及连亏另计")
         lines.append(f"┃ ★ 开仓计划：{_format_live_plan_line(final_buy, live_sizing)}")
     else:
-        d_tail = d_block_reason or ("" if d_holding else "D按规则09:30起盘中扫描，满足正式条件才开仓")
-        lines.append(f"┃ ★ {day_label}A/C/E均无开仓计划" + (f"；{d_tail}" if d_tail else ""))
+        lines.append(f"┃ ★ {day_label}A/C/E均无开仓计划")
     lines.append(bottom)
     logger().info("\n".join(lines))
 
@@ -2118,14 +1980,6 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
         selected_leg = str(selected.get("strategy", "")) if selected else ""
         actual_leg = str(final_buy.get("strategy", "")) if final_buy else ""
         path_tag = " ◄―本次路径"
-        d_holding = any(
-            str(position.get("strategy_leg", "")).strip().upper() == "D"
-            for position in positions
-        )
-        d_block_reason = (
-            "" if blocked or selected_leg or d_holding
-            else _d_rule_block_reason(str(action_date), day_label, positions)
-        )
         candidate_text: dict[str, str] = {}
         for leg in ACE_STATIC_LEGS:
             candidate = broadcast_candidates.get(leg)
@@ -2154,8 +2008,8 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
 
         _log_decision_chain_lines(
             signal_date, blocked, execution_expired, original_final_buy, broadcast_selected,
-            execution_block_reason, action_date, path_tag, d_holding, candidate_text, hold_line,
-            equity_curve_stop_reason, final_buy, selected_leg, day_label, live_sizing, d_block_reason,
+            execution_block_reason, action_date, path_tag, candidate_text, hold_line,
+            equity_curve_stop_reason, final_buy, selected_leg, day_label, live_sizing,
         )
 
         global _last_final_plan
@@ -2175,7 +2029,6 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             "broadcast_candidates": broadcast_candidates,
             "readonly_candidate_reasons": readonly_reasons,
             "candidate_artifacts": _plan_candidate_artifacts(signal_date),
-            "d_notice": "D" + _d_chain_text(blocked, d_holding, selected_leg, d_block_reason, day_label),
             "plan_holdings": plan_holding_line(positions),
         }
         return _last_final_plan
@@ -2187,23 +2040,6 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
 _last_final_plan: dict[str, Any] | None = None
 _PLAN_PUSH_STATE = PROJECT_ROOT / "data" / "state" / "open_plan_push.json"
 _MISSED_OPEN_ALERT_STATE = PROJECT_ROOT / "data" / "state" / "missed_open_alert.json"
-
-
-def _d_candidate_gate_line(
-    *,
-    day_label: str,
-    mode1_buy: dict[str, Any] | None,
-) -> str:
-    """决策链里的D候选门；只描述候选占用，持仓/过期状态由调用方覆盖。"""
-
-    if mode1_buy:
-        leg = str(mode1_buy.get("strategy", "A/C/E") or "A/C/E")
-        return (
-            f"阻断｜{day_label}已有{leg}正式开仓计划 "
-            f"{mode1_buy.get('ts_code', '')} {mode1_buy.get('name', '')}；"
-            "D全日不扫描、不记录、不下单"
-        )
-    return "允许｜全策略均无正式开仓计划时启动盘中监控（仍需实时行情+风控校验）"
 
 
 def _plan_push_already_sent(action_date: str, occasion: str) -> bool:
@@ -2232,7 +2068,7 @@ def _retry_morning_plan_notification_if_needed(source: str) -> None:
 
 
 def _notify_missed_open_window_if_needed(source: str) -> None:
-    """候选窗口后计划仍零成交时告警；不追补静态候选，D仍全日关闭。"""
+    """候选窗口后计划仍零成交时告警；不追补静态候选。"""
     now = now_beijing()
     if not is_trade_day(now.date()) or not (
         datetime.time(9, 35) <= now.time() < datetime.time(14, 40)
@@ -2255,7 +2091,6 @@ def _notify_missed_open_window_if_needed(source: str) -> None:
         or has_open_local_position("ACE")
         or bool(load_pending_buys())
         or _pov_active_today()
-        or _d_relay_pair_active_today()
     ):
         return
     key = f"{today_str}-{final_buy.get('strategy','')}-{final_buy.get('ts_code','')}"
@@ -2269,8 +2104,7 @@ def _notify_missed_open_window_if_needed(source: str) -> None:
     body = (
         f"{source}发现今日原计划为策略{final_buy.get('strategy','')} "
         f"{final_buy.get('ts_code','')} {final_buy.get('name','')}，但09:20/09:30执行窗口内"
-        "未完成开仓且当前无策略持仓/在途买单。系统不会在盘中追补已过期的静态候选，避免偏离回测；"
-        "该候选仍按全日互斥规则阻断D，D今日不扫描、不记录、不下单。"
+        "未完成开仓且当前无策略持仓/在途买单。系统不会在盘中追补已过期的静态候选，避免偏离回测。"
     )
     sent = _notify("buy_result", title, body, level="critical")
     if sent:
@@ -2337,7 +2171,7 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     rule_pct = _entry_pct_text(ace_base_target_pct(gate_mode), 1.0)
     if gate_mode == ACE_GATE_REDUCED:
         phase = "方案甲停手期"
-        phase_line = f"【{phase}·ACE缩仓执行】ACE规则目标{rule_pct}，实际预算以执行前定仓为准；D不启动。"
+        phase_line = f"【{phase}·ACE缩仓执行】ACE规则目标{rule_pct}，实际预算以执行前定仓为准。"
     elif gate_mode == ACE_GATE_FULL:
         phase = "方案甲正常期"
         if joint:
@@ -2351,14 +2185,14 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
                 phase_line += f"若晚间L形成不同票的有效计划，A基础目标改为{_entry_pct_text(AL_A_TARGET_PCT, 1.0)}。"
     else:
         phase = "方案甲判定无效"
-        phase_line = f"【{phase}】ACE禁止新开仓，D不启动；M按独立规则判断。"
+        phase_line = f"【{phase}】ACE禁止新开仓；M按独立规则判断。"
     sizing_mode = (plan.get("live_sizing") or {}).get("ace_gate_mode")
     plan_stop = "" if is_close_data_reason(str(equity_curve_stop_reason or "")) else equity_curve_stop_reason
     if fb and (gate_mode not in (ACE_GATE_FULL, ACE_GATE_REDUCED) or plan_stop):
         title = f"⛔ {label}方案甲判定未通过:ACE不开新仓"
         body = (
-            f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行，"
-            f"D也不启动。{plan_stop or '当前无有效的方案甲开仓判定'}。"
+            f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行。"
+            f"{plan_stop or '当前无有效的方案甲开仓判定'}。"
         )
     elif fb and sizing_mode and sizing_mode != gate_mode and not close_block:
         title = f"⚠️ {label}开仓计划待重新定仓:{fb.get('name','')}"
@@ -2371,8 +2205,7 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
         title = f"⚠️ {label}原候选已错过执行窗口:{fb.get('name','')}"
         body = (
             f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}零成交且补仓窗口已结束；"
-            "系统不追买原候选，但该候选仍按全日互斥规则阻断D，"
-            "D今日不扫描、不记录、不下单。"
+            "系统不追买原候选。"
         )
     elif fb and execution_block_reason:
         title = f"⛔ {label}候选不可执行:{fb.get('name','')}"
@@ -2383,7 +2216,7 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
         )
     elif fb and close_block:  # 2026-12-10 收盘数据核对：没通过时ACE、M不开新仓
         title = f"⛔ {label}收盘数据核对未通过:ACE、M不开新仓"
-        body = f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行，D也不启动。{close_block}。"
+        body = f"{_format_strategy_candidate(str(fb.get('strategy', '?')), fb)}入选但不执行。{close_block}。"
     elif fb:
         _ls = plan.get("live_sizing")
         if _ls is not None and int(_ls.get("shares", 0) or 0) <= 0:
@@ -2400,13 +2233,12 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     m_line, m_first = _m_plan_line(action, ace_active=ace_notice_has_plan(notice_plan, gate_mode),
                                    plan=budget_plan, framework_kwargs=l_kwargs)
     title = combined_plan_title(title, label, notice_plan, gate_mode, m_first, l_first)
-    d_notice = plan.get("d_notice", "").replace("明日", "").replace("今日", "")
     recovery_title = title
-    if "无新开仓计划" in title and ("允许启动" in d_notice or "等晚上龙虎榜" in l_line):
+    if "无新开仓计划" in title and "等晚上龙虎榜" in l_line:
         recovery_title = f"📋 {label}暂无静态开仓计划"
     recovery_m = "M：无候选。" if m_line.startswith("M：无候选（") else m_line.split("。按顺序", 1)[0]
     sections = {"方案甲状态": phase_line, "开仓计划": recovery_title, "ACE": body.split("；可用资金", 1)[0],
-                "D": d_notice, "L": l_line.split("。09:20", 1)[0], "M": recovery_m,
+                "L": l_line.split("。09:20", 1)[0], "M": recovery_m,
                 "持仓安排": plan.get("plan_holdings", hold)}
     details = " ".join(item for item in (body, l_line, m_line, f"⚠{hold}" if hold else "") if item)
     return f"{title}｜{phase}", "\n".join(line for line in (phase_line, close_line, details) if line), sections
@@ -2785,7 +2617,6 @@ def report_signal_readiness_summary(signal_date: str) -> None:
             detail = _load_reject_detail(signal_date, suffix)
             if detail:
                 logger().info("  %s：%s", label, detail)
-        _log_d_status_for_signal(signal_date)
         logger().info("----- 信号就绪审计结束 -----")
     except Exception as exc:
         logger().warning("信号就绪审计失败：%s", exc)
@@ -2835,7 +2666,7 @@ def _log_market_environment(signal_date: str) -> None:
             row.get("bj_market_sentiment_level", "NA"),
         )
         logger().info(
-            "  环境结论：市场不是数据阻断项；是否开仓由 A/C 条件和风险过滤继续决定，B已删除。D 盘中策略还会在交易时段单独看实时首板/炸板/情绪。"
+            "  环境结论：市场不是数据阻断项；是否开仓由 A/C 条件和风险过滤继续决定，B已删除。"
         )
     except Exception as exc:
         logger().info("  市场环境读取失败：%s", exc)
@@ -2904,70 +2735,6 @@ def _log_abc_filter_funnel(signal_date: str) -> None:
             logger().info("    %s", stop_point_text(trace, layer))
     except Exception as exc:
         logger().info("  A/C逐层筛选漏斗生成失败：%s", exc)
-
-
-def _log_d_status_for_signal(signal_date: str) -> None:
-    try:
-        now = now_beijing()
-        checklist = _load_ab_checklist(signal_date)
-        planned_count = 0
-        if not checklist.empty and "planned_order_count" in checklist.columns:
-            planned_count = int(float(checklist["planned_order_count"].iloc[0] or 0))
-        in_d_start_window = datetime.time(9, 20) <= now.time() <= datetime.time(14, 55)
-        d_running = _strategy_d_monitor_running()
-        open_positions = [
-            p for p in load_positions()
-            if str(p.get("status", "")).lower() in {"open", "sell_pending"}
-        ]
-        current_plan = _last_final_plan or {}
-        formal_candidate = None
-        if str(current_plan.get("signal_date", "")) == str(signal_date):
-            formal_candidate = current_plan.get("final_buy")
-        if open_positions:
-            held = _describe_holdings(open_positions, with_quote=False)
-            logger().info(
-                "  D策略停止点：已有策略持仓。当前持仓=%s；串行单仓规则优先于其他策略候选判断，"
-                "不启动新的D盘中监控。",
-                held,
-            )
-        elif d_running:
-            config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-            allowed_segments = config.get("strategy_d", {}).get("allowed_market_segments", [])
-            allowed_text = ",".join(str(x) for x in allowed_segments) if isinstance(allowed_segments, list) else "未配置"
-            if formal_candidate or planned_count > 0:
-                reason = (
-                    "检测到非D正式候选/开仓计划但D线程仍在运行；运行中全活动门禁会在"
-                    "下一轮停止线程，不再继续扫描、记录或下单。"
-                )
-            else:
-                reason = "D盘中监控线程正在运行；账户空仓且今日没有非D正式候选/开仓计划。"
-            logger().info("  D策略状态：RUNNING（%s）", reason)
-            logger().info("  D实盘扫描范围：%s；日志中的扫描数量为D当前配置股票池数量。", allowed_text)
-        elif formal_candidate:
-            logger().info(
-                "  D策略停止点：组合状态机。原因：今日已有%s正式候选 %s %s，"
-                "按全日互斥规则D不启动、不扫描、不记录、不下单。",
-                formal_candidate.get("strategy", ""),
-                formal_candidate.get("ts_code", ""),
-                formal_candidate.get("name", ""),
-            )
-        elif planned_count > 0:
-            logger().info(
-                "  D策略停止点：今日已有非D正式候选/开仓计划；"
-                "按全日互斥规则D不启动、不扫描、不记录、不下单。"
-            )
-        elif not in_d_start_window:
-            logger().info(
-                "  D策略停止点：交易时段。原因：当前不是 D 盘中监控时段。D 只在交易日 09:20 组合状态机允许后启动，09:30开始完整跟踪，09:35起WATCH，14:00后真实回封才允许BUY，14:56停止/撤单。"
-            )
-            logger().info(
-                "  D策略后续过滤链：组合状态机允许 -> 09:30起完整实时路径 -> 首板且昨日未涨停 -> 当前封涨停 -> 炸板2~3次(multi_open) -> 首封不早于10:00 -> 当前封板88~132只(strong代理，不含very_strong) -> 14:00后真实回封 -> 成交概率>=80%且可靠 -> 按实时封单金额/流通市值(fd_amount_to_circ_mv)排序 -> LiveOrderGateway二次风控。"
-            )
-            logger().info("  D策略明日判断：若09:20账户空仓且A/C/E均无正式候选，才允许启动D盘中监控；能否下单取决于盘中实时过滤。")
-        else:
-            logger().info("  D策略停止点：组合状态机或实时扫描。当前处于 D 可启动/监控时段，实际是否启动以组合状态机决策明细为准；若已启动，还要看盘中实时基础过滤。")
-    except Exception as exc:
-        logger().info("  D策略状态读取失败：%s", exc)
 
 
 def _value_counts_text(data, column: str) -> str:

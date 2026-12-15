@@ -4,7 +4,6 @@ import ast
 import unittest
 from pathlib import Path
 from tests.daemon_testing import DAEMON_SOURCE_FILES, read_daemon_source
-from tests.d_monitor_testing import D_MONITOR_SOURCE_FILES, read_d_monitor_source
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
@@ -26,10 +25,7 @@ def _expanded_main_source(source: str, tree: ast.Module) -> str:
 
 class UnifiedExecutionArchitectureTests(unittest.TestCase):
     def test_every_live_order_request_has_strategy_and_idempotency_identity(self) -> None:
-        for path in (
-            *DAEMON_SOURCE_FILES,
-            *D_MONITOR_SOURCE_FILES,
-        ):
+        for path in DAEMON_SOURCE_FILES:
             relative = path.relative_to(PROJECT_ROOT).as_posix()
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             missing: list[tuple[int, list[str]]] = []
@@ -90,13 +86,6 @@ class UnifiedExecutionArchitectureTests(unittest.TestCase):
         self.assertNotIn("threading.Thread", functions["_qmt_query_account_positions"])
         self.assertIn('operation="connect_qmt"', functions["_qmt_get"])
 
-    def test_live_d_uses_daemon_position_transaction_callback(self) -> None:
-        daemon_source = read_daemon_source()
-        monitor_source = read_d_monitor_source()
-        self.assertIn("position_recorder=_record_d_position", daemon_source)
-        self.assertIn("if self.live_order and self.position_recorder is None", monitor_source)
-        self.assertIn("self.position_recorder(payload)", monitor_source)
-
     def test_recovery_gate_precedes_every_trading_thread(self) -> None:
         source = read_daemon_source()
         tree = ast.parse(source)
@@ -133,7 +122,6 @@ class UnifiedExecutionArchitectureTests(unittest.TestCase):
             "load_positions()",
             "load_pending_buys()",
             "_load_exit_execution_state()",
-            "_d_relay_pair_load_state()",
             "_pov_load_state()",
         ):
             self.assertIn(local_state_reader, validator_source)
@@ -144,9 +132,7 @@ class UnifiedExecutionArchitectureTests(unittest.TestCase):
         main_source = _expanded_main_source(source, tree)
         first_runtime_watchdog = main_source.index('name="close-watchdog"')
         for required_recovery in (
-            "_d_relay_pair_active_today()",
             "_pov_active_today()",
-            "reconcile_d_orphan_fills()",
             "check_and_close_positions()",
         ):
             self.assertLess(
@@ -155,7 +141,6 @@ class UnifiedExecutionArchitectureTests(unittest.TestCase):
                 f"{required_recovery}必须在交易看门狗前完成",
             )
         startup_close = main_source.index("check_and_close_positions()")
-        self.assertLess(startup_close, main_source.index("_start_d_relay_pair_worker()"))
         self.assertLess(startup_close, main_source.index("_start_pov_worker()"))
 
 

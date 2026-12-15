@@ -4,7 +4,7 @@ from __future__ import annotations
 
 与研究回测（~/A_System_复核/2026-11-11_M大法研究/scripts/m14_verify.py）逐条一致：
 
-ACE（A > C > E > D，选股与退出不变）
+ACE（A > C > E，选股与退出不变）
 - 方案甲允许开仓：目标仓位 82.5%；
 - 方案甲停手（判定文件有效且明确停手）：目标仓位 20%，照常执行 A > C > E 计划；
 - 判定缺失、过期、版本不符等 fail-closed 情形：不开新仓（与原来相同）；
@@ -28,17 +28,17 @@ ACE + M + L 新框架（2026-11-26 用户确认落地，配置 portfolio_framewo
 from typing import Any, Callable, Mapping
 
 # ── 策略腿（2026-11-15 起唯一出处，其它模块引用这里的名字，不再自己写字母组合）──────────────
-# 固定腿序 A>C>E>D（AGENTS.md 第二十五节）：实盘组合状态机按它依次尝试开仓，影子账、停手判定和认证回放按它裁决。
-ACE_LEG_PRIORITY = ("A", "C", "E", "D")
-ACE_LEGS = ACE_LEG_PRIORITY                                               # ACE 家族（含D）
-ACE_STATIC_LEGS = tuple(leg for leg in ACE_LEG_PRIORITY if leg != "D")    # 收盘后冻结计划的腿；D 走盘中路径
+# 固定腿序 A>C>E（AGENTS.md 第二十五节）：实盘组合状态机按它依次尝试开仓，影子账、停手判定和认证回放按它裁决。
+ACE_LEG_PRIORITY = ("A", "C", "E")
+ACE_LEGS = ACE_LEG_PRIORITY                                               # ACE 家族
+ACE_STATIC_LEGS = ACE_LEG_PRIORITY                                        # 收盘后冻结计划的腿
 AC_LEGS = tuple(leg for leg in ACE_STATIC_LEGS if leg != "E")             # 收盘流水线⑥出计划、共用“ABC开仓”动作
 M_LEG = "M"
 L_LEG = "L"
 ALL_LEGS = ACE_LEG_PRIORITY + (M_LEG, L_LEG)                              # 系统会开仓的全部策略腿（L 只在新框架下开仓）
 REPORT_LEGS = ACE_STATIC_LEGS + (M_LEG,)                                  # 日报、对账、警告按腿列出的顺序（现行框架）
 REPORT_LEGS_WITH_L = ACE_STATIC_LEGS + (M_LEG, L_LEG)                     # 新框架下按腿列出的顺序
-REMARK_LEG_MATCH_ORDER = ("E", "D", "A", "C")   # 从委托策略名/备注认腿时的匹配顺序（沿用执行服务原顺序，与开仓腿序无关）
+REMARK_LEG_MATCH_ORDER = ("E", "D", "A", "C")   # 仅用于识别历史委托备注，不授权新开仓
 
 ACE_FULL_TARGET_PCT = 0.825
 ACE_REDUCED_TARGET_PCT = 0.20
@@ -69,9 +69,9 @@ GATE_BLOCKED = "BLOCKED"
 
 
 def first_leg_to_open(openers: Mapping[str, Callable[[], bool]]) -> str | None:
-    """按固定腿序 A>C>E>D 依次调用各腿的开仓函数（返回是否开仓），返回第一条开成的腿；之后的腿不再调用。
+    """按固定腿序 A>C>E 依次调用各腿的开仓函数（返回是否开仓），返回第一条开成的腿；之后的腿不再调用。
 
-    没有给出开仓函数的腿跳过（D 走盘中路径，不在收盘计划里）。
+    没有给出开仓函数的腿跳过。
     """
     for leg in ACE_LEG_PRIORITY:
         opener = openers.get(leg)
@@ -101,7 +101,7 @@ def is_l_position(position: Mapping[str, Any]) -> bool:
 
 
 def fund_family(leg: Any) -> str:
-    """策略腿所属资金族：M、L 各自一族，其余（A/C/E/D 及历史腿）都是 ACE。三族资金分开定仓（L 只在新框架下开仓）。"""
+    """策略腿所属资金族：M、L 各自一族，其余（A/C/E 及历史腿）都是 ACE。三族资金分开定仓（L 只在新框架下开仓）。"""
 
     if is_m_leg(leg):
         return M_LEG
@@ -111,7 +111,7 @@ def fund_family(leg: Any) -> str:
 
 
 def position_in_family(position: Mapping[str, Any], family: str | None) -> bool:
-    """family=None 全部；"ACE" 只看 A/C/E/D 及历史腿；"M" 只看 M；"L" 只看 L。"""
+    """family=None 全部；"ACE" 只看 A/C/E 及历史腿；"M" 只看 M；"L" 只看 L。"""
 
     if family is None:
         return True

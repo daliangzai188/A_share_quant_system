@@ -40,6 +40,7 @@ from src.daemon.common import (
     to_int,
 )
 from src.daemon.state import (
+    _EXIT_ONLY_LEGS,
     _append_pending_buys,
     _has_pending_buy_for_code,
     _mark_live_position_closed,
@@ -54,6 +55,9 @@ from src.daemon.state import (
     record_buy,
 )
 from src.daemon.plans import (
+    _combined_action_rows,
+    _execute_orders_drop_t2_close_sells,
+    _exclude_retired_buy_orders,
     _ace_gate_mode_for,
     _a_allocation,
     _a_split_inputs,
@@ -192,6 +196,9 @@ def _execute_orders_submit_rows(
     """在QMT锁内逐行提交计划单：卖单按买档取价，买单先登记开仓台账，下单后记录结果和待确认委托（从 _execute_orders_inprocess 拆出，语句原样）。"""
     for _, row in executable.iterrows():
         side = str(row["side"]).upper()
+        if side == "BUY" and str(row.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
+            log.error("旧计划中的策略已退役，拒绝买入 %s。", row.get("ts_code", ""))
+            continue
         qty = int(row["quantity"])
         ref_price = float(row.get("last_price", 0.0) or row.get("reference_price", 0.0))
         order_price_type = str(row["price_type"])
@@ -293,40 +300,6 @@ def _execute_orders_submit_rows(
     return accepted_any
 
 
-def _execute_orders_drop_t2_close_sells(tag, allow_t2_close_sell_now, planned_orders, pd, log):
-    """去掉T2收盘卖计划（只允许14:55平仓流程执行）（从 _execute_orders_inprocess 拆出，语句原样）。"""
-    if not allow_t2_close_sell_now and {"side", "planned_action"}.issubset(planned_orders.columns):
-        side_text = planned_orders["side"].astype(str).str.upper()
-        action_text = planned_orders["planned_action"].astype(str).str.upper()
-        risk_text = (
-            planned_orders["risk_flags"].astype(str).str.upper()
-            if "risk_flags" in planned_orders.columns
-            else pd.Series("", index=planned_orders.index)
-        )
-        t2_close_sell = (
-            side_text.eq("SELL")
-            & (
-                action_text.eq("PLAN_SELL_T2_CLOSE")
-                | action_text.eq("PLAN_SELL_D_T2_CLOSE")
-                | action_text.eq("PLAN_SELL_L_T2_CLOSE")
-                | risk_text.str.contains("E_SELL_T2_CLOSE", na=False)
-                | risk_text.str.contains("L_SELL_T2_CLOSE", na=False)
-            )
-        )
-        if t2_close_sell.any():
-            skipped = planned_orders[t2_close_sell]
-            for _, row in skipped.iterrows():
-                log.warning(
-                    "⏸️ [%s] 跳过T2收盘卖计划：%s %s planned_action=%s。该类订单只允许14:55平仓流程执行。",
-                    tag,
-                    row.get("ts_code", ""),
-                    row.get("name", ""),
-                    row.get("planned_action", ""),
-                )
-            planned_orders = planned_orders[~t2_close_sell].copy()
-    return planned_orders
-
-
 def _execute_orders_inprocess(
     planned_orders_path: Path | str,
     confirm: str,
@@ -375,6 +348,7 @@ def _execute_orders_inprocess(
         if skipped:
             log.info("[%s] 跳过非本流程方向订单 %d 条，仅允许 side=%s", tag, skipped, sorted(allowed_upper))
 
+    planned_orders = _exclude_retired_buy_orders(planned_orders)
     planned_orders = _execute_orders_drop_t2_close_sells(
         tag, allow_t2_close_sell_now, planned_orders, pd, log,
     )
@@ -1740,6 +1714,10 @@ def _pov_execute_slice(
     """按累计实际成交额执行一片POV，并在下单前锁死本次最坏委托金额硬顶。"""
     from src.broker_adapter import OrderRequest
 
+    if str(it.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
+        log.warning("策略已退役，按已确认的成交收口，不恢复 %s 补买。", it.get("ts_code", ""))
+        _pov_finalize_item(it, log, "策略已退役，停止补买")
+        return
     submit_deadline = open_buy_pov_submit_deadline(now_beijing())
     ts_code = str(it["ts_code"])
     name_s = str(it.get("name", ""))
@@ -2256,6 +2234,9 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
 
     ts_code = str(s.get("ts_code", ""))
     name_s = str(s.get("name", ""))
+    if str(s.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
+        logger().warning("策略已退役，%s 仅核对旧委托，不补挂。", ts_code)
+        return None
     planned_qty = int(s.get("qty", 0))
     live_cfg = config.get("live_trade", {})
     retry_count = int(s.get("retry_count", 0))
@@ -2376,6 +2357,10 @@ def _premarket_buy_monitor_loop() -> None:
                     _replace_pending_buy_order(order_id, None)
                     continue
                 if getattr(fill, "is_terminal", False):
+                    if str(s.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
+                        logger().info("已退役策略委托 %s 终态未成交，不再补挂。", order_id)
+                        _replace_pending_buy_order(order_id, None)
+                        continue
                     if now_beijing().time() >= datetime.time(9, 30):
                         logger().warning(
                             "[盘前买入监控] %s %s 原委托%s终态未成交，移交实际金额POV。",
@@ -2522,7 +2507,9 @@ def confirm_pending_premarket_buys(confirm_source: str = "09:30") -> None:
                             f"策略={strategy_leg_s} {ts_code} {name_s} "
                             f"持仓{fill.filled_qty}股 成本{fill_price:.2f} 市值{_fmt_wan(amount)}")
             else:
-                if not fill.is_terminal:
+                if fill.is_terminal and str(s.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
+                    logger().info("已退役策略委托 %s 终态未成交，清除记录，不补买。", order_id)
+                elif not fill.is_terminal:
                     logger().warning(
                         "⚠️ [盘前买入确认] %s %s暂未成交（状态=%s），撤单终态不明确，禁止POV并继续监控。",
                         ts_code, confirm_source, fill.status_text,
@@ -2568,6 +2555,7 @@ def handle_combined_order_preview(
             logger().info("组合 planned_orders 无 side 列，跳过：%s", reason)
             return False
 
+        orders = _exclude_retired_buy_orders(orders)
         executable_orders = orders[orders["side"].astype(str).str.upper().isin({"BUY", "SELL"})]
         if executable_orders.empty:
             logger().info("组合计划单无买卖计划，跳过：%s", reason)
@@ -2649,13 +2637,13 @@ def _e_retry_running() -> bool:
 
 
 def _mark_e_retry_resolved(reason: str) -> None:
-    """记录E候选已明确零成交并结束补仓机会；当日D仍保持关闭。"""
+    """记录E候选已明确零成交并结束补仓机会。"""
 
     global _e_retry_resolved_date, _e_retry_resolution_reason
     _e_retry_resolved_date = today_beijing().strftime("%Y%m%d")
     _e_retry_resolution_reason = str(reason or "E延迟开仓已结束且零成交")
     logger().warning(
-        "E候选延迟执行已结束：%s；原候选不追买，但按全日互斥规则D今日仍保持关闭。",
+        "E候选延迟执行已结束：%s；原候选不追买。",
         _e_retry_resolution_reason,
     )
 
@@ -2672,7 +2660,7 @@ def _get_e_buy_ts_codes(decisions) -> list[str]:
     """从组合决策中提取 ALLOW_E_BUY 行对应的标的代码。"""
     if decisions is None or decisions.empty or "action" not in decisions.columns:
         return []
-    rows = decisions[decisions["action"].astype(str) == "ALLOW_E_BUY"]
+    rows = _combined_action_rows(decisions, "ALLOW_E_BUY")
     codes = rows["ts_code"].dropna().astype(str).str.strip().tolist()
     return [c for c in codes if c and c.lower() != "nan"]
 
@@ -2728,6 +2716,9 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
     today_str = today_beijing().strftime("%Y%m%d")
     log = logger()
     _e_place_order_direct.last_terminal_reject = False  # type: ignore[attr-defined]
+    if str(strategy_leg).strip().upper() in _EXIT_ONLY_LEGS:
+        log.error("拒绝用E的延迟买入路径执行已退役策略的旧计划 %s。", ts_code)
+        return False
 
     gateway = LiveOrderGateway(PROJECT_ROOT / "config" / "config.json")
     try:
@@ -2884,18 +2875,16 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
 
     价格条件：当前价（或最新价）≤ 今日开盘价 × 1.02。
     午间11:30-13:00不提交委托，避免券商返回废单；13:00后继续检查。
-    超出条件或超过截止时间时放弃；E候选当日仍按全日互斥规则关闭D。
+    超出条件或超过截止时间时放弃。
     """
     log = logger()
     ts_codes = _get_e_buy_ts_codes(decisions)
     if not ts_codes:
-        log.warning("E延迟开仓：无法获取标的代码，停止E重试；D今日保持关闭。")
+        log.warning("E延迟开仓：无法获取标的代码，停止E重试。")
         _mark_e_retry_resolved("E候选缺少可执行标的代码")
         return
 
-    # 从decisions中提取买入元信息（stock details）
-    import pandas as pd
-    rows = decisions[decisions["action"].astype(str) == "ALLOW_E_BUY"] if not decisions.empty else pd.DataFrame()
+    rows = _combined_action_rows(decisions, "ALLOW_E_BUY")
 
     config = load_json_config(PROJECT_ROOT / "config" / "config.json")
     broker_cfg = config.get("broker", {})
@@ -2915,7 +2904,7 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
             return
 
         if now.time() >= E_DELAYED_CUTOFF:
-            log.warning("E延迟开仓：已过13:30截止时间，放弃开仓；D今日保持关闭。")
+            log.warning("E延迟开仓：已过13:30截止时间，放弃开仓。")
             _mark_e_retry_resolved("E已过13:30延迟开仓截止且零成交")
             return
 
@@ -2932,7 +2921,7 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
         if any(check is None for check in price_checks):
             continue
         if not all(price_checks):
-            log.warning("E延迟开仓：%s 涨幅已超开盘价2%%，放弃开仓；D今日保持关闭。", ts_codes)
+            log.warning("E延迟开仓：%s 涨幅已超开盘价2%%，放弃开仓。", ts_codes)
             _mark_e_retry_resolved("E标的已超过开盘价2%追价上限，补仓机会结束且零成交")
             return
 
@@ -2970,7 +2959,7 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
             return
         if terminal_reject_any:
             log.warning(
-                "E延迟开仓：券商已返回终态废单/终态未成交，停止重复提交同一计划；D今日保持关闭。"
+                "E延迟开仓：券商已返回终态废单/终态未成交，停止重复提交同一计划。"
             )
             _mark_e_retry_resolved("E券商委托已终态废单/终态未成交")
             return

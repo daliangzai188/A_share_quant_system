@@ -1,4 +1,4 @@
-"""计划与门禁（只读）：组合状态机决策、正式开仓动作、D全活动门、平仓计划判断、信号日数据检查、
+"""计划与门禁（只读）：组合状态机决策、正式开仓动作、平仓计划判断、信号日数据检查、
 涨停价估算、方案甲停手门禁。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
@@ -39,9 +39,8 @@ from src.daemon.common import (
     run_script,
 )
 from src.daemon.state import (
-    _d_relay_pair_active_today,
+    _EXIT_ONLY_LEGS,
     _position_manual_exit_only,
-    _pov_active_today,
     _pov_load_state,
     _l_load_state,
     load_pending_buys,
@@ -54,8 +53,7 @@ def st_open_forbidden(ts_code: str, name: Any) -> bool:
 
     判据=名字带ST/退（*ST/ST/退市整理；A股正常中文名不含这些字样，零误伤）。
     信号层照常生成计划（保持与回测口径的对照透明），本闸插在 daemon 全部5个
-    BUY 委托出口，是最后一道拦截；D腿另有涨停幅≈5%反推的加强判据
-    （monitor_strategy_d_intraday，防名字缓存不带前缀的场景）。
+    BUY 委托出口，是最后一道拦截。
     """
     text = str(name or "")
     return ("ST" in text.upper()) or ("退" in text)
@@ -420,40 +418,14 @@ def _configured_exit_pov_handoff_time(live_cfg: dict[str, Any]) -> datetime.time
     return parsed
 
 
-def _strategy_d_force_sell_codes_today() -> set[str]:
-    today_str = today_beijing().strftime("%Y%m%d")
-    try:
-        combined = load_combined_decisions()
-        decisions = combined[0] if combined is not None else None
-        if decisions is None or decisions.empty or not {"action", "strategy_leg"}.issubset(decisions.columns):
-            return set()
-        rows = decisions[
-            (decisions["action"].astype(str) == "PLAN_SELL_D_FIRST")
-            & (decisions["strategy_leg"].astype(str).str.upper() == "D")
-        ]
-        return {
-            str(code)
-            for code in rows.get("ts_code", []).dropna().astype(str).tolist()
-            if str(code)
-        }
-    except Exception as exc:
-        logger().debug("读取D接力让路计划失败：%s", exc)
-        return set()
-
-
 def _has_premarket_close_plan() -> bool:
-    force_d_codes = _strategy_d_force_sell_codes_today()
     for pos in load_positions():
         if _position_manual_exit_only(pos):
             continue
         status = str(pos.get("status", "")).lower()
         if status == "closed":
             continue
-        strategy_leg = str(pos.get("strategy_leg", "")).upper()
-        ts_code = str(pos.get("ts_code", ""))
         if status == "sell_pending":
-            return True
-        if strategy_leg == "D" and ts_code in force_d_codes:
             return True
     return False
 
@@ -587,10 +559,64 @@ def load_combined_decisions():
         return None
 
 
+def _execute_orders_drop_t2_close_sells(tag, allow_t2_close_sell_now, planned_orders, pd, log):
+    """去掉T2收盘卖计划（只允许14:55平仓流程执行）（从 _execute_orders_inprocess 拆出，语句原样）。"""
+    if not allow_t2_close_sell_now and {"side", "planned_action"}.issubset(planned_orders.columns):
+        side_text = planned_orders["side"].astype(str).str.upper()
+        action_text = planned_orders["planned_action"].astype(str).str.upper()
+        risk_text = (
+            planned_orders["risk_flags"].astype(str).str.upper()
+            if "risk_flags" in planned_orders.columns
+            else pd.Series("", index=planned_orders.index)
+        )
+        t2_close_sell = (
+            side_text.eq("SELL")
+            & (
+                action_text.eq("PLAN_SELL_T2_CLOSE")
+                | action_text.eq("PLAN_SELL_D_T2_CLOSE")  # 旧版卖单也须经过收盘平仓门禁
+                | action_text.eq("PLAN_SELL_L_T2_CLOSE")
+                | risk_text.str.contains("E_SELL_T2_CLOSE", na=False)
+                | risk_text.str.contains("L_SELL_T2_CLOSE", na=False)
+            )
+        )
+        if t2_close_sell.any():
+            skipped = planned_orders[t2_close_sell]
+            for _, row in skipped.iterrows():
+                log.warning(
+                    "⏸️ [%s] 跳过T2收盘卖计划：%s %s planned_action=%s。该类订单只允许14:55平仓流程执行。",
+                    tag,
+                    row.get("ts_code", ""),
+                    row.get("name", ""),
+                    row.get("planned_action", ""),
+                )
+            planned_orders = planned_orders[~t2_close_sell].copy()
+    return planned_orders
+
+
+def _exclude_retired_buy_orders(orders):
+    """旧计划仅保留卖出行，实盘和模拟预览都不能再开退役策略的仓。"""
+    if "strategy_leg" not in orders.columns or "side" not in orders.columns:
+        return orders
+    retired = orders["strategy_leg"].astype(str).str.strip().str.upper().isin(_EXIT_ONLY_LEGS)
+    blocked = retired & orders["side"].astype(str).str.strip().str.upper().eq("BUY")
+    if not blocked.any():
+        return orders
+    logger().warning("已拦截旧计划中 %d 条退役策略买单。", int(blocked.sum()))
+    return orders[~blocked].copy()
+
+
+def _combined_action_rows(decisions, action: str):
+    """旧版组合缓存不得触发退役策略开仓或重启后的延迟补买。"""
+    matches = decisions["action"].astype(str).eq(action)
+    if "strategy_leg" in decisions.columns:
+        matches &= ~decisions["strategy_leg"].astype(str).str.strip().str.upper().isin(_EXIT_ONLY_LEGS)
+    return decisions[matches]
+
+
 def has_combined_action(decisions, action: str) -> bool:
     if decisions is None or decisions.empty or "action" not in decisions.columns:
         return False
-    return decisions["action"].astype(str).eq(action).any()
+    return not _combined_action_rows(decisions, action).empty
 
 
 MODE1_OPEN_ACTION_PRIORITY = (
@@ -704,106 +730,8 @@ def _select_unique_buy_order_for_action(
     return orders.iloc[0:0].copy()
 
 
-D_INTRADAY_BLOCKING_BUY_ACTIONS = frozenset({
-    "ALLOW_ABC_BUY_PREVIEW",
-    # 旧缓存若仍出现已退役M动作，保持fail-closed并阻断D，避免把异常缓存
-    # 当作“全策略无候选”；正常状态机永远不会再产生此动作。
-    "ALLOW_M_BUY",
-    "ALLOW_E_BUY",
-})
-
-
-def _d_blocking_buy_actions(decisions) -> list[str]:
-    """返回占用D资金的正式候选动作，兼容未来新增的ALLOW_*_BUY动作。"""
-
-    if decisions is None or decisions.empty or "action" not in decisions.columns:
-        return []
-    blocking: set[str] = set()
-    for _, row in decisions.iterrows():
-        action = str(row.get("action", "")).strip()
-        if action in D_INTRADAY_BLOCKING_BUY_ACTIONS:
-            blocking.add(action)
-            continue
-        # 未来新增策略无需改D核心名单：只要决策行本身是可执行BUY，就按正式
-        # 候选处理。单纯的ALLOW_*_BUY_TODAY状态播报行没有side=BUY，不会误伤。
-        if (
-            action.startswith("ALLOW_")
-            and "BUY" in action
-            and not action.startswith("ALLOW_D_")
-            and str(row.get("side", "")).strip().upper() == "BUY"
-        ):
-            blocking.add(action)
-    return sorted(blocking)
-
-
-def _d_candidate_legs(decisions, blocking_actions: list[str]) -> list[str]:
-    if (
-        decisions is None
-        or decisions.empty
-        or "action" not in decisions.columns
-        or "strategy_leg" not in decisions.columns
-    ):
-        return []
-    rows = decisions[
-        decisions["action"].astype(str).isin(set(blocking_actions))
-    ]
-    legs: set[str] = set()
-    for value in rows["strategy_leg"].dropna().astype(str):
-        for leg in value.upper().replace("+", "/").split("/"):
-            normalized = leg.strip()
-            if normalized and normalized != "D":
-                legs.add(normalized)
-    return sorted(legs)
-
-
-def d_intraday_monitor_gate(decisions) -> tuple[bool, str]:
-    """D全活动总门：持仓、非D候选或非D开仓计划任一存在即全日关闭。"""
-
-    if has_position_bought_today() or has_open_local_position():
-        return False, "已有策略买入成交或未平仓持仓，D不启动、不扫描、不记录、不下单"
-    if decisions is None or decisions.empty or "action" not in decisions.columns:
-        return False, "组合状态机决策为空，无法确认D全活动权限"
-    if has_combined_action(decisions, "PLAN_SELL_D_FIRST"):
-        return False, "组合状态机仍要求先处理D持仓"
-    if _d_relay_pair_active_today():
-        return False, "D接力成对POV仍在执行/待恢复，D新监控关闭"
-    pending = load_pending_buys()
-    if pending:
-        return False, f"今日仍有{len(pending)}笔非D开仓买单待确认，D全活动关闭"
-    if _pov_active_today():
-        return False, "今日非D开仓POV仍在执行/待恢复，D全活动关闭"
-
-    conflicting = _d_blocking_buy_actions(decisions)
-    if conflicting:
-        legs = _d_candidate_legs(decisions, conflicting)
-        return False, (
-            f"今日存在非D正式候选/开仓计划={','.join(legs) or '/'.join(conflicting)}；"
-            "按全日互斥规则，D不启动、不扫描、不记录、不下单"
-        )
-    if has_combined_action(decisions, "BLOCK_D_INTRADAY_MONITOR"):
-        reason = "组合状态机明确阻断D盘中活动"
-        if "reason" in decisions.columns:
-            blocked = decisions[
-                decisions["action"].astype(str).eq("BLOCK_D_INTRADAY_MONITOR")
-            ]
-            reasons = blocked["reason"].dropna().astype(str).str.strip()
-            reason_text = "；".join(value for value in reasons.tolist() if value)
-            if reason_text:
-                reason = reason_text
-        return False, reason
-    if has_combined_action(decisions, "ALLOW_D_INTRADAY_MONITOR"):
-        return True, "无持仓、无非D正式候选且今日无非D开仓计划，D允许扫描、记录和入场"
-    return False, "组合状态机未明确授权D盘中活动"
-
-
-def d_intraday_entry_gate(decisions) -> tuple[bool, str]:
-    """D每轮BUY门禁与扫描总门完全同源，不再存在候选过期后的动态放行。"""
-
-    return d_intraday_monitor_gate(decisions)
-
-
 def has_open_local_position(family: str | None = None) -> bool:
-    """family=None 含全部策略（含M）；"ACE" 只看A/C/E/D；"M" 只看M。"""
+    """family=None 含全部策略（含M）；"ACE" 只看A/C/E（历史仓位也受保护）；"M" 只看M。"""
     return any(
         str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, family)
         for p in load_positions()
@@ -898,24 +826,6 @@ def _estimate_limit_up_price(quote: Any, ts_code: str, name: str = "") -> float:
     if pre_close <= 0:
         return 0.0
     return _round_stock_price(pre_close * (1 + _limit_up_pct_for_stock(ts_code, name)))
-
-
-def blocks_d_for_opening_plan(decisions) -> bool:
-    """识别D是否因当日任意非D正式候选/开仓计划而全活动关闭。"""
-    if decisions is None or decisions.empty or "action" not in decisions.columns:
-        return False
-    actions = decisions["action"].astype(str)
-    if _d_blocking_buy_actions(decisions):
-        return True
-    if not actions.eq("BLOCK_D_INTRADAY_MONITOR").any():
-        return False
-    reason_text = ""
-    if "reason" in decisions.columns:
-        reason_text = " ".join(decisions["reason"].fillna("").astype(str).tolist())
-    return any(
-        keyword in reason_text
-        for keyword in ("开仓", "同一资金", "A/C", "A/B/C", "E")
-    )
 
 
 def _load_e_signal_for_signal_date(signal_date: str) -> dict[str, Any] | None:

@@ -6,11 +6,11 @@
   - 在候选宇宙里保留板块neutral，对换手率高、封单比例低做等权日内分位评分
   - 保留V13四项单项门禁；倍率1.2~2且炸板2~3次时直接空仓，不回补第二名
   - T+1开盘买入；按命中规则在T+2或T+3收盘卖出
-  - 仅在 A/C/D 均未占用资金时触发；B已删除
+  - 仅在 A/C 均未占用资金时触发；B已删除
   - 关键字段、成交可靠性或完整数据任一不满足时拒绝生成信号
 
 触发时机：
-  每日 15:30 后运行（A/C daily ops 和 D 盘中监控均已完成后）
+  每日 15:30 后运行（A/C daily ops 完成后）
 
 输出：
   reports/strategy_e/e_signals_recent.json    最近10个交易日E信号（滚动覆盖）
@@ -74,7 +74,6 @@ DAILY_OPS_DIR = PROJECT_ROOT / "reports" / "paper_trade" / "ab_filtered_daily_op
 OUTPUT_DIR = PROJECT_ROOT / "reports" / "strategy_e"
 ROLLING_SIGNAL_PATH = OUTPUT_DIR / "e_signals_recent.json"
 RUN_STATUS_PATH = OUTPUT_DIR / "e_signal_runs_recent.json"
-STRATEGY_D_SIGNAL_DIR = PROJECT_ROOT / "reports" / "strategy_d"
 
 POSITION_PCT = ACE_FULL_TARGET_PCT
 E_MIN_CIRC_MV = 0       # 不设下限
@@ -117,7 +116,7 @@ E_RESEARCH_AUDIT = {
 # ── segment_retreat_state_bucket 计算 ────────────────────────────────────────
 
 
-# ── ABCD 空闲状态检测 ─────────────────────────────────────────────────────────
+# ── A/C 空闲状态检测 ─────────────────────────────────────────────────────────
 
 def load_open_positions() -> list[dict[str, Any]]:
     if not POSITIONS_PATH.exists():
@@ -137,7 +136,7 @@ def has_ac_planned_order(signal_date: str, legs: tuple[str, ...]) -> bool:
     """A/C daily ops 是否为 signal_date 生成了 `legs` 中某条腿的计划委托。
 
     `legs` 必须由调用方按腿序显式声明——**只有排在自己前面的腿才有资格挡住
-    本腿的信号**。当前可执行腿序为A>C>E>D，因此A、C都排在E之前；任一腿
+    本腿的信号**。当前可执行腿序为A>C>E，因此A、C都排在E之前；任一腿
     已形成今日计划时，E只做反事实候选检查，不生成占用资金的正式信号。
 
     旧 B 计划只能人工退出、不占用新开仓资金，一律排除。
@@ -165,71 +164,8 @@ def has_ac_planned_order(signal_date: str, legs: tuple[str, ...]) -> bool:
     return False
 
 
-def has_d_position_today(signal_date: str, open_positions: list[dict[str, Any]]) -> bool:
-    """D策略是否在 signal_date 已建仓。"""
-    for pos in open_positions:
-        if str(pos.get("strategy_leg", "")) == "D" and str(pos.get("signal_date", "")) == signal_date:
-            return True
-    return False
-
-
-def load_d_intraday_status(signal_date: str) -> dict[str, Any]:
-    """读取D盘中信号结果；D失败不占用资金，允许E继续判断。"""
-    path = STRATEGY_D_SIGNAL_DIR / f"intraday_signals_{signal_date}.csv"
-    result: dict[str, Any] = {
-        "path": str(path),
-        "exists": path.exists(),
-        "has_buy_signal": False,
-        "has_filled": False,
-        "has_failed": False,
-        "summary": "",
-    }
-    if not path.exists():
-        return result
-    try:
-        df = pd.read_csv(path)
-    except Exception as exc:
-        result["summary"] = f"D盘中信号文件读取失败：{exc}"
-        return result
-    if df.empty or "signal_type" not in df.columns:
-        return result
-
-    buy_df = df[df["signal_type"].astype(str).str.upper().eq("BUY")].copy()
-    if buy_df.empty:
-        return result
-    result["has_buy_signal"] = True
-
-    status = buy_df.get("order_status", pd.Series("", index=buy_df.index)).fillna("").astype(str)
-    filled_qty = pd.to_numeric(
-        buy_df.get("filled_qty", pd.Series(0, index=buy_df.index)),
-        errors="coerce",
-    ).fillna(0)
-    filled_amount = pd.to_numeric(
-        buy_df.get("filled_amount", pd.Series(0.0, index=buy_df.index)),
-        errors="coerce",
-    ).fillna(0.0)
-
-    has_filled = bool(status.isin({"FILLED", "PENDING_OR_PARTIAL"}).any() and (filled_qty > 0).any())
-    has_failed = bool(
-        status.isin({"REJECTED_TERMINAL", "REJECTED_BY_QMT", "ORDER_EXCEPTION"}).any()
-        or ((status.ne("FILLED")) & (filled_qty <= 0)).all()
-    )
-    result["has_filled"] = has_filled
-    result["has_failed"] = has_failed and not has_filled
-
-    latest = buy_df.iloc[-1]
-    result["summary"] = (
-        f"{latest.get('ts_code', '')} {latest.get('name', '')} "
-        f"状态={latest.get('order_status', '') or 'UNKNOWN'} "
-        f"成交股数={int(filled_qty.iloc[-1]) if len(filled_qty) else 0} "
-        f"成交金额={float(filled_amount.iloc[-1]) if len(filled_amount) else 0.0:.2f} "
-        f"失败原因={latest.get('failure_reason', '')}"
-    )
-    return result
-
-
 def has_existing_open_position(open_positions: list[dict[str, Any]]) -> bool:
-    """账户是否持有任何未平仓头寸（含前日未卖出的 A/C/D，以及待手动处理的历史B仓）。"""
+    """账户是否持有任何未平仓头寸（含历史持仓及待手动处理的旧仓）。"""
     return len(open_positions) > 0
 
 
@@ -487,7 +423,7 @@ def run_signal_generation(signal_date: str, *, dry_run: bool) -> None:
     if not dry_run:
         migrate_existing_signals()
 
-    # ── 1. 检查 ABCD 是否空闲 ────────────────────────────────────────────────
+    # ── 1. 检查 A/C 是否空闲 ────────────────────────────────────────────────
     open_positions = load_open_positions()
 
     if has_existing_open_position(open_positions):
@@ -500,7 +436,7 @@ def run_signal_generation(signal_date: str, *, dry_run: bool) -> None:
         )
         return
 
-    # 可执行腿序A>C>E>D：A/C任一已有今日计划时，E不再生成正式资金信号，
+    # 可执行腿序A>C>E：A/C任一已有今日计划时，E不再生成正式资金信号，
     # 但finish_occupied_without_e_signal仍会独立计算并记录E反事实候选，确保
     # “被上游阻断”和“E本身无候选”在日志中可区分。
     if has_ac_planned_order(signal_date, legs=AC_LEGS):
@@ -511,26 +447,7 @@ def run_signal_generation(signal_date: str, *, dry_run: bool) -> None:
         )
         return
 
-    if has_d_position_today(signal_date, open_positions):
-        finish_occupied_without_e_signal(
-            signal_date,
-            "D策略今日已建仓，E不触发",
-            dry_run=dry_run,
-        )
-        return
-
-    d_status = load_d_intraday_status(signal_date)
-    if d_status["has_filled"]:
-        finish_occupied_without_e_signal(
-            signal_date,
-            f"D盘中信号已成交或部分成交，E不触发；{d_status['summary']}",
-            dry_run=dry_run,
-        )
-        return
-    if d_status["has_failed"]:
-        print(f"[E信号] D盘中第1名开仓失败，未占用资金，释放给E继续判断。{d_status['summary']}")
-
-    print("[E信号] ABCD 今日均空闲，开始筛选 E 候选。")
+    print("[E信号] A/C 今日均空闲，开始筛选 E 候选。")
 
     # ── 2. 旧算法只保留作日志对照；正式neutral取值来自统一R1特征链 ───────────
     segment_states = compute_segment_retreat_states(signal_date)

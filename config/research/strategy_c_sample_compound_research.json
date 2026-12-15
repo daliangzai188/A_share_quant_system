@@ -12,7 +12,6 @@
   "objective": {
     "baseline_c_trade_count": 61,
     "baseline_c_equity_multiple": 17.908557701363033,
-    "baseline_portfolio_equity_multiple": 12483.978370389923,
     "require_c_trade_count_strictly_higher": true,
     "require_c_equity_multiple_strictly_higher": true,
     "require_portfolio_equity_multiple_strictly_higher": true,
@@ -28,13 +27,11 @@
     "priority": [
       "A",
       "C",
-      "E",
-      "D"
+      "E"
     ],
     "unchanged_legs": [
       "A",
-      "E",
-      "D"
+      "E"
     ],
     "c_entry": "T+1_OPEN",
     "c_exit": "T+3_CLOSE",

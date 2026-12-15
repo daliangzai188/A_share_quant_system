@@ -30,7 +30,7 @@ class StrictAsOfConfigPolicyTests(unittest.TestCase):
         )
         self.assertEqual(
             policy["official_portfolio_certifier"],
-            "research/certify_strategy_c_third_branch_release.py",
+            "research/certify_plan_jia_release.py",
         )
 
     def test_all_shared_research_entrypoints_fail_closed_to_strict(self) -> None:

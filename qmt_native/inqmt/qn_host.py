@@ -44,7 +44,6 @@ QN_PERSIST_INCLUDE = (
     _hre.compile(r'^reports/execution_tracking/[^/]+\.(csv|json)$'),
     _hre.compile(r'^reports/live_execution_audit\.csv$'),
     _hre.compile(r'^reports/live_trade/combined/combined_(decisions|planned_orders|state)_[0-9]{8}\.csv$'),
-    _hre.compile(r'^reports/strategy_d/intraday_signals_[0-9]{8}\.csv$'),
 )
 # Rebuilt after a restart (content not persisted); their inventory is, so identical rebuilds
 # keep their mtime and the producer identity of step 13 stays the same across restarts.

@@ -2,7 +2,7 @@
 对比当前 E2 与创业板 20CM 策略 S 的资金占用择优结果。
 
 固定口径：
-  - A/B/C/D 继续优先，占用资金时 E2/S 都不能开仓。
+  - A/B/C 继续优先，占用资金时 E2/S 都不能开仓。
   - E2 使用当前实盘口径：segment_retreat_state_bucket=neutral，按 circ_mv 升序。
   - S 使用创业板20CM独立上限里较优且事前可见的规则：
     segment_retreat_state_bucket=neutral
@@ -36,20 +36,21 @@ START_DATE = "20240520"
 END_DATE = "20260514"
 INITIAL_EQUITY = 500_000.0
 POSITION_PCT = 0.8
-D_FILL_RATE = 0.8
 
 OUTPUT_DIR = PROJECT_ROOT / "reports" / "strategy_s" / "e2_vs_s"
 CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
-CURRENT_COMBO_CURVE_PATH = (
-    PROJECT_ROOT / "reports" / "strategy_expansion" / "abcd_expansion_selected_e2_equity_curve.csv"
-)
+EXPANSION_DIR = PROJECT_ROOT / "reports" / "strategy_expansion"
+CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abc_expansion_selected_e2_equity_curve.csv"
+if not CURRENT_COMBO_CURVE_PATH.exists():
+    # 旧档仅取分项数据，不得沿用组合收益或已有净值。
+    CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abcd_expansion_selected_e2_equity_curve.csv"
 SOURCE_PATH = PROJECT_ROOT / "reports" / "recent_2y_full_strategy_exclude_st_exclude_amount_ratio_top500_detail.csv"
 
 SCENARIOS = {
-    "current_e2_only": "A/B/C/D空闲时只用E2",
-    "s_only": "A/B/C/D空闲时只用S",
-    "s_first_then_e2": "A/B/C/D空闲时S优先，否则E2",
-    "e2_first_then_s": "A/B/C/D空闲时E2优先，否则S",
+    "current_e2_only": "A/B/C空闲时只用E2",
+    "s_only": "A/B/C空闲时只用S",
+    "s_first_then_e2": "A/B/C空闲时S优先，否则E2",
+    "e2_first_then_s": "A/B/C空闲时E2优先，否则S",
 }
 
 
@@ -99,15 +100,14 @@ def equity_stats(returns: pd.Series) -> dict[str, Any]:
 
 
 def load_base_curve() -> pd.DataFrame:
-    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, dtype={"date": str})
+    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, usecols=["date", "abc_return", "operation_status"], dtype={"date": str})
     curve["date"] = curve["date"].map(clean_date)
     curve = curve[(curve["date"] >= START_DATE) & (curve["date"] <= END_DATE)].copy()
-    for column in ["abc_return", "d_return", "base_return", "combined_return"]:
-        curve[column] = pd.to_numeric(curve[column], errors="coerce").fillna(0.0)
-    curve["abcd_busy"] = curve["operation_status"].astype(str).isin(
+    curve["base_return"] = pd.to_numeric(curve["abc_return"], errors="raise").fillna(0.0)
+    curve["abc_busy"] = curve["operation_status"].astype(str).isin(
         ["HISTORICAL_SIM_FILLED", "POSITION_OCCUPIED_SKIP"]
     ) | (curve["base_return"].abs() > 0)
-    return curve[["date", "abc_return", "d_return", "base_return", "combined_return", "operation_status", "abcd_busy"]]
+    return curve[["date", "abc_return", "base_return", "operation_status", "abc_busy"]]
 
 
 def load_reliable_source() -> pd.DataFrame:
@@ -211,8 +211,8 @@ def simulate_scenario(
         exit_date = ""
         skip_reason = ""
 
-        if bool(base_row["abcd_busy"]):
-            skip_reason = "ABCD_BUSY"
+        if bool(base_row["abc_busy"]):
+            skip_reason = "ABC_BUSY"
         elif expansion_occupied_until and signal_date <= expansion_occupied_until:
             skip_reason = "EXPANSION_POSITION_OCCUPIED"
         else:
@@ -335,7 +335,7 @@ def write_report(summary: pd.DataFrame, yearly: pd.DataFrame) -> None:
         "",
         "## 研究口径",
         f"- 时间范围：{START_DATE} 至 {END_DATE}",
-        "- A/B/C/D 优先；A/B/C/D 占用资金时，E2/S 均跳过。",
+        "- A/B/C 优先；A/B/C 占用资金时，E2/S 均跳过。",
         "- E2规则：segment_retreat_state_bucket=neutral，按 circ_mv 升序。",
         "- S规则：创业板20CM，segment_retreat_state_bucket=neutral，segment_limit_height_rank_bucket=rank_1，按 circ_mv 升序。",
         "- 择优规则不使用未来收益，只比较固定优先级场景。",

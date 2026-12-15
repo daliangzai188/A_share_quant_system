@@ -21,7 +21,7 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             "status": "FROZEN",
             "release_id": "test-release",
             "oos_start_date": "20260105",
-            "strategy_priority_order": ["A", "C", "E", "D"],
+            "strategy_priority_order": ["A", "C", "E"],
         }
         (self.root / "config" / "strategy_release_freeze.json").write_text(
             json.dumps(release), encoding="utf-8"
@@ -72,10 +72,8 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
         self._csv("reports/strategy_e/e_signal_20260105_candidates.csv", [{
             "ts_code": "000005.SZ", "name": "E股", "exit_rule": "fixed_hold3_close",
         }])
-        self._csv("reports/strategy_d/intraday_signals_20260105.csv", [{
-            "signal_type": "BUY", "ts_code": "000001.SZ", "name": "D股",
-            "upper_limit": 11.0, "source": "测试", "filled_qty": 1000,
-            "filled_amount": 11000, "order_status": "FILLED",
+        self._csv("reports/live_trade/combined/combined_planned_orders_20260106.csv", [{
+            "signal_date": "20260105", "strategy_leg": "A", "ts_code": "000003.SZ",
         }])
 
     def _install_daily(self) -> None:
@@ -93,14 +91,14 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             } for code in codes]
             self._csv(f"data/processed/daily_merged_by_date/{date}.csv", rows)
 
-    def test_collects_all_four_legs_and_keeps_priority_counterfactual(self) -> None:
+    def test_collects_all_three_legs_and_keeps_priority_counterfactual(self) -> None:
         self._install_candidates()
         release = load_release(self.root)
         rows = collect_signal_date(self.root, release, "20260105")
-        self.assertEqual([row["strategy_leg"] for row in rows], ["A", "C", "E", "D"])
+        self.assertEqual([row["strategy_leg"] for row in rows], ["A", "C", "E"])
         self.assertTrue(all(row["candidate_status"] == "CANDIDATE" for row in rows))
         self.assertFalse(any(row["account_empty_winner"] for row in rows))
-        self.assertTrue(next(row for row in rows if row["strategy_leg"] == "D")["live_selected"])
+        self.assertTrue(next(row for row in rows if row["strategy_leg"] == "A")["live_selected"])
 
     def test_upsert_is_idempotent_and_resolves_conservative_returns(self) -> None:
         self._install_candidates()
@@ -109,8 +107,8 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
         rows = collect_signal_date(self.root, release, "20260105")
         first = upsert_ledger(self.root, rows)
         second = upsert_ledger(self.root, rows)
-        self.assertEqual(len(first), 4)
-        self.assertEqual(len(second), 4)
+        self.assertEqual(len(first), 3)
+        self.assertEqual(len(second), 3)
         self.assertTrue(second["counterfactual_status"].eq("RESOLVED").all())
         self.assertTrue(second["account_net_return"].astype(float).notna().all())
         e_row = second[second["strategy_leg"].eq("E")].iloc[0]
@@ -119,7 +117,7 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
         winners = second[second["account_empty_winner"].astype(bool)]
         self.assertEqual(
             set(zip(winners["planned_buy_date"].astype(str), winners["strategy_leg"])),
-            {("20260105", "D"), ("20260106", "A")},
+            {("20260106", "A")},
         )
         self.assertGreater(
             float(second.loc[second["strategy_leg"].eq("A"), "account_net_return"].iloc[0]),
@@ -130,12 +128,19 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             True,
         )
 
-    def test_d_not_monitored_is_not_mislabeled_as_no_candidate(self) -> None:
+    def test_legacy_observations_are_preserved_without_recomputing(self) -> None:
+        self._install_candidates()
+        self._install_daily()
         release = load_release(self.root)
         rows = collect_signal_date(self.root, release, "20260105")
-        d = next(row for row in rows if row["strategy_leg"] == "D")
-        self.assertEqual(d["candidate_status"], "NOT_OBSERVED")
-        self.assertEqual(d["source_status"], "NOT_MONITORED")
+        archived = dict(rows[0], strategy_leg="D", counterfactual_status="ARCHIVED",
+                        priority_rank=0, account_net_return=-0.25, account_empty_winner=False)
+        self._csv("reports/oos_shadow/shadow_candidates.csv", [archived])
+        ledger = upsert_ledger(self.root, rows)
+        old = ledger[ledger["strategy_leg"].eq("D")].iloc[0]
+        self.assertEqual(old["counterfactual_status"], "ARCHIVED")
+        self.assertAlmostEqual(float(old["account_net_return"]), -0.25)
+        self.assertEqual(ledger.loc[ledger["account_empty_winner"], "strategy_leg"].tolist(), ["A"])
 
     def test_pre_release_date_is_never_added(self) -> None:
         release = load_release(self.root)

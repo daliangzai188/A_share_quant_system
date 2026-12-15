@@ -116,9 +116,9 @@ class MarketDataBackupTests(unittest.TestCase):
                    "data/raw/stock_basic/stock_basic_all.csv", "data/processed/fill_rate_table.csv",
                    "data/processed/fill_rate_fallback.csv", "data/templates/minute_bars_template.csv",
                    "data/research/history_supplement_20261010/README.md",
-                   "data/research/strategy_d_intraday/mother_pool.csv"]
+                   "data/research/history_supplement_20261010/continued/evidence/remaining_price_discrepancies.csv"]
         excluded = [".env", ".env.local", "data/state/positions.json", "data/database/execution_events.sqlite3",
-                    "logs/trading_daemon.log", "data/research/strategy_d_l2_vendor_sample/book.csv",
+                    "logs/trading_daemon.log", "data/research/l2_vendor_sample/book.csv",
                     "data/raw/adj_factor/20261008.csv", "data/raw/daily/20261008.csv",
                     "data/raw/daily_basic/20261008.csv", "data/raw/limit_list/20261008.csv",
                     "data/processed/daily_merged.csv", "data/processed/daily_merged_by_date/20261008.csv",

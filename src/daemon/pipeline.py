@@ -417,7 +417,6 @@ def _post_market_finish(offline, target_str, failed_steps, target_date, live_fil
     _alert_if_stop_decision_stale(target_str, failed_steps)
 
     # 所有策略步骤结束后只读当日产物，明确区分“候选0只”和“产物未生成/未知”。
-    # D是盘中策略，这里只统计其已有BUY/WATCH记录，不在收盘时补跑D。
     _log_close_pipeline_candidate_summary(target_str)
 
     # 关键检查：今日数据是否真的从 Tushare 入库了

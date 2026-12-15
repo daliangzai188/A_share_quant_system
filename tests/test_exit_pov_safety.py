@@ -1165,7 +1165,7 @@ class ExitExecutionSafetyStateTest(unittest.TestCase):
         save_state.assert_not_called()
         alert.assert_called_once()
 
-    def test_d_relay_can_build_exit_batch_before_default_due_date_only_with_explicit_target(self) -> None:
+    def test_exit_batch_cannot_be_created_before_due_date(self) -> None:
         empty_state = trading_daemon._empty_exit_execution_state()
 
         with patch_daemon(
@@ -1177,24 +1177,14 @@ class ExitExecutionSafetyStateTest(unittest.TestCase):
         ), patch_daemon(
             "_exit_account_fingerprint", return_value="TEST-ACCOUNT"
         ):
-            blocked_without_override = trading_daemon._ensure_exit_batch(
+            not_due = trading_daemon._ensure_exit_batch(
                 "002800.SZ",
                 broker_total=100_000,
                 trade_date="20260716",
                 log=_NoopLog(),
-            )
-            relay_batch = trading_daemon._ensure_exit_batch(
-                "002800.SZ",
-                broker_total=100_000,
-                trade_date="20260716",
-                log=_NoopLog(),
-                target_qty_override=100_000,
             )
 
-        self.assertIsNone(blocked_without_override)
-        self.assertIsNotNone(relay_batch)
-        self.assertEqual(int(relay_batch["target_qty"]), 100_000)
-        self.assertEqual(relay_batch["target_source"], "D_RELAY")
+        self.assertIsNone(not_due)
 
 
 class ExitWatchdogLifecycleTest(unittest.TestCase):
@@ -2213,18 +2203,13 @@ class ExchangePermissionGatewayTest(unittest.TestCase):
         self.assertFalse(preview["reject_reasons"].str.contains("EXCHANGE_NOT_PERMITTED").any())
 
     def test_production_config_explicitly_allows_all_enabled_exchanges(self) -> None:
-        """生产配置必须显式允许沪深市场及北交所，D股票池同时覆盖star和bj。"""
+        """生产配置必须显式允许沪深市场及北交所。"""
         config_path = trading_daemon.PROJECT_ROOT / "config" / "config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
 
         self.assertEqual(
             set(config["live_trade"]["allowed_exchanges"]),
             {"SH", "SZ", "BJ"},
-        )
-        self.assertTrue(
-            {"sh_main", "sz_main", "chi_next", "star", "bj"}.issubset(
-                set(config["strategy_d"]["allowed_market_segments"])
-            )
         )
         self.assertFalse(bool(config["cleaning"]["exclude_bj"]))
 
@@ -2305,17 +2290,17 @@ class LargeExitForceEligibilityTest(unittest.TestCase):
         self.assertEqual(signal_day_amount, 0.0)
 
 
-class StrategyDConditionalExitTest(unittest.TestCase):
-    """普通D只按容量分流，接力D和策略收益口径均不得被改动。"""
+class ConditionalExitTest(unittest.TestCase):
+    """退役仓位仍按原退出日和真实余仓走通用收盘平仓路径。"""
 
-    def test_production_config_enables_d_for_capacity_gated_pov(self) -> None:
+    def test_production_config_has_no_retired_strategy_but_keeps_capacity_limits(self) -> None:
         config_path = trading_daemon.PROJECT_ROOT / "config" / "config.json"
         config = json.loads(config_path.read_text(encoding="utf-8"))
         live_cfg = config["live_trade"]
 
-        self.assertIn("D", live_cfg["exit_pov_strategy_legs"])
+        self.assertNotIn("D", live_cfg["exit_pov_strategy_legs"])
         self.assertEqual(float(live_cfg["exit_pov_trigger_pct"]), 0.01)
-        self.assertIn(
+        self.assertNotIn(
             "D",
             trading_daemon._configured_exit_pov_strategy_legs(live_cfg),
         )
@@ -2447,7 +2432,7 @@ class StrategyDConditionalExitTest(unittest.TestCase):
 
         qmt_get.assert_not_called()
 
-    def test_only_t2_due_d_enters_pov_pool_and_relay_d_stays_out(self) -> None:
+    def test_legacy_config_only_allows_due_nonmanual_positions_in_pov_pool(self) -> None:
         positions = [
             {
                 "order_id": "D-ORDINARY",
@@ -2456,10 +2441,9 @@ class StrategyDConditionalExitTest(unittest.TestCase):
                 "planned_exit_date": "20260803",
             },
             {
-                "order_id": "D-RELAY-T1",
+                "order_id": "D-NOT-DUE",
                 "strategy_leg": "D",
                 "status": "open",
-                # 接力发生在T+1，而D普通计划日仍为T+2；今天日期不相等。
                 "planned_exit_date": "20260804",
             },
             {
@@ -2479,7 +2463,7 @@ class StrategyDConditionalExitTest(unittest.TestCase):
 
         self.assertEqual([position["order_id"] for position in due], ["D-ORDINARY"])
 
-    def test_small_d_stays_at_1455_and_only_above_capacity_triggers(self) -> None:
+    def test_small_position_stays_at_1455_and_only_above_capacity_triggers(self) -> None:
         # 13:00累计成交1亿元、门槛1%：100万元及以下不拆卖，超过才进入POV。
         self.assertFalse(
             trading_daemon._exit_pov_capacity_triggered(1_000_000, 100_000_000, 0.01)
@@ -2487,12 +2471,12 @@ class StrategyDConditionalExitTest(unittest.TestCase):
         self.assertTrue(
             trading_daemon._exit_pov_capacity_triggered(1_000_001, 100_000_000, 0.01)
         )
-        # 错误配置不能把所有小D都提前拆卖，必须回退到1%。
+        # 错误配置不能把所有小仓位都提前拆卖，必须回退到1%。
         self.assertFalse(
             trading_daemon._exit_pov_capacity_triggered(500_000, 100_000_000, 0)
         )
 
-    def test_ordinary_d_1455_uses_real_remaining_position_sell_path(self) -> None:
+    def test_legacy_position_1455_uses_real_remaining_position_sell_path(self) -> None:
         position = {
             "order_id": "D-ORDINARY",
             "ts_code": "002800.SZ",
@@ -2523,13 +2507,10 @@ class StrategyDConditionalExitTest(unittest.TestCase):
             config["broker"],
         )
 
-    def test_d_exit_description_distinguishes_ordinary_and_relay(self) -> None:
+    def test_legacy_close_description_uses_normal_exit(self) -> None:
         ordinary = trading_daemon._exit_method_desc("D", "T+2_close")
-        relay = trading_daemon._exit_method_desc("D", "T+1_open")
 
         self.assertIn("14:55", ordinary)
-        self.assertIn("POV", ordinary)
-        self.assertIn("09:23", relay)
 
 
 class LargeExitFirstSliceTest(unittest.TestCase):

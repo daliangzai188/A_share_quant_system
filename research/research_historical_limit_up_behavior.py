@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""研究个股历史涨停后第2/3日路径能否降低当前ACDE亏损率。
+"""研究个股历史涨停后第2/3日路径能否降低当前ACE亏损率。
 
 研究严格使用 ``history_start <= event_date`` 且 ``T+3 <= signal_date`` 的旧事件，
-以当前A/C/E正式规则、固定A>C>E>D、真实action_date、费用、滑点、T+1和资金占用
+以当前A/C/E正式规则、固定A>C>E、真实action_date、费用、滑点、T+1和资金占用
 回放。脚本只生成研究产物，不会修改正式配置或实盘下单逻辑。
 """
 
@@ -95,7 +95,7 @@ def load_research_config(path: Path) -> dict[str, Any]:
     if bool(payload.get("formal_strategy_auto_apply", True)):
         raise ValueError("历史涨停画像研究禁止自动修改正式策略")
     if tuple(payload.get("priority", [])) != FIXED_PRIORITY:
-        raise ValueError("历史涨停画像研究腿序必须固定为A>C>E>D")
+        raise ValueError("历史涨停画像研究腿序必须固定为A>C>E")
     if str(payload["validation_start"]) <= str(payload["training_end"]):
         raise ValueError("验证期必须严格晚于训练期")
     if not payload.get("rules"):
@@ -196,7 +196,6 @@ def build_current_context(config: Mapping[str, Any]) -> dict[str, Any]:
         window=window,
         feature_path=paths["strict_feature_pool"],
         sentiment_path=paths["market_sentiment"],
-        d_event_path=paths["d_event_source"],
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=monthly_config["market_controller"][
             "minimum_limit_up_count"
@@ -449,9 +448,6 @@ def load_baseline_legs(config: Mapping[str, Any]) -> dict[str, pd.DataFrame]:
         )
         for leg in ("A", "C", "E")
     }
-    legs["D"] = pd.read_csv(
-        resolve_path(data["aligned_d_plan"]), dtype=date_types, low_memory=False
-    )
     return legs
 
 
@@ -509,8 +505,6 @@ def evaluate_rules(
             fallback_plan = build_variant_plan(
                 variants[leg],
                 signal_pool=filtered_pool,
-                d_events=context["d_events"],
-                allowed_action_dates=context["allowed_actions"],
                 cutoff=cutoff,
                 outcome_cache=cache,
             )
@@ -707,7 +701,7 @@ def write_report(
         "当前没有找到可以上线的历史涨停路径硬过滤规则。全候选池没有稳定单调关系，"
         "训练期过门槛的规则在最近一年验证期均未同时改善胜率、平均收益和复利。",
         "",
-        "因此本轮保持正式A/C/E规则不变，D继续执行信号时成交概率门。历史涨停画像只进入"
+        "因此本轮保持正式A/C/E规则不变。历史涨停画像只进入"
         "影子观察，不参与下单。",
         "",
         "## 数据质量",
@@ -730,8 +724,7 @@ def write_report(
         metric_table_row("验证期", baseline["validation"]),
         metric_table_row("完整三年", baseline["full"]),
         "",
-        "基线已使用D历史成交概率不可验证时失败关闭后的174笔A/C/E组合，不再引用旧V16中"
-        "11笔未通过同口径认证的D成交。",
+        "基线为174笔A/C/E组合。",
         "",
         "## 规则搜索",
         "",
@@ -929,7 +922,6 @@ def run(config_path: Path) -> dict[str, Any]:
         "baseline_a_plan": baseline_dir / "a_plans.csv",
         "baseline_c_plan": baseline_dir / "c_plans.csv",
         "baseline_e_plan": baseline_dir / "e_plans.csv",
-        "aligned_d_plan": resolve_path(config["data"]["aligned_d_plan"]),
         "aligned_baseline_summary": resolve_path(
             config["data"]["aligned_baseline_summary"]
         ),
@@ -1008,7 +1000,6 @@ def run(config_path: Path) -> dict[str, Any]:
             "当前窗口内A/C/E实际组合只有174笔，单腿和被规则命中的验证样本更少",
             "训练期过门槛候选均未通过最近一年验证期的胜率、均值和复利联合门禁",
             "历史涨停画像未纳入当次题材、情绪和涨停形态交互，以免本轮扩大搜索造成更强过拟合",
-            "D历史信号时L2队列缺失，继续按当前口径失败关闭，不参加本因子发布判断",
         ],
         "next_action": (
             "保留正式策略；将画像作为影子字段记录，完成至少一个自然月前向样本后，"

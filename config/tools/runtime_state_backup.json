@@ -13,7 +13,6 @@
     {"path": "data/processed/e_capacity_history.json", "kind": "json", "required": false},
     {"path": "data/state/pov_state.json", "kind": "json", "required": false},
     {"path": "data/state/due_positions_ledger.json", "kind": "json", "required": false},
-    {"path": "data/state/d_relay_pair_state.json", "kind": "json", "required": false},
     {"path": "data/state/execution_events.sqlite3", "kind": "sqlite", "required": true},
     {"path": "reports/execution_tracking/trade_execution_plan.csv", "kind": "csv", "required": true},
     {"path": "reports/execution_tracking/buy_execution_slices.csv", "kind": "csv", "required": true},

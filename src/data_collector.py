@@ -94,7 +94,7 @@ class DataCollector:
                     if self._is_permission_error(exc):
                         self.logger.warning(
                             "当前 Tushare 账号没有 adj_factor 权限，本次日线采集将停止采集复权因子。"
-                            "月度ACDE研究的数据门禁仍会失败关闭。原始错误: %s",
+                            "月度ACE研究的数据门禁仍会失败关闭。原始错误: %s",
                             exc,
                         )
                         include_adj_factor = False

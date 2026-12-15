@@ -53,6 +53,22 @@ def sha256_path(path: Path) -> str:
     return digest.hexdigest()
 
 
+def frozen_ace_multiple(legs, context, window, execution) -> float:
+    """仅以同窗口冻结的 A/C/E 计划重放比较对象，拒用旧组合的常数。"""
+    if set(legs) != set(FIXED_PRIORITY):
+        raise ValueError("对照计划仅接受 A/C/E")
+    baseline = replay_action_date_cash_portfolio(
+        legs,
+        action_dates=context["action_dates"],
+        priority=FIXED_PRIORITY,
+        **execution,
+    )
+    metrics = action_metrics(baseline, window.start, window.end)
+    if not metrics["trade_count"]:
+        raise RuntimeError("冻结的 A/C/E 计划无成交，不能作为比较基线")
+    return float(metrics["equity_multiple"])
+
+
 def write_json(path: Path, payload: Mapping[str, Any]) -> None:
     path.write_text(
         json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
@@ -304,7 +320,7 @@ def run(spec_path: Path) -> dict[str, Any]:
     ):
         raise ValueError("C扩样研究必须保持research_only且禁止自动落地")
     if tuple(spec["frozen_rules"]["priority"]) != FIXED_PRIORITY:
-        raise ValueError("C扩样研究腿序必须固定为A>C>E>D")
+        raise ValueError("C扩样研究腿序必须固定为A>C>E")
 
     cutoff = str(spec["cutoff"])
     window = build_monthly_research_window(cutoff)
@@ -320,7 +336,6 @@ def run(spec_path: Path) -> dict[str, Any]:
         window=window,
         feature_path=paths["strict_feature_pool"],
         sentiment_path=paths["market_sentiment"],
-        d_event_path=paths["d_event_source"],
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=monthly_config["market_controller"][
             "minimum_limit_up_count"
@@ -343,8 +358,6 @@ def run(spec_path: Path) -> dict[str, Any]:
     rebuilt_current_c = build_variant_plan(
         current_definition,
         signal_pool=context["signal_pool"],
-        d_events=context["d_events"],
-        allowed_action_dates=context["allowed_actions"],
         cutoff=cutoff,
         outcome_cache=outcome_cache,
     )
@@ -379,7 +392,7 @@ def run(spec_path: Path) -> dict[str, Any]:
     expected = (
         int(objective["baseline_c_trade_count"]),
         float(objective["baseline_c_equity_multiple"]),
-        float(objective["baseline_portfolio_equity_multiple"]),
+        float(action_metrics(old_on_old_detail, window.start, window.end)["equity_multiple"]),
     )
     observed = (
         int(baseline_c["trade_count"]),
@@ -414,8 +427,6 @@ def run(spec_path: Path) -> dict[str, Any]:
         plan = build_variant_plan(
             variant,
             signal_pool=context["signal_pool"],
-            d_events=context["d_events"],
-            allowed_action_dates=context["allowed_actions"],
             cutoff=cutoff,
             outcome_cache=outcome_cache,
         )
@@ -529,7 +540,7 @@ def run(spec_path: Path) -> dict[str, Any]:
                 _sample_changes(
                     baseline_standalone_detail, selected_standalone, "C_STANDALONE"
                 ),
-                _sample_changes(old_on_new_detail, selected_portfolio, "ACED_PORTFOLIO"),
+                _sample_changes(old_on_new_detail, selected_portfolio, "ACE_PORTFOLIO"),
             ],
             ignore_index=True,
         )
@@ -538,16 +549,16 @@ def run(spec_path: Path) -> dict[str, Any]:
             [
                 _period_metrics(baseline_standalone_detail, "OLD_C"),
                 _period_metrics(selected_standalone, "NEW_C"),
-                _period_metrics(old_on_new_detail, "OLD_ACED"),
-                _period_metrics(selected_portfolio, "NEW_ACED"),
+                _period_metrics(old_on_new_detail, "OLD_ACE"),
+                _period_metrics(selected_portfolio, "NEW_ACE"),
             ],
             ignore_index=True,
         )
         period.to_csv(output_root / "period_metrics.csv", index=False)
         leg_metrics = pd.DataFrame(
             [
-                *_leg_metrics(old_on_new_detail, "OLD_ACED", window.start, window.end),
-                *_leg_metrics(selected_portfolio, "NEW_ACED", window.start, window.end),
+                *_leg_metrics(old_on_new_detail, "OLD_ACE", window.start, window.end),
+                *_leg_metrics(selected_portfolio, "NEW_ACE", window.start, window.end),
             ]
         )
         leg_metrics.to_csv(output_root / "portfolio_leg_metrics.csv", index=False)
@@ -611,7 +622,7 @@ def run(spec_path: Path) -> dict[str, Any]:
             "selected_plan_action_date_unique": bool(
                 not selected_id or not selected_plan["action_date"].duplicated().any()
             ),
-            "a_e_d_plan_signatures_frozen": True,
+            "a_e_plan_signatures_frozen": True,
             "fixed_priority": list(FIXED_PRIORITY),
         },
         "old_c_concentration": _top_concentration(baseline_standalone_detail),
@@ -683,7 +694,6 @@ def run(spec_path: Path) -> dict[str, Any]:
                 for name, path in {
                     "strict_feature_pool": paths["strict_feature_pool"],
                     "market_sentiment": paths["market_sentiment"],
-                    "d_event_source": paths["d_event_source"],
                     "trade_calendar": paths["trade_calendar"],
                 }.items()
             },

@@ -8,7 +8,7 @@
    后面各项都用重建出来的研究池，所以是从原始行情一路锁到计划和日报；
 1. 影子账：每日净值、A/C/E每条计划（停手判定、逐笔对账、三级警告共用的那条链）；
 2. 停手判定：每个行动日是否允许开仓（60日均线、滞后6日）；
-3. 实盘组合状态机：同一批候选交给 CombinedLiveEngine，每个行动日下哪一笔单、D是否授权；
+3. 实盘组合状态机：同一批候选交给 CombinedLiveEngine，每个行动日下哪一笔单；
    实盘收盘流水线⑥的A/C选股函数逐日跑同一份研究池，选出的股票必须和影子账计划逐日相同；
 4. M候选单（QMT外重算，src.strategy_m_reference）：check时抽查约十分之一的日子加最近30天，--full 全部重算；
 5. 三级警告用到的全部数值（ACE+M按现行规则和仓位的回放、各腿近12个月、回撤、信号断流）和推出来的警告；
@@ -184,14 +184,14 @@ def require_new_replay(triggers, metrics: dict, *, day: str) -> None:
 
 
 def action_candidate_map(frame, leg: str) -> dict:
-    """把候选映射到真实资金开仓日：A/C/E 在 buy_date 开盘执行，D 在信号日盘中开仓。"""
+    """把候选映射到真实资金开仓日：A/C/E 在 buy_date 开盘执行。"""
     normalized_leg = str(leg).strip().upper()
-    if normalized_leg not in {"A", "C", "D", "E"}:
+    if normalized_leg not in {"A", "C", "E"}:
         raise ValueError(f"未知策略腿：{leg}")
     valid = frame[frame["status"].astype(str).eq("OK")].copy()
     if valid.empty:
         return {}
-    entry_column = "signal_date" if normalized_leg == "D" else "buy_date"
+    entry_column = "buy_date"
     if entry_column not in valid.columns:
         raise KeyError(f"{normalized_leg}候选缺少真实开仓日字段{entry_column}")
     date_text = lambda series: series.astype(str).str.replace(r"\.0$", "", regex=True)
@@ -213,13 +213,13 @@ def make_engine(project_root: Path, framework: str = "ace_m"):
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E_D"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
     }
     if framework == "ace_m_l":
         engine.config["portfolio_framework"] = framework
     engine.load_positions = lambda: []
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E_D"
+    engine.active_strategy_name = lambda: "A_C_E"
     engine.is_b_strategy_removed = lambda: True
     engine.load_today_e_signal = lambda _today: None
     engine.compute_e_preview = lambda _today: {"has_candidate": False, "has_scored_data": True, "neutral_segs": []}
@@ -260,9 +260,6 @@ def live_engine_rows(legs, action_dates, *, framework: str = "ace_m", l_picks: d
             for leg in ("A", "C", "E")}
     dates = sorted(set(str(d) for d in action_dates) | {d for m in maps.values() for d in m})
     engine = make_engine(Path(os.getcwd()), framework)
-    if framework == "ace_m_l":
-        # 历史L首选是冻结信号，不读取真实滚动计划；有计划时D不可启动。
-        engine.has_l_plan_today = lambda day: bool((l_picks or {}).get(str(day)))
     rows = []
     for action_date in dates:
         ac = pd.DataFrame([ac_order(maps[leg][action_date], action_date) for leg in ("A", "C") if action_date in maps[leg]])
@@ -290,14 +287,12 @@ def live_selection_text(root: Path, ds: Path, calendar: Path, start: str, shadow
     from src.acde_rolling_framework import ResearchWindow
 
     monthly = load_monthly_config(root / "config/acde_rolling_optimization.json")
-    empty_d = tmp / "live_selection_empty_d.csv"
-    pd.DataFrame(columns=["trade_date", "ts_code"]).to_csv(empty_d, index=False)
     cal = pd.read_csv(calendar, dtype={"cal_date": str}, low_memory=False)
     opened = sorted(cal[pd.to_numeric(cal["is_open"], errors="coerce").eq(1)]["cal_date"].astype(str))
     first = [d for d in opened[1:] if d >= str(start)][0]
     context = plan_context(window=ResearchWindow("GOLDEN_LIVE_SELECTION", first, END, "shadow", False),
                            feature_path=ds / "strict_feature_pool.csv", sentiment_path=ds / "market_sentiment.csv",
-                           d_event_path=empty_d, calendar_path=calendar,
+                           calendar_path=calendar,
                            minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]))
     pool = context["signal_pool"]
     config = variant_sets()[0]["A"].payload

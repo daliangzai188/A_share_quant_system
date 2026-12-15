@@ -1,7 +1,7 @@
-"""A/C/E/D滚动研究的窗口、真实开仓日与精确现金回放框架。
+"""A/C/E滚动研究的窗口、真实开仓日与精确现金回放框架。
 
 本模块只提供研究口径，不读取或改写生产策略。月度流程只使用36个完整自然月主窗口；
-旧三窗口函数仅为历史证书兼容。所有组合统一按 ``A>C>E>D``、真实 ``action_date``、
+旧三窗口函数仅为历史证书兼容。所有组合统一按 ``A>C>E``、真实 ``action_date``、
 退出日占资、真实现金、申报股数和最低佣金评估。
 """
 
@@ -14,14 +14,13 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from src.fill_model import fill_probability_from_amounts
 from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ACE_LEG_PRIORITY
 from src.mechanical_compound import mechanical_compound
 from src.market_rules import market_segment, orderable_buy_quantity
 from src.trading_fees import stamp_tax_rate_for_date
 
 
-FIXED_PRIORITY = ACE_LEG_PRIORITY  # 固定腿序 A>C>E>D，唯一出处在 src.portfolio_ace_m
+FIXED_PRIORITY = ACE_LEG_PRIORITY  # 固定腿序 A>C>E，唯一出处在 src.portfolio_ace_m
 TOLERANCE = 1e-12
 
 
@@ -209,13 +208,13 @@ def plan_map(
     rows: list[dict[str, Any]] = []
     for raw in frame.to_dict("records"):
         row = dict(raw)
+        declared_leg = str(row.get("strategy_leg", normalized_leg)).strip().upper()
+        if declared_leg != normalized_leg:
+            raise ValueError(f"{normalized_leg}计划混入其他策略腿：{declared_leg}")
         signal_date = normalize_date(row.get("signal_date"))
-        if normalized_leg == "D":
-            derived_action_date = signal_date
-        else:
-            derived_action_date = normalize_date(row.get("buy_date"))
-            if not derived_action_date:
-                derived_action_date = _next_open_date(calendar_dates, signal_date)
+        derived_action_date = normalize_date(row.get("buy_date"))
+        if not derived_action_date:
+            derived_action_date = _next_open_date(calendar_dates, signal_date)
         declared_action_date = normalize_date(row.get("action_date"))
         if declared_action_date and declared_action_date != derived_action_date:
             raise ValueError(
@@ -264,12 +263,12 @@ def replay_action_date_portfolio(
     normalized_legs = tuple(str(value).strip().upper() for value in legs)
     if len(normalized_legs) == len(FIXED_PRIORITY):
         if normalized_priority != FIXED_PRIORITY or set(normalized_legs) != set(FIXED_PRIORITY):
-            raise ValueError("四腿组合priority必须严格固定为A>C>E>D")
+            raise ValueError("三腿组合priority必须严格固定为A>C>E")
     elif len(normalized_legs) == 1:
         if normalized_priority != normalized_legs:
             raise ValueError("单腿回放priority必须与唯一策略腿一致")
     else:
-        raise ValueError("统一回放只接受完整A>C>E>D组合或单腿独立回放")
+        raise ValueError("统一回放只接受完整A>C>E组合或单腿独立回放")
     dates = tuple(sorted({normalize_date(value) for value in action_dates}))
     maps = {
         leg: plan_map(legs[leg], leg, calendar_dates=dates)
@@ -393,7 +392,7 @@ def replay_action_date_portfolio(
 
 def _replay_settle_trade(
     transfer_fee_rate, stamp_tax_schedule, cash, occupied_until, commission, rows, quantity, entry_price,
-    exit_price, stock_return, exit_date, base, fill_fields, selected,
+    exit_price, stock_return, exit_date, base, selected,
 ):
     """按实际股数结算买卖：费用、印花税、复权调整和滑点，记一行成交（从 _replay_one_action_date 拆出，语句原样）。"""
     equity_before = cash
@@ -438,7 +437,6 @@ def _replay_settle_trade(
     rows.append(
         {
             **base,
-            **fill_fields,
             "status": "EXECUTED",
             "quantity": int(quantity),
             "position_ratio": buy_gross / equity_before,
@@ -466,127 +464,11 @@ def _replay_settle_trade(
     return cash, occupied_until
 
 
-def _replay_fill_gate(
-    position_pct, max_position_pct, transfer_fee_rate, cash, occupied_until, quantity_step, commission, rows,
-    fill_fields, gate_quantity, selected, base,
-):
-    """需要成交概率门的计划：按可用现金估算计划股数和成交概率，不过门就记未执行（从 _replay_one_action_date 拆出，语句原样）。"""
-    if normalize_bool(selected.get("fill_gate_required"), False):
-        entry_for_gate = pd.to_numeric(selected.get("entry_price"), errors="coerce")
-        scale_for_gate = pd.to_numeric(
-            selected.get("position_scale", 1.0), errors="coerce"
-        )
-        reliable = normalize_bool(selected.get("fill_input_reliable"), False)
-        estimated = pd.to_numeric(
-            selected.get("estimated_turnover_amount"), errors="coerce"
-        )
-        queue = pd.to_numeric(selected.get("current_queue_amount"), errors="coerce")
-        threshold = pd.to_numeric(
-            selected.get("fill_probability_threshold", 0.8), errors="coerce"
-        )
-        planned_quantity = 0
-        if not pd.isna(entry_for_gate) and not pd.isna(scale_for_gate):
-            gate_ratio = min(
-                float(position_pct) * float(scale_for_gate),
-                float(max_position_pct),
-            )
-            planned_quantity = orderable_buy_quantity(
-                ts_code=base["ts_code"],
-                available_amount=cash * gate_ratio,
-                execution_price=float(entry_for_gate),
-            )
-            gate_step = quantity_step(base["ts_code"])
-            while planned_quantity > 0:
-                planned_gross = planned_quantity * float(entry_for_gate)
-                if (
-                    planned_gross
-                    + commission(planned_gross)
-                    + planned_gross * float(transfer_fee_rate)
-                    <= cash + 1e-9
-                ):
-                    break
-                planned_quantity -= gate_step
-        planned_gross = (
-            planned_quantity * float(entry_for_gate)
-            if planned_quantity > 0 and not pd.isna(entry_for_gate)
-            else 0.0
-        )
-        fill_fields = {
-            "fill_gate_required": True,
-            "fill_input_reliable": reliable,
-            "fill_probability_threshold": (
-                float(threshold) if not pd.isna(threshold) else np.nan
-            ),
-            "planned_buy_amount": planned_gross,
-            "estimated_turnover_amount": (
-                float(estimated) if not pd.isna(estimated) else np.nan
-            ),
-            "current_queue_amount": (
-                float(queue) if not pd.isna(queue) else np.nan
-            ),
-            "fill_probability_method": str(
-                selected.get("fill_probability_method", "")
-            ),
-        }
-        inputs_valid = bool(
-            reliable
-            and planned_gross > 0
-            and not pd.isna(estimated)
-            and float(estimated) >= 0
-            and not pd.isna(queue)
-            and float(queue) >= 0
-            and not pd.isna(threshold)
-            and 0 <= float(threshold) <= 1
-        )
-        if not inputs_valid:
-            rows.append(
-                {
-                    **base,
-                    **fill_fields,
-                    "status": "PLAN_NOT_EXECUTED_FILL_GATE_UNVERIFIABLE",
-                    "fill_probability": np.nan,
-                    "fill_gate_reason": "缺少可靠的历史信号时预估成交金额或队列金额",
-                    "entry_filled": False,
-                    "position_opened": False,
-                    "account_return": 0.0,
-                    "cash_after": cash,
-                    "equity_after": cash,
-                }
-            )
-            return True, (cash, occupied_until), None, None
-        fill_probability = fill_probability_from_amounts(
-            estimated_turnover_amount=float(estimated),
-            current_queue_amount=float(queue),
-            planned_buy_amount=planned_gross,
-        )
-        fill_fields["fill_probability"] = fill_probability
-        if fill_probability < float(threshold):
-            rows.append(
-                {
-                    **base,
-                    **fill_fields,
-                    "status": "PLAN_NOT_EXECUTED_FILL_PROBABILITY",
-                    "fill_gate_reason": (
-                        f"成交概率{fill_probability:.6f}低于门槛{float(threshold):.6f}"
-                    ),
-                    "entry_filled": False,
-                    "position_opened": False,
-                    "account_return": 0.0,
-                    "cash_after": cash,
-                    "equity_after": cash,
-                }
-            )
-            return True, (cash, occupied_until), None, None
-        fill_fields["fill_gate_reason"] = "成交概率门通过"
-        gate_quantity = planned_quantity
-    return False, None, fill_fields, gate_quantity
-
-
 def _replay_one_action_date(
     position_pct, max_position_pct, transfer_fee_rate, stamp_tax_schedule, normalized_priority, cash,
     action_date, occupied_until, quantity_step, commission, rows, dates, maps,
 ):
-    """回放一个行动日：资金占用中跳过，否则按腿序取计划、过成交概率门、按现金下单并结算（从 replay_action_date_cash_portfolio 拆出，语句原样）。"""
+    """回放一个行动日：资金占用中跳过，否则按腿序取计划、按现金下单并结算（从 replay_action_date_cash_portfolio 拆出，语句原样）。"""
     common = {
         "action_date": action_date,
         "cash_before": cash,
@@ -651,21 +533,12 @@ def _replay_one_action_date(
         "position_opened": position_opened,
         "outcome_observable": outcome_observable,
     }
-    fill_fields: dict[str, Any] = {}
-    gate_quantity: int | None = None
-    _done, _value, fill_fields, gate_quantity = _replay_fill_gate(
-        position_pct, max_position_pct, transfer_fee_rate, cash, occupied_until, quantity_step, commission,
-        rows, fill_fields, gate_quantity, selected, base,
-    )
-    if _done:
-        return _value
     if position_opened:
         occupied_until = position_open_until or dates[-1]
     if not position_opened:
         rows.append(
             {
                 **base,
-                **fill_fields,
                 "status": "PLAN_NOT_EXECUTED",
                 "account_return": 0.0,
                 "cash_after": cash,
@@ -677,7 +550,6 @@ def _replay_one_action_date(
         rows.append(
             {
                 **base,
-                **fill_fields,
                 "status": "POSITION_OPEN_OUTCOME_UNOBSERVABLE",
                 "account_return": 0.0,
                 "cash_after": cash,
@@ -701,14 +573,10 @@ def _replay_one_action_date(
     scale = float(pd.to_numeric(selected.get("position_scale", 1.0), errors="coerce"))
     target_ratio = min(float(position_pct) * scale, float(max_position_pct))
     target_amount = cash * target_ratio
-    quantity = (
-        gate_quantity
-        if gate_quantity is not None
-        else orderable_buy_quantity(
-            ts_code=base["ts_code"],
-            available_amount=target_amount,
-            execution_price=entry_price,
-        )
+    quantity = orderable_buy_quantity(
+        ts_code=base["ts_code"],
+        available_amount=target_amount,
+        execution_price=entry_price,
     )
     step = quantity_step(base["ts_code"])
     while quantity > 0:
@@ -722,7 +590,6 @@ def _replay_one_action_date(
         rows.append(
             {
                 **base,
-                **fill_fields,
                 "status": "PLAN_NOT_EXECUTED_INSUFFICIENT_CASH",
                 "account_return": 0.0,
                 "quantity": 0,
@@ -735,7 +602,7 @@ def _replay_one_action_date(
 
     return _replay_settle_trade(
         transfer_fee_rate, stamp_tax_schedule, cash, occupied_until, commission, rows, quantity, entry_price,
-        exit_price, stock_return, exit_date, base, fill_fields, selected,
+        exit_price, stock_return, exit_date, base, selected,
     )
 
 
@@ -758,12 +625,12 @@ def replay_action_date_cash_portfolio(
     normalized_legs = tuple(str(value).strip().upper() for value in legs)
     if len(normalized_legs) == len(FIXED_PRIORITY):
         if normalized_priority != FIXED_PRIORITY or set(normalized_legs) != set(FIXED_PRIORITY):
-            raise ValueError("四腿现金组合priority必须严格固定为A>C>E>D")
+            raise ValueError("三腿现金组合priority必须严格固定为A>C>E")
     elif len(normalized_legs) == 1:
         if normalized_priority != normalized_legs:
             raise ValueError("单腿现金回放priority必须与唯一策略腿一致")
     else:
-        raise ValueError("现金回放只接受完整A>C>E>D组合或单腿独立回放")
+        raise ValueError("现金回放只接受完整A>C>E组合或单腿独立回放")
     if initial_cash <= 0:
         raise ValueError("初始现金必须大于0")
     if not 0 < position_pct <= max_position_pct <= 1:
@@ -951,7 +818,7 @@ def evaluate_three_window_replacement(
     candidate_legs = dict(baseline_legs)
     candidate_legs[normalized_leg] = candidate_leg.copy()
     if set(baseline_legs) != set(FIXED_PRIORITY):
-        raise ValueError("逐腿替换必须同时提供A/C/E/D四条腿")
+        raise ValueError("逐腿替换必须同时提供A/C/E三条腿")
 
     dates = open_dates(calendar, windows.main.start, windows.main.end)
     baseline_leg_detail = standalone_replay(

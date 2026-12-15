@@ -20,7 +20,7 @@
 | 顺序 | 脚本 | 做什么 | 产出（在输出目录里） |
 |---|---|---|---|
 | 1 | `dump_research_inputs.py` | 导出 ACE 计划、M 候选和逐笔结果（来自 M 研究面板） | `research_inputs.pkl` |
-| 2 | `ablate_ace.py` | A/C/E 每次去掉一个条件，其余不动（约3分钟） | `ablate_ace.pkl`、`empty_d_events.csv` |
+| 2 | `ablate_ace.py` | A/C/E 每次去掉一个条件，其余不动（约3分钟） | `ablate_ace.pkl` |
 | 3 | `ablate_m.py` | M 每次去掉一个条件 | `ablate_m.pkl` |
 | 4 | `analyze.py` | 按事先写死的规则判定有用 / 不确定 / 拟合嫌疑 | `analyze.json`，并打印判定表 |
 | 5 | `zero_effect_check.py`、`redundancy_check.py` | 核对“去掉后结果不变”的条件是不是逻辑上多余 | 打印 |
@@ -46,7 +46,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/A_System_Rebuild/main_venv/bin/python research/annua
 2. 现在仓库的代码（`git archive` 导出、研究模块在 `research/` 的新目录结构；日线和复权因子链接到同一份冻结数据）。
 
 两遍都一样：`research_inputs.pkl`、`ablate_ace.pkl`、`ablate_m.pkl`、`analyze.json`、`audit_ace.json`、`forward_hold2/3.pkl`、
-`empty_d_events.csv` 和 `zero_effect_check`、`redundancy_check`、`audit_ace`、`ablate_ace`（去掉耗时）的打印输出，逐字节相同。
+`zero_effect_check`、`redundancy_check`、`audit_ace`、`ablate_ace`（去掉耗时）的打印输出，逐字节相同。
 `audit_m` 的打印多出第 1 行，是基准回放脚本开头自己打印的“M 候选重建 324 只、与研究版相同”，11-13 保存的输出里没有这一行；
 其余逐字节相同。
 

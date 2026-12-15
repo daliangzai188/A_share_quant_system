@@ -2,8 +2,7 @@
 
 失败条件表（docs/equity_curve_stop.md第九节第6小节）原来分散在周报里，只在每周最后一个
 开市日检查一次，提醒埋在周报末尾；另有几条完全没有自动检查：实盘连续3个月亏损、实盘
-与正式规则逐笔对不上（漏单、多出的单、停手日开仓；ACE+M起还包括M买错、D在不该启动的
-日子开仓）、M实盘滑点超过报警线（ACE+M起）、监控本身没算成；2026-11-13起又加A/C/E实盘滑点、
+与正式规则逐笔对不上（漏单、多出的单、停手日开仓；ACE+M起还包括M买错）、M实盘滑点超过报警线（ACE+M起）、监控本身没算成；2026-11-13起又加A/C/E实盘滑点、
 研究池覆盖率和信号断流（数据出错时实盘和规则回放一样不出信号，逐笔对账发现不了）。本模块每个交易日由收盘流水线⑬调用一次：
 - 任何一条命中，单独推送“请发起甲·临时复核”，写明每一条的原因；
 - 同一组条件持续存在时，每隔若干个交易日再提醒一次；新增条件立即推送；
@@ -282,76 +281,6 @@ def _first_buyable_ahead(
 _RECOMPUTED_NOTE = "候选单是当晚用Tushare数据重算的，可能是实盘做错，也可能是QMT与Tushare数据不一致，需要复核"
 
 
-def _d_leg_trigger(
-    day: str,
-    code: str,
-    *,
-    stops: set[str],
-    planned_days: set[str],
-    m_held: Sequence[str],
-    m_bought: Sequence[str],
-    m_reference: Callable[[str], Mapping[str, Any] | None] | None,
-    l_rules: bool = False,
-    l_held: Sequence[str] = (),
-    l_bought: Sequence[str] = (),
-    l_reference: Callable[[str], Mapping[str, Any] | None] | None = None,
-) -> ReviewTrigger | None:
-    """ACE+M起D腿只在这样的日子启动：不停手、A/C/E没有计划、账户里没有M、M当天也没有计划。
-    ACE+M+L起（l_rules）另加：账户里没有L、L当天也没有计划（L首选没取到时报“没有被检查”）。"""
-
-    if day in stops:
-        return ReviewTrigger(
-            f"alignment:stop_day:{day}:{code}", "实盘执行",
-            f"{day}是停手日，D腿不启动，实盘却买入了D腿{code}",
-        )
-    if day in planned_days:
-        return ReviewTrigger(
-            f"alignment:d_conflict:{day}:{code}", "实盘执行",
-            f"{day}A/C/E已有开仓计划，实盘D腿却买入了{code}",
-        )
-    m_codes = sorted(set(m_held) | set(m_bought))
-    if m_codes:
-        listed = _codes_text(m_codes)
-        return ReviewTrigger(
-            f"alignment:d_m_position:{day}:{code}", "实盘执行",
-            f"{day}账户里有M的持仓或当天买入（{listed}），D腿不启动，实盘却买入了D腿{code}",
-        )
-    l_codes = sorted(set(l_held) | set(l_bought)) if l_rules else []
-    if l_codes:
-        return ReviewTrigger(
-            f"alignment:d_l_position:{day}:{code}", "实盘执行",
-            f"{day}账户里有L的持仓或当天买入（{_codes_text(l_codes)}），D腿不启动，实盘却买入了D腿{code}",
-        )
-    if l_rules:
-        first, l_error = _l_reference_for(l_reference, day)
-        if l_error:
-            return ReviewTrigger(
-                f"alignment:d_l_unchecked:{day}:{code}", "检查失效",
-                f"{day}实盘买入了D腿{code}，但L首选没取到（{l_error}），“L当天有计划时D腿不启动”这一条没有被检查",
-                action=CHECK_REPAIR_ACTION,
-            )
-        if first:
-            return ReviewTrigger(
-                f"alignment:d_l_plan:{day}:{code}", "实盘执行",
-                f"{day}L当天有开仓计划（{_text(first.get('ts_code'))}），D腿不启动，实盘却买入了D腿{code}",
-            )
-    candidates, error = _m_reference_for(m_reference, day)
-    if error:
-        return ReviewTrigger(
-            f"alignment:d_unchecked:{day}:{code}", "检查失效",
-            f"{day}实盘买入了D腿{code}，但M候选单没重算出来（{error}），"
-            "“M当天有计划时D腿不启动”这一条没有被检查",
-            action=CHECK_REPAIR_ACTION,
-        )
-    if candidates:
-        listed = _codes_text([_text(c.get("ts_code")) for c in candidates])
-        return ReviewTrigger(
-            f"alignment:d_m_plan:{day}:{code}", "实盘执行",
-            f"{day}M当天有开仓候选（{listed}），D腿不启动，实盘却买入了D腿{code}；{_RECOMPUTED_NOTE}",
-        )
-    return None
-
-
 def _m_buy_triggers(
     buy: Mapping[str, Any],
     *,
@@ -488,7 +417,7 @@ def _l_missing_triggers(
         if any(b["leg"] == L_LEG for b in held):
             continue
         avoid = {b["code"] for b in held if b["leg"] != L_LEG}
-        avoid |= {c for (d, c), leg in actual.items() if d == day and leg != "D"}
+        avoid |= {c for d, c in actual if d == day}
         # 各腿原始计划不等于可执行的新开仓计划：旧ACE仓仍占用时，新信号已经被阻断。
         if not any(b["leg"] not in (M_LEG, L_LEG) for b in held):
             avoid |= {str(c) for c in (ace_plan_codes or {}).get(day, [])}
@@ -520,7 +449,6 @@ def alignment_triggers(
     - L：不买ST；只买l_reference(买入日)给出的首选、买不到不递补；不买ACE当天计划/买入/持有或M仍持有的股票；
       前一笔L没卖完不买；一天最多一只；首选开盘没封涨停却没买报漏单（参照能列出买入日时）。
     - M：ACE当天有计划或持有ACE时M不开仓；不买L当天买入或持有的股票。
-    - D：账户里有L、L当天有计划，这两种日子也不该开仓。
     l_reference(买入日)返回 {"status": "OK"或"ERROR", "error": 原因, "first": {"ts_code", "buy_open",
     "buy_limit_up"}或None}（src.strategy_l_reference.LReference）；拿不到首选时相关的那一笔报“没有被检查”。
     逐笔对账只在QMT外的每日检查里做（QMT里收盘流水线⑬的对账起始日留空），L的历史首选也只在QMT外读得到。
@@ -528,13 +456,11 @@ def alignment_triggers(
     replay：回放明细，需要action_date、ts_code、strategy_leg、position_opened；
     live：实盘真实买入，需要entry_date、ts_code、strategy_leg；ACE+M的检查还会用到
     name、execution_status、exit_date、entry_fill_amount（缺哪列，用到它的检查就不报警）。
-    D是盘中腿，不在影子账里，只检查它是否在不该启动的日子开仓。
 
     ace_m_start留空：全程按ACE+M之前的口径——停手日任何腿都不该开仓，replay应是
     停手过滤后的回放。
     ace_m_start有值：从这个行动日起按ACE+M口径，replay从这天起不应再剔除停手日计划：
     - A/C/E：停手日照常开仓（只是小仓），所以停手日也按回放逐笔对照；
-    - D：停手日、A/C/E有计划、账户里有M、M当天有候选，这四种日子都不该开仓；
     - M：不买ST；买的必须在m_reference(买入日)给出的候选单里，且排在它前面的候选
       都有不买的理由（ACE的股票、开盘就涨停、停牌、钱不够一手）；不买ACE当天买入或
       持有的股票；前一笔M没卖完不买；一天最多买一只。M停手日照常买，不算违规。
@@ -552,7 +478,6 @@ def alignment_triggers(
         & replay["position_opened"].eq(True)
     ]
     planned = {(str(r.action_date), str(r.ts_code)): str(r.strategy_leg) for r in opened.itertuples()}
-    planned_days = {date for date, _code in planned}
     window = live[live["entry_date"].astype(str).between(start, end)]
 
     def ace_m_rules(date: str) -> bool:
@@ -584,37 +509,11 @@ def alignment_triggers(
                 f"{date}正式规则应开仓{leg}腿{code}，实盘没有买入（{reason}）",
             ))
     for (date, code), leg in sorted(actual.items()):
-        if ace_m_rules(date):
-            if leg == "D":
-                held_before = _held_from_before(history, date)
-                trigger = _d_leg_trigger(
-                    date, code, stops=stops, planned_days=planned_days,
-                    m_held=[b["code"] for b in held_before if b["leg"] == M_LEG],
-                    m_bought=[b["code"] for b in m_buys.get(date, [])],
-                    m_reference=m_reference,
-                    l_rules=l_rules(date),
-                    l_held=[b["code"] for b in held_before if b["leg"] == L_LEG],
-                    l_bought=[b["code"] for b in l_buys.get(date, [])],
-                    l_reference=l_reference,
-                )
-                if trigger is not None:
-                    triggers.append(trigger)
-            elif (date, code) not in planned:
-                triggers.append(ReviewTrigger(
-                    f"alignment:extra:{date}:{code}", "实盘执行",
-                    f"{date}实盘买入了{leg}腿{code}，正式规则当天没有这笔",
-                ))
-        elif date in stops:
+        if not ace_m_rules(date) and date in stops:
             triggers.append(ReviewTrigger(
                 f"alignment:stop_day:{date}:{code}", "实盘执行",
                 f"{date}是停手日，实盘却买入了{leg}腿{code}",
             ))
-        elif leg == "D":
-            if date in planned_days:
-                triggers.append(ReviewTrigger(
-                    f"alignment:d_conflict:{date}:{code}", "实盘执行",
-                    f"{date}A/C/E已有开仓计划，实盘D腿却买入了{code}",
-                ))
         elif (date, code) not in planned:
             triggers.append(ReviewTrigger(
                 f"alignment:extra:{date}:{code}", "实盘执行",
@@ -624,7 +523,7 @@ def alignment_triggers(
     for date in sorted(m_buys):
         held = _held_from_before(history, date)
         held_ace = {b["code"] for b in held if b["leg"] not in (M_LEG, L_LEG)}
-        bought_ace = {code for (day, code), leg in actual.items() if day == date and leg != "D"}
+        bought_ace = {code for day, code in actual if day == date}
         planned_ace = {str(code) for code in (ace_plan_codes or {}).get(date, [])}
         l_codes = ({b["code"] for b in held if b["leg"] == L_LEG} | {b["code"] for b in l_buys.get(date, [])}
                    if l_rules(date) else set())
@@ -659,7 +558,7 @@ def alignment_triggers(
     for date in sorted(l_buys):
         held = _held_from_before(history, date)
         held_ace = {b["code"] for b in held if b["leg"] not in (M_LEG, L_LEG)}
-        bought_ace = {code for (day, code), leg in actual.items() if day == date and leg != "D"}
+        bought_ace = {code for day, code in actual if day == date}
         planned_ace = set()
         if not held_ace:
             planned_ace = {str(code) for code in (ace_plan_codes or {}).get(date, [])}

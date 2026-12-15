@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""用统一发布门禁验证 D/A/E/C，禁止回溯点估计冒充实盘证书。
+"""用统一发布门禁验证 A/C/E，禁止回溯点估计冒充实盘证书。
 
 输入均来自严格 as-of 固定规则审计和五年逐年嵌套外层 OOS。脚本只读研究
 产物，不修改实盘配置、不连接券商、不生成订单。最终报告会分别展示组合内
@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-LEGS = ("D", "A", "E", "C")
+LEGS = ("A", "C", "E")
 BOOTSTRAP_SEED = 20260821
 BOOTSTRAP_SAMPLES = 50_000
 OUTPUT_DIR = ROOT / "reports" / "other_strategies_strict_validation"
@@ -142,6 +142,15 @@ def scalar(value: Any) -> Any:
     return value.item() if isinstance(value, np.generic) else value
 
 
+def check_replay_legs(portfolio: pd.DataFrame, nested_legs: pd.DataFrame, nested_marginal: pd.DataFrame) -> None:
+    """拒绝沿用含旧策略的组合占仓和边际收益，不能只按行过滤。"""
+    executed = portfolio.loc[portfolio["status"].eq("EXECUTED"), "strategy_leg"]
+    if not executed.isin(LEGS).all() or any(
+        set(data["strategy_leg"]) != set(LEGS) for data in (nested_legs, nested_marginal)
+    ):
+        raise RuntimeError("报告与 A/C/E 组合不一致，请重新执行严格回放和嵌套验证")
+
+
 def record(frame: pd.DataFrame, *, label: str, leg: str) -> dict[str, Any]:
     rows = frame[frame["strategy_leg"].astype(str).eq(leg)]
     if len(rows) != 1:
@@ -180,7 +189,7 @@ def decision(nested: dict[str, Any], freeze_status: str) -> str:
 
 def build_report(payload: dict[str, Any]) -> str:
     lines = [
-        "# D/A/E/C 统一严格发布验证",
+        "# A/C/E 统一严格发布验证",
         "",
         f"- 组合发布状态：`{payload['status']}`",
         "- 所有腿均按固定规则点估计、逐年嵌套外层OOS、组合边际、untouched OOS、容量和正式证书分层验证。",
@@ -253,6 +262,7 @@ def main() -> None:
     release_gates = pd.read_csv(STRICT_RELEASE_GATES)
     nested_legs = pd.read_csv(NESTED_LEGS)
     nested_marginal = pd.read_csv(NESTED_MARGINAL)
+    check_replay_legs(portfolio, nested_legs, nested_marginal)
     capacity = pd.read_csv(NESTED_CAPACITY)
     freeze_by_leg = {
         str(row.get("strategy_leg")): row
@@ -325,7 +335,7 @@ def main() -> None:
     payload = {
         "schema_version": 1,
         "status": "LIVE_RELEASEABLE" if all_releaseable else "NOT_LIVE_RELEASEABLE",
-        "validation_scope": "A_C_E_D_action_date_strict_asof_nested_outer_oos_untouched_capacity_release",
+        "validation_scope": "A_C_E_action_date_strict_asof_nested_outer_oos_untouched_capacity_release",
         "legs": result,
         "source_sha256": {
             str(path.relative_to(ROOT)): file_sha256(path) for path in SOURCE_PATHS
