@@ -13,11 +13,12 @@ import os
 import threading
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
-from src.quote_freshness import QuoteBlock, buy_quote_block
+from src.quote_freshness import QuoteBlock, buy_quote_block, quote_timestamp
 from src.broker_execution_service import IntentBrokerExecutionService
 from src.qmt_adapter import ACTIVE_ORDER_STATUSES, BrokerPositionsUnknownError
 from src.trade_recovery import RecoveryOutcome, TradeRecoveryCoordinator, normalize_broker_positions
@@ -2563,7 +2564,25 @@ def buy_quote_stale_skip(
     item: dict[str, Any] | None = None,
 ) -> QuoteBlock | None:
     """按该股票的可信时间戳判断能否使用实时价买入。"""
-    return _record_buy_stale(path, ts_code, name, buy_quote_block(quote, now_beijing()), resume, item)
+    now = now_beijing()
+    block = buy_quote_block(quote, now)
+    if block is not None:
+        # 单独解析两个字段，仅留诊断证据。禁止选较新的字段绕过原来的时效拦截。
+        raw = getattr(quote, "raw", None)
+        def stamp_text(key: str) -> str:
+            if not isinstance(raw, dict) or key not in raw:
+                return "缺失"
+            parsed = quote_timestamp(SimpleNamespace(raw={key: raw[key]}))
+            return parsed.strftime("%Y%m%d %H:%M:%S.%f")[:-3] if parsed else "无效"
+        logger().info("[行情时间核对] %s %s time=%s timetag=%s 检查=%s",
+                      path, ts_code, stamp_text("time"), stamp_text("timetag"),
+                      now.strftime("%Y%m%d %H:%M:%S.%f")[:-3])
+    if block is not None and block.detail == "行情时间未落在所需的交易阶段":
+        stamp = quote_timestamp(quote)
+        if stamp is not None and block.age is not None:
+            detail = f"{block.detail}（行情{stamp:%H:%M:%S}，检查{now:%H:%M:%S}，落后{block.age:.1f}秒）"
+            block = QuoteBlock(detail, block.age)
+    return _record_buy_stale(path, ts_code, name, block, resume, item)
 
 
 def _record_buy_stale(

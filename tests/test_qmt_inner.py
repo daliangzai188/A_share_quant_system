@@ -331,6 +331,28 @@ class InnerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             side_of(dict(m_nDirection=48))
 
+    def test_rejection_diagnostic_does_not_repeat_or_copy_private_text(self):
+        with self.gates():
+            self.engine.submit(self.request, self.body())
+            row = self.broker.order_rows[0]
+            row.update(m_nOrderStatus=57, m_strCancelInfo='TEST 资金可用不足 123456789 pass')
+            for field, desc, want in [
+                ('m_strCancelInfo', '账户123456789可用资金不足', '可用资金不足'),
+                ('m_strErrorMsg', '无效，超出有效申报价格范围', '有效申报价格范围'),
+                ('m_strCancelInfo', '88009价格错误', '88009价格错误'),
+                ('m_strErrorMsg', '账户123456789 [88009] 价格错误', '88009价格错误'),
+                ('m_strStatusMsg', '单号7880092 价格错误', '价格错误'),
+                ('m_strCancelInfo', '单号88009 未知原因', ''),
+                ('m_strStatusMsg', '客户端 TEST 未知错误 123456789', ''),
+            ]:
+                row.update(m_strCancelInfo='', m_strErrorMsg='', m_strStatusMsg='')
+                row[field] = desc
+                result = self.engine.submit(self.request, self.body())
+                self.assertFalse(result['accepted'])
+                prefix = 'BROKER_REJECTED'
+                self.assertEqual(result['message'], prefix + ('/' + want if want else ''))
+                self.assertEqual(len(self.broker.calls), 1)
+
     def test_submit_idempotent_and_fixed_price(self):
         with self.gates():
             first = self.engine.submit(self.request, self.body())

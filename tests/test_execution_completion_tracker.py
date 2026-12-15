@@ -59,6 +59,75 @@ class ExecutionCompletionTrackerTest(unittest.TestCase):
             writer.writerow({"order_id": "1090521385", "bench_open": 13.35, "bench_close": 14.52})
             writer.writerow({"order_id": "pov-20260720-603161.SH", "bench_open": 13.35, "bench_close": 14.52})
 
+    def _summary_rows(self) -> list[dict[str, str]]:
+        with self.tracker.rebuild_summary().open("r", newline="", encoding="utf-8-sig") as handle:
+            return list(csv.DictReader(handle))
+
+    def test_l_pov_after_rejected_auction_keeps_original_plan(self) -> None:
+        common = dict(ts_code="920222.BJ", name="益坤电气", strategy_leg="L", signal_date="20261214")
+        order_id = "lpov-20261215-920222.BJ"
+        position = dict(common, buy_date="20261215", order_id=order_id, entry_shares=1571, shares=1571,
+                        buy_price=30_135.20 / 1571, status="open")
+        self.tracker.positions_path.write_text(json.dumps([position]), encoding="utf-8")
+        self.tracker.register_entry_plan(**common, entry_date="20261215", target_qty=1441,
+                                         target_amount=30_462.6264, reference_price=21.13,
+                                         auction_planned_qty=1109, pov_planned_qty=332)
+        self.tracker.record_buy_slice(**common, entry_date="20261215", order_id=order_id,
+                                      channel="L买入POV", filled_qty=1571, fill_price=position["buy_price"],
+                                      benchmark_open=20.66)
+        self.tracker.backfill_existing()
+        row, = self._summary_rows()
+        self.assertEqual([int(row[k]) for k in ("auction_filled_qty", "pov_filled_qty", "other_buy_filled_qty")],
+                         [0, 1571, 0])
+        self.assertEqual([int(row[k]) for k in ("entry_target_qty", "auction_planned_qty", "pov_planned_qty")],
+                         [1441, 1109, 332])
+        self.assertEqual(row["entry_plan_source"], "LIVE_FROZEN")
+        self.assertEqual(int(row["entry_filled_qty"]), 1571)
+        self.assertEqual(float(row["pov_fill_amount"]), 30_135.20)
+        self.assertEqual(float(row["entry_fill_amount"]), 30_135.20)
+        self.assertEqual(float(row["entry_unfilled_amount"]), 327.43)
+        self.assertEqual(float(row["entry_amount_completion_pct"]), 98.9252)
+
+    def test_l_m_channels_with_mixed_and_duplicate_events(self) -> None:
+        positions = []
+        for leg in ("L", "M"):
+            for channel, qty in ((leg + "竞价开仓", 300), (leg + "买入POV", 200), ("其他买入", 100)):
+                # 券商编号无本地前缀，必须由渠道识别成交方式。
+                order_id = f"{leg}-{qty}"
+                positions.append(dict(self._position(order_id, qty, 10), strategy_leg=leg))
+                for source in ("成交", "回填"):
+                    self.tracker.record_buy_slice(
+                        event_id=f"{source}|{order_id}", entry_date="20260720", signal_date="20260717",
+                        ts_code="603161.SH", strategy_leg=leg, channel=channel, order_id=order_id,
+                        filled_qty=qty, fill_price=10,
+                    )
+        self.tracker.positions_path.write_text(json.dumps(positions), encoding="utf-8")
+        for _ in range(2):
+            rows = self._summary_rows()
+            self.assertEqual([row["strategy_leg"] for row in rows], ["L", "M"])
+            for row in rows:
+                self.assertEqual([int(row[k + "_filled_qty"]) for k in ("auction", "pov", "other_buy", "entry")],
+                                 [300, 200, 100, 600])
+                self.assertEqual([float(row[k + "_fill_amount"]) for k in ("auction", "pov", "other_buy", "entry")],
+                                 [3000, 2000, 1000, 6000])
+
+    def test_missing_buy_events_recognize_l_m_pov_positions_in_backfill(self) -> None:
+        positions = [
+            dict(self._position(order_id, qty, 10), strategy_leg=leg)
+            for leg in ("L", "M")
+            for order_id, qty in ((f"{leg}-auction", 300), (f"{leg.lower()}pov-20260720-603161.SH", 200))
+        ]
+        self.tracker.positions_path.write_text(json.dumps(positions), encoding="utf-8")
+        for _ in range(2):
+            self.tracker.backfill_existing()
+            rows = self._summary_rows()
+            self.assertEqual([row["strategy_leg"] for row in rows], ["L", "M"])
+            for row in rows:
+                self.assertEqual(row["entry_plan_source"], "BACKFILLED")
+                self.assertEqual([int(row[k]) for k in ("auction_planned_qty", "pov_planned_qty")], [300, 200])
+                self.assertEqual([int(row[k + "_filled_qty"]) for k in ("auction", "pov", "other_buy", "entry")],
+                                 [300, 200, 0, 500])
+
     def test_summary_uses_initial_target_and_position_ledger_as_authority(self) -> None:
         self._write_positions_and_audit()
         self.tracker.register_entry_plan(

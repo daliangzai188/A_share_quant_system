@@ -7,9 +7,10 @@
 from __future__ import annotations
 
 import datetime as _dt
+import math
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP
 import re
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 
 PRICE_TICK = 0.01
@@ -159,6 +160,51 @@ def price_limit_pct(
 
 def round_stock_price(value: float) -> float:
     return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def continuous_buy_ceiling(ts_code: str, benchmark: float) -> float:
+    """连续竞价买入上限。沪深按分四舍五入，北交所保守向内取分。无有效基准时禁止申报。"""
+    base = Decimal(str(benchmark))
+    if not base.is_finite() or base <= 0:
+        return 0.0
+    segment = market_segment(ts_code)
+    tick = Decimal(str(PRICE_TICK))
+    ceiling = base * (Decimal("1.05") if segment == "bj" else Decimal("1.02"))
+    if segment in {"sh_main", "sz_main", "chi_next", "bj"}:
+        ceiling = max(ceiling, base + 10 * tick)
+    return float(ceiling.quantize(tick, rounding=ROUND_FLOOR if segment == 'bj' else ROUND_HALF_UP))
+
+
+def pov_buy_limit(ts_code: str, quote: Any, strategy_limit: float) -> float:
+    """只在原委托上限超出当前盘口有效范围时回到基准价，避免紧贴动态上边界。"""
+    asks = getattr(quote, "ask_prices", None)
+    bids = getattr(quote, "bid_prices", None)
+    last = float(getattr(quote, "last_price", 0.0) or 0.0)
+    lower = float(getattr(quote, "lower_limit", 0.0) or 0.0)
+    upper = float(getattr(quote, "upper_limit", 0.0) or 0.0)
+    if not all(math.isfinite(x) and x >= 0 for x in (lower, upper, strategy_limit)):
+        return 0.0
+
+    def valid(x: float) -> bool:
+        return math.isfinite(x) and x > 0 and x >= lower and (upper == 0 or x <= upper)
+
+    opening = float(getattr(quote, "open_price", 0.0) or getattr(quote, "open", 0.0) or 0.0)
+    if bool(getattr(quote, "suspended", False)) or not valid(last) or not valid(opening):
+        return 0.0
+    try:
+        ask = float(asks[0] or 0.0) if asks is not None and len(asks) else 0.0
+        bid = float(bids[0] or 0.0) if bids is not None and len(bids) else 0.0
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+    if (ask and not valid(ask)) or (bid and not valid(bid)) or (ask and bid > ask):
+        return 0.0
+    reference = ask or bid or last
+    ceiling = continuous_buy_ceiling(ts_code, reference)
+    # 准备以更低盘口价重新定量时，必须有完整日内价格区间。缺失时不按可疑低价放大股数。
+    if strategy_limit > ceiling and not 0 < lower < upper:
+        return 0.0
+    limit = strategy_limit if strategy_limit <= ceiling else min(ceiling, round_stock_price(reference))
+    return limit if valid(limit) else 0.0
 
 
 def limit_up_price(pre_close: float, limit_pct: float | None) -> float | None:

@@ -101,6 +101,22 @@ class LFillSummaryTests(unittest.TestCase):
         self.assertIn("09:40这5分钟成交太少，按成交额10%参与买不到一手", text)
         self.assertTrue(text.endswith("收口：10:30收口。"))
 
+    def test_l_notice_separates_auction_rejection_and_pov_fill_from_reference(self):
+        item = dict(ts_code='920222.BJ', name='益坤电气', target_amount=30462.6264,
+                    auction_filled_qty=0, stage='pov', note='竞价预挂未受理：BROKER_REJECTED',
+                    filled_qty=1571, cost_amt=30135.20, total_asset=179191.92, open_price=20.66,
+                    slices=[dict(result='unfilled', t='09:35'), dict(result='filled', t='09:40',
+                            qty=1571, price=30135.20 / 1571, traded_at='094027')])
+        text = buy_l._l_fill_summary(item, '剩余目标不足最小申报量')
+        for part in ('竞价预挂未受理', '09:40:27', '30135.20元', '19.1822元', '98.93%', '327.43元',
+                     '1474股', '1571股', '参考股数已买足'):
+            self.assertIn(part, text)
+        self.assertNotIn("竞价没成交", text)
+        item['slices'][-1].pop('traded_at')
+        late = buy_l._l_fill_summary(item, '剩余目标不足最小申报量')
+        self.assertNotIn('09:40:27', late)
+        self.assertIn('09:40确认', late)
+
     def test_full_or_no_target(self) -> None:
         item = {"ts_code": "300469.SZ", "name": "信息发展", "target_amount": 30690.0, "total_asset": 170500.0,
                 "auction_filled_qty": 1100, "auction_cost": 1100 * 25.87, "open_price": 25.87, "stage": "pov"}

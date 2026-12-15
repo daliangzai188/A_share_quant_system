@@ -73,11 +73,20 @@ SUMMARY_FIELDS = [
 
 _tracker_lock = threading.RLock()
 
+# 各腿持仓回写保留原始渠道名称，汇总时统一归类。
+_BUY_POV_CHANNELS = frozenset({"买入POV", "L买入POV", "M买入POV"})
+_BUY_AUCTION_CHANNELS = frozenset({"集合竞价买入", "L竞价开仓", "M竞价开仓"})
+
 
 def _text(value: Any) -> str:
     if value is None:
         return ""
     return str(value).strip()
+
+
+def _has_pov_order_id(position: dict[str, Any]) -> bool:
+    """逐笔事件缺失时，通过各腿的 POV 汇总持仓编号识别，避免误归竞价。"""
+    return _text(position.get("order_id")).lower().startswith(("pov-", "lpov-", "mpov-"))
 
 
 def _date(value: Any) -> str:
@@ -626,15 +635,15 @@ class ExecutionCompletionTracker:
                 }
                 pov_positions = [
                     pos for pos in group
-                    if event_channel_by_order.get(_text(pos.get("order_id"))) == "买入POV"
-                    or _text(pos.get("order_id")).lower().startswith("pov-")
+                    if event_channel_by_order.get(_text(pos.get("order_id"))) in _BUY_POV_CHANNELS
+                    or _has_pov_order_id(pos)
                 ]
                 pov_order_ids = {_text(pos.get("order_id")) for pos in pov_positions}
                 auction_positions = [
                     pos for pos in group
                     if _text(pos.get("order_id")) not in pov_order_ids
                     and (
-                        event_channel_by_order.get(_text(pos.get("order_id"))) == "集合竞价买入"
+                        event_channel_by_order.get(_text(pos.get("order_id"))) in _BUY_AUCTION_CHANNELS
                         or (
                             not event_channel_by_order.get(_text(pos.get("order_id")))
                             and _int(plan.get("auction_planned_qty")) > 0
@@ -817,15 +826,13 @@ class ExecutionCompletionTracker:
             target_qty = max(target_qty, entry_qty)
             pov_item = pov_state_items.get((_date(seed.get("buy_date")), _code(seed.get("ts_code"))), {})
             pov_target_amount = _float(pov_item.get("target_amt"))
-            has_pov_position = any(
-                _text(pos.get("order_id")).lower().startswith("pov-") for pos in group
-            )
+            has_pov_position = any(_has_pov_order_id(pos) for pos in group)
             pov_planned_qty = 0
             if has_pov_position and ref > 0:
                 pov_planned_qty = sum(
                     _int(pos.get("entry_shares", pos.get("shares", 0)))
                     for pos in group
-                    if _text(pos.get("order_id")).lower().startswith("pov-")
+                    if _has_pov_order_id(pos)
                 )
             if pov_target_amount > 0 and ref > 0:
                 pov_planned_qty = int(pov_target_amount / ref / 100) * 100
@@ -836,7 +843,7 @@ class ExecutionCompletionTracker:
                 auction_planned_qty = sum(
                     _int(pos.get("entry_shares", pos.get("shares", 0)))
                     for pos in group
-                    if not _text(pos.get("order_id")).lower().startswith("pov-")
+                    if not _has_pov_order_id(pos)
                 )
             self.register_entry_plan(
                 entry_date=seed.get("buy_date"), ts_code=seed.get("ts_code"),

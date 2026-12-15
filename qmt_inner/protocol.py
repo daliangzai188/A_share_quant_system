@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import time
 import uuid
 from pathlib import Path
@@ -17,6 +18,26 @@ SUBMIT_EXPIRED_MESSAGE = 'NOT_SUBMITTED: 已过最晚提交时间，本单未发
 # 与 QMT 宿主 qn_host.py 的 QN_LINK_DOWN_MARKS 是同一组：失败、初始化、断开、未连接、未登录。
 # QMT 里的引擎（掉线不下单）和 QMT 外的恢复门禁（当天放行要求券商在线）都用这一份。
 LINK_DOWN_MARKS = ('失败', '初始化', '断开', '未连接', '未登录')
+
+
+def broker_rejection_message(row):
+    """只保留券商明确给出的拒因关键词。原文可能带账户或其它隐私，禁止直接输出。"""
+    for field in ('m_strCancelInfo', 'm_strErrorMsg', 'm_strStatusMsg', 'status_msg',
+                  'error_msg', 'error_info', 'fail_reason', 'cancel_reason', 'entrust_status_msg'):
+        value = (row or {}).get(field)
+        if not isinstance(value, str):
+            continue
+        # 只在券商同时给出独立错误码和原因时保留该码，不能将其推断成特定交易所规则。
+        if '价格错误' in value:
+            if re.search(r'(?<![0-9])88009(?![0-9])', value):
+                return 'BROKER_REJECTED/88009价格错误'
+            return 'BROKER_REJECTED/价格错误'
+        for mark in ('可用资金不足', '资金不足', '资金可用不足', '可用余额不足', '资金余额不足',
+                     '有效申报价格范围', '价格笼子', '价格超限', '价格超出', '价格不合法', '无效价格',
+                     '数量不合法', '无交易权限', '无此权限', '非交易时间', '不在交易时间', '停牌'):
+            if mark in value:
+                return 'BROKER_REJECTED/' + mark
+    return 'BROKER_REJECTED'
 
 
 def link_down_status(account_row):

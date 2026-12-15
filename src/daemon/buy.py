@@ -7,13 +7,15 @@ from __future__ import annotations
 
 import datetime
 import json
+import math
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 from src.config_check import new_entry_block_reason
-from src.market_rules import open_buy_pov_submit_deadline
+from qmt_inner.protocol import broker_rejection_message
+from src.market_rules import open_buy_pov_submit_deadline, pov_buy_limit
 from src.quote_freshness import auction_indication_quote_block
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
@@ -1638,7 +1640,8 @@ def _pov_submit_buy_slice(
         adapter = _qmt_get(broker_cfg)
     result = adapter.place_order(request)
     if not result.accepted:
-        log.error("❌ [POV] %s 片%d提交失败：%s", ts_code, slice_no + 1, result.message)
+        log.error("❌ [POV] %s 片%d提交失败：%s（%d股，委托%.2f，取价时最新%.2f，开盘%.2f）",
+                  ts_code, slice_no + 1, result.message, qty, price, last, open_p)
         _pov_log_slice(_pov_slice_row(it, last_price=last, order_qty=qty, note=f"提交失败:{result.message}"))
         return True, None
     oid = str(result.order_id or "")
@@ -1671,11 +1674,19 @@ def _pov_submit_buy_slice(
         it["confirmed_actual_amount"] = confirmed_after
         it["remain_amt"] = max(target_amount - confirmed_after, 0.0)
         it.setdefault("order_ids", []).append(oid)
+    if fq:
+        outcome = f"成交{fq}股@{fp:.2f}"
+    elif getattr(fill, "status_code", None) == 57:
+        outcome = "零成交，" + broker_rejection_message(getattr(fill, "raw", None))
+    elif getattr(fill, "status_code", None) in (53, 54):
+        outcome = "零成交，已撤"
+    else:
+        outcome = "未确认成交，委托状态待核"
     log.info(
         "[POV] %s %s 片%d：累计实际%.2f万/目标%.2f万，预算%.1f万，"
-        "挂%d股@%.2f（最坏%.2f万）成交%d股@%.2f，剩余%.2f万",
+        "挂%d股@%.2f（最坏%.2f万）%s，剩余%.2f万",
         ts_code, name_s, slice_no + 1, actual_amount / 1e4, target_amount / 1e4,
-        budget / 1e4, qty, price, qty * price / 1e4, fq, fp,
+        budget / 1e4, qty, price, qty * price / 1e4, outcome,
         float(it["remain_amt"]) / 1e4,
     )
     _pov_log_slice(_pov_slice_row(
@@ -1683,8 +1694,8 @@ def _pov_submit_buy_slice(
         order_id=oid, order_price=price,
         last_price=last, open_price=open_p, budget=round(order_amount_cap, 0),
         order_amt=round(qty * price, 0), order_qty=qty,
-        filled_qty=fq, fill_price=round(fp, 3),
-        note=f"成交后累计实际{confirmed_after:.2f}元" if fq else "未成撤单",
+        filled_qty=fq, fill_price=round(fp, 3) if fq else 0.0,
+        note=f"成交后累计实际{confirmed_after:.2f}元" if fq else outcome,
     ))
     if confirmed_after + 0.01 >= target_amount:
         it["done"] = True
@@ -1732,15 +1743,17 @@ def _pov_execute_slice(
         if quote is None:
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
-        # 行情过时不按旧价挂单（2026-12-11起）：不计片数、不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回。
+        # 行情过时不计片数、不更新成交额基线，第一片有效时仍按首片预算计算。
         blocked_quote = buy_quote_stale_skip(
-            "ACE开盘补仓", ts_code, name_s, quote, "行情恢复后下一片按累计成交额补回，仍到10:30收口", it
+            "ACE开盘补仓", ts_code, name_s, quote,
+            "行情恢复后下个固定时点按首片规则复查，仍到10:30收口" if slice_no == 0
+            else "行情恢复后下一片按累计成交额补回，仍到10:30收口", it
         )
         if blocked_quote is not None:
             _pov_log_slice(_pov_slice_row(it, note=f"{blocked_quote.detail},不按旧价挂单,本片跳过"))
             return
         open_p = float(getattr(quote, "open_price", 0.0) or getattr(quote, "open", 0.0) or 0.0)
-        if open_p <= 0:
+        if not math.isfinite(open_p) or open_p <= 0:
             _pov_log_slice(_pov_slice_row(it, note="当日开盘价未确认,本片跳过"))
             return
         it["slice_no"] = slice_no + 1
@@ -1806,7 +1819,7 @@ def _pov_execute_slice(
             budget = sig_amt * first_share * part if sig_amt > 0 else 0.0
         else:
             budget = max(cum_amt - prev_cum, 0.0) * part
-        if last <= 0 or budget <= 0:
+        if not math.isfinite(last) or last <= 0 or budget <= 0:
             _pov_log_slice(_pov_slice_row(it, last_price=last, budget=round(budget, 0),
                                           note="无现价或预算为0,本片跳过"))
             return
@@ -1818,9 +1831,15 @@ def _pov_execute_slice(
             _pov_log_slice(_pov_slice_row(it, last_price=last, open_price=open_p,
                                           note=f"追价保护:现价>开盘×{1 + chase:.2f},本片跳过"))
             return
-        # 挂追价上限价：按这一个“最坏成交价”而非最新价折算股数，确保真实成交
-        # 价格即使恰好等于委托上限，累计金额也不会越过本次目标或硬顶。
-        price = min(cap_price, upper) if upper > 0 else cap_price
+        # 开盘追价保护与连续竞价申报上限分别核对。按最终委托限价校验资金与硬顶。
+        strategy_limit = min(cap_price, upper) if upper > 0 else cap_price
+        price = pov_buy_limit(ts_code, quote, strategy_limit)
+        if not (0 < price <= strategy_limit):
+            _pov_log_slice(_pov_slice_row(it, note="无有效连续竞价买入限价,本片跳过"))
+            return
+        if price < strategy_limit:
+            log.info("[POV] %s 开盘保护限价%.2f超出当前申报范围，按盘口基准%.2f核定股数",
+                     ts_code, strategy_limit, price)
         available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
         qty, target_gap, hard_room, order_amount_cap = _calculate_pov_buy_quantity(
             target_amount=target_amount,

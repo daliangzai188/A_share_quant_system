@@ -177,6 +177,29 @@ def _finalize(item, auction_cost, hhmm="09:31"):
             for call in notify.call_args_list if "实际开仓" in call.args[1]]
 
 
+@pytest.mark.parametrize("status,terminal,note", [
+    (57, True, "零成交，BROKER_REJECTED/价格笼子"),
+    (54, True, "零成交，已撤"),
+    (-1, False, "未确认成交，委托状态待核"),
+])
+def test_pov_zero_is_never_a_trade_at_last_price(status, terminal, note):
+    from src.broker_adapter import OrderRequest
+    item = {**TODAY, "filled_qty": 0, "cost_amt": 0.0, "remain_amt": 2149.0}
+    adapter, log = Mock(), Mock()
+    adapter.place_order.return_value = SimpleNamespace(accepted=True, order_id="9001", message="")
+    fill = SimpleNamespace(filled_qty=0, avg_price=0.0, is_terminal=terminal, status_code=status,
+                           raw={"m_strCancelInfo": "触发价格笼子，客户123456789"})
+    with patch.object(buy, "_qmt_get", return_value=adapter), patch.object(buy, "_confirm_fill", return_value=fill), \
+         patch.object(buy, "_try_cancel_order"), patch.object(buy, "_pov_log_slice") as trace:
+        buy._pov_submit_buy_slice(item, {}, "20261124", log, 100, 17592.0, OrderRequest, 100, 14.70,
+                                  "002173.SZ", "创新医疗", 14.95, 19741.0, 1, 5000.0, 14.66, 2149.0)
+    assert trace.call_args.args[0]["fill_price"] == 0.0
+    assert trace.call_args.args[0]["note"] == note
+    assert "123456789" not in str(log.info.call_args)
+    assert not item["filled_qty"] and not item["cost_amt"]
+    adapter.place_order.assert_called_once()
+
+
 def test_pov_stopped_one_lot_short_of_target_is_a_success_notice():
     from src.broker_adapter import OrderRequest
     item = {**TODAY, "filled_qty": 0, "cost_amt": 0.0}

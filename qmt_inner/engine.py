@@ -20,7 +20,7 @@ from pathlib import Path
 from qmt_inner.protocol import (
     PROTOCOL, atomic_json, canonical, read_json, remove_file, signature, lock_owner,
     LINK_DOWN_MARKS, link_down_status,  # noqa: F401  掉线判断（2026-12-03），定义在 protocol 供门禁共用
-    submission_tag,
+    submission_tag, broker_rejection_message,
     SUBMIT_EXPIRED_MESSAGE, submit_deadline_timestamp,
 )
 
@@ -565,7 +565,7 @@ class Engine:
         if row.get('m_nOrderStatus') == 57:
             self.db.execute("UPDATE submissions SET state='REJECTED',sysid=? WHERE tag=?", (sysid, tag))
             self.db.commit()
-            return dict(accepted=False, order_id=sysid, message='BROKER_REJECTED')
+            return dict(accepted=False, order_id=sysid, message=broker_rejection_message(row))
         if not sysid:
             raise PendingSubmission(tag)
         self.db.execute("UPDATE submissions SET state='ACKNOWLEDGED',sysid=? WHERE tag=?", (sysid, tag))

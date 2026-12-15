@@ -70,6 +70,7 @@ from src.daemon.buy import (
     confirm_pending_premarket_buys,
     resize_buy_orders_for_live_account,
 )
+from src.daemon.buy_l import _reserve_ace_auction_for_l
 from src.daemon.close import check_and_close_positions
 from src.daemon.strategy_d import (
     _d_relay_block,
@@ -257,7 +258,11 @@ def _premarket_submit_auction_order(
     )
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-    result = adapter.place_order(request)
+    cash_before = row.get("live_available_cash_snapshot")
+    if cash_before is not None:
+        cash_before = float(cash_before)
+    with _reserve_ace_auction_for_l(request, cash_before):
+        result = adapter.place_order(request)
 
     if result.accepted:
         # 09:20集合竞价预挂单09:25开始撮合，此处不立即记录持仓，落盘待确认，09:30按实盘成交确认
@@ -281,6 +286,7 @@ def _premarket_submit_auction_order(
             "entry_min_acceptable_amount": min_acceptable_amount,
             "entry_hard_cap_amount": hard_cap_amount,
             "entry_equity_snapshot": equity_snapshot,
+            "available_cash_snapshot": cash_before,
         }
         # 券商受理一笔就原子追加一笔。若落盘失败，统一进程恢复会在
         # 新进程启动交易线程前按SQLite意图和QMT真实状态接管。

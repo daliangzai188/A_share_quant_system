@@ -17,6 +17,7 @@ import pytest
 
 from tests.daemon_testing import patch_daemon
 from src import quote_freshness as qf
+from src.market_rules import continuous_buy_ceiling
 from src.daemon import buy, buy_l, buy_m, common, strategy_d
 from scripts import monitor_strategy_d_intraday as d_monitor
 from scripts.monitor_strategy_d_intraday import DOrderCapacity, StockState, StrategyDMonitor
@@ -108,22 +109,132 @@ def _ace_slice(
     *,
     submit: Mock | None = None,
     now: datetime.datetime = at(10, 0),
+    snapshot=None,
+    actual=0.0,
+    account=None,
 ) -> tuple[Mock, Mock, Mock]:
     adapter = Mock()
-    adapter.query_account.return_value = SimpleNamespace(total_asset=98705.0, available_cash=79000.0)
+    adapter.query_account.return_value = account or SimpleNamespace(total_asset=98705.0, available_cash=79000.0)
     adapter.query_positions.return_value = []
-    adapter.get_full_tick.return_value = {"002173.SZ": quote(
+    adapter.get_full_tick.return_value = {item["ts_code"]: snapshot or quote(
         tick, last_price=14.70, open_price=14.66, upper_limit=15.84, amount=5.0e7)}
     with patch_daemon("now_beijing", return_value=now), patch_daemon("today_beijing", return_value=DAY), \
          patch_daemon("_notify", return_value=True) as notify, \
          patch.object(buy, "_has_pending_buy_for_code", return_value=False), \
          patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "_confirmed_entry_actual_amount", return_value=0.0), \
+         patch.object(buy, "_confirmed_entry_actual_amount", return_value=actual), \
          patch.object(buy, "_pov_submit_buy_slice", submit or Mock()), \
          patch.object(buy, "_pov_log_slice") as slice_log:
         buy._pov_execute_slice(item, {}, 0.10, 0.18, 0.02, "20261211", Mock(),
                                cash_buffer=1000.0, max_position_pct=0.85, lot_size=100)
     return adapter, notify, slice_log
+
+
+@pytest.mark.parametrize("asks,bids,last,expected", [
+    ([20.56], [20.54], 20.55, 20.56),  # 示意盘口，不能把开盘追价上限21.93当成当前有效限价
+    ([0], [20.53], 20.55, 20.53),
+    ([], [], 20.55, 20.55),
+    ([21.51], [21.50], 21.50, 21.93),  # 原上限本来就有效，不改
+    ([21.94], [21.92], 21.94, None),    # 超开盘价+2%不追
+])
+def test_ace_pov_falling_market_valid_limit(asks, bids, last, expected):
+    item = dict(ACE_ITEM, ts_code="300977.SZ", name="深圳瑞捷", strategy_leg="A",
+                target_actual_amount=147833.334, hard_cap_amount=152313.132, slice_no=0, sig_amt=1e8)
+    tick = ms(9, 35, 8)
+    snapshot = quote(tick, last_price=last, open_price=21.50, upper_limit=25.18, lower_limit=16.78,
+                     ask_prices=asks, bid_prices=bids, amount=5e7)
+    submit = Mock(return_value=(True, None))
+    account = SimpleNamespace(total_asset=179191.92, available_cash=50180)
+    _ace_slice(item, tick, now=at(9, 35, 10), submit=submit, snapshot=snapshot, actual=129000, account=account)
+    if expected is None:
+        submit.assert_not_called()
+        return
+    submit.assert_called_once()
+    args = submit.call_args.args
+    assert args[11] == expected
+    assert 0 < args[7] * args[11] <= 18833.334
+    assert args[7] % 100 == 0
+
+
+@pytest.mark.parametrize("ask,lower,upper", [
+    (16.78, 16.78, 25.18),  # 买一20.54高于卖一，异常帧
+    (0.01, 0.0, 25.18), (20.56, 16.78, 0.0),
+    (0.01, 16.78, 25.18), (25.19, 16.78, 25.18), (20.55, 21.94, 25.18),
+    (20.55, 25.18, 16.78), (float("nan"), 16.78, 25.18), (-2.0, 16.78, 25.18),
+    (20.55, float("nan"), 25.18), (20.55, 16.78, float("inf")),
+])
+def test_ace_pov_rejects_invalid_book(ask, lower, upper):
+    item = dict(ACE_ITEM, ts_code="300977.SZ", strategy_leg="A")
+    tick = ms(9, 35, 8)
+    snapshot = quote(tick, last_price=20.55, open_price=21.50, upper_limit=upper, lower_limit=lower,
+                     ask_prices=[ask], bid_prices=[20.54], amount=5e7)
+    submit = Mock(return_value=(True, None))
+    _ace_slice(item, tick, now=at(9, 35, 10), submit=submit, snapshot=snapshot)
+    submit.assert_not_called()
+
+
+@pytest.mark.parametrize("asset,cash,expected", [(160000, 50180, 300), (179191.92, 6200, 200)])
+def test_ace_pov_after_repricing_preserves_live_asset_and_cash_caps(asset, cash, expected):
+    item = dict(ACE_ITEM, ts_code="300977.SZ", strategy_leg="A", target_actual_amount=147833.334,
+                hard_cap_amount=152313.132, slice_no=0, sig_amt=1e8)
+    tick = ms(9, 35, 8)
+    snapshot = quote(tick, last_price=20.55, open_price=21.50, upper_limit=25.18, lower_limit=16.78,
+                     ask_prices=[20.56], bid_prices=[20.54], amount=5e7)
+    submit = Mock(return_value=(True, None))
+    account = SimpleNamespace(total_asset=asset, available_cash=cash)
+    _ace_slice(item, tick, now=at(9, 35, 10), submit=submit, snapshot=snapshot, actual=129000, account=account)
+    args = submit.call_args.args
+    assert args[7] == expected and args[11] == 20.56
+    assert args[7] * args[11] <= min(cash - 1000, asset * 0.85 - 129000, 18833.334)
+
+
+def test_ace_pov_never_submits_with_suspended_or_inconsistent_open():
+    tick = ms(9, 35, 8)
+    for suspended, opening in ((True, 21.50), (False, 16.00), (False, float('nan'))):
+        snapshot = quote(tick, last_price=20.55, open_price=opening, upper_limit=25.18, lower_limit=16.78,
+                         ask_prices=[20.56], bid_prices=[20.54], amount=5e7, suspended=suspended)
+        submit = Mock(return_value=(True, None))
+        _ace_slice(dict(ACE_ITEM, ts_code="300977.SZ"), tick, now=at(9, 35, 10),
+                   submit=submit, snapshot=snapshot)
+        submit.assert_not_called()
+
+
+def test_timestamp_conflict_logs_both_without_bypassing_stale_guard():
+    from src.daemon import qmt
+    item = dict(ACE_ITEM, slice_no=0)
+    tick = ms(9, 25, 0)
+    snapshot = quote(tick, last_price=21.5, open_price=21.5)
+    snapshot.raw.update(timetag="20261211 09:30:09", private_data="DO_NOT_LOG")
+    submit = Mock()
+    with patch.object(qmt, "logger") as log:
+        _, notify, _ = _ace_slice(item, tick, now=at(9, 30, 10), submit=submit, snapshot=snapshot)
+    submit.assert_not_called()
+    assert item["slice_no"] == 0 and len(_pauses(notify)) == 1
+    rows = str(log.return_value.info.call_args_list)
+    assert "20261211 09:25:00.000" in rows and "20261211 09:30:09.000" in rows
+    assert "DO_NOT_LOG" not in rows and "timetag" not in _pauses(notify)[0]
+
+
+def test_ace_first_slice_reports_actual_auction_time_and_keeps_first_budget():
+    item = dict(ACE_ITEM, slice_no=0)
+    submit = Mock()
+    _adapter, notify, _log = _ace_slice(item, ms(9, 25, 2), now=at(9, 30, 10), submit=submit)
+    submit.assert_not_called()
+    assert item["slice_no"] == 0 and item["stale_worst"] == 308.0
+    body = _pauses(notify)[0]
+    assert "行情09:25:02，检查09:30:10，落后308.0秒" in body
+    assert "按首片规则复查" in body
+
+
+@pytest.mark.parametrize("code,base,expected", [
+    ("300977.SZ", 20.75, 21.17), ("600001.SH", 20.85, 21.27),
+    ("300977.SZ", 20.56, 20.97), ("002173.SZ", 2.0, 2.10),
+    ("600001.SH", 2.0, 2.10), ("688001.SH", 2.0, 2.04),
+    ("920222.BJ", 20.55, 21.57), ("300977.SZ", 0, 0),
+    ("300977.SZ", float("nan"), 0),
+])
+def test_buy_ceiling_inside_exchange_limit(code, base, expected):
+    assert continuous_buy_ceiling(code, base) == expected
 
 
 def test_ace_pov_skips_stale_slice_and_catches_up_later():
