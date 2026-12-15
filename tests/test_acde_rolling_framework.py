@@ -25,11 +25,29 @@ from src.utils.config import load_json_config
 from research.optimize_acde_rolling_three_year import (
     period_breakdown,
     select_main_window_winner,
+    selected_plan_change_ledger,
 )
 from research.acde_monthly_research import load_monthly_config
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_ace_change_ledger_keeps_existing_change_types():
+    """移除 D 不应改变研究账本的变更类型，也不再要求传 D 的空表。"""
+    before = {leg: pd.DataFrame() for leg in ("A", "C", "E")}
+    after = {leg: pd.DataFrame() for leg in before}
+    for leg in before:
+        before[leg] = pd.DataFrame({"signal_date": ["20261012", "20261013", "20261014"],
+                                    "ts_code": ["000001.SZ", "000002.SZ", "000003.SZ"]})
+        after[leg] = pd.DataFrame({"signal_date": ["20261012", "20261014", "20261015"],
+                                   "ts_code": ["000001.SZ", "000004.SZ", "000005.SZ"]})
+    changes = selected_plan_change_ledger(before, after)
+    assert changes[["signal_date", "strategy_leg", "change_type"]].values.tolist() == [
+        [day, leg, label]
+        for day, label in (("20261013", "REMOVED"), ("20261014", "REPLACED"), ("20261015", "ADDED"))
+        for leg in before
+    ]
 
 
 def candidate(

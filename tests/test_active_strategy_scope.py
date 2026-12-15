@@ -71,3 +71,34 @@ def test_no_retired_monitor_or_intraday_feed_in_daemon():
         source = (ROOT / path).read_text(encoding="utf-8")
         assert "monitor_strategy_d_intraday" not in source and "strategy_d_monitor" not in source
         assert "d_relay_pair_state" not in source and "strategy_d/intraday_signals" not in source
+
+
+def test_archived_s_replay_requires_recomputed_e2_inputs(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from research import research_strategy_s_chinext20 as replay
+    from research import search_abcd_expansion_strategy as generator
+
+    assert replay.CURRENT_COMBO_CURVE_PATH.name == "abc_expansion_selected_e2_equity_curve.csv"
+    curve = tmp_path / replay.CURRENT_COMBO_CURVE_PATH.name
+    trades = tmp_path / replay.CURRENT_E2_TRADES_PATH.name
+    monkeypatch.setattr(replay, "CURRENT_COMBO_CURVE_PATH", curve)
+    monkeypatch.setattr(replay, "CURRENT_E2_TRADES_PATH", trades)
+    monkeypatch.setattr(generator, "OUTPUT_DIR", tmp_path)
+    dates = ["20250106", "20250107", "20250108", "20250109"]
+    baseline = pd.DataFrame({"date": dates, "abc_return": 0.0, "base_return": 0.0,
+                             "operation_status": "FREE"})
+    fills = pd.DataFrame({"trade_date": dates[:1], "exit_trade_date": dates[2:3],
+                          "expansion_account_return": [0.0]})
+    generator.write_expansion_outputs(baseline.assign(d_return=0), fills, "abcd_expansion_selected_e2")
+    with pytest.raises(FileNotFoundError, match="按 ABC 重算"):
+        replay.load_current_combo_and_free_dates(dates)
+    generator.write_expansion_outputs(baseline, fills, "abc_expansion_selected_e2")
+    # 收益为零的成交也要占资到实际卖出日。
+    assert replay.load_current_combo_and_free_dates(dates)[1] == {dates[3]}
+    curve.write_bytes((tmp_path / "abcd_expansion_selected_e2_equity_curve.csv").read_bytes())
+    with pytest.raises(ValueError, match="旧组合"):
+        replay.load_current_combo_and_free_dates(dates)
+    trades.unlink()
+    with pytest.raises(FileNotFoundError, match="成交明细"):
+        replay.load_current_combo_and_free_dates(dates)

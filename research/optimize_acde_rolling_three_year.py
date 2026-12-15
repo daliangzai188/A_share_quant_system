@@ -598,7 +598,7 @@ def selected_plan_change_ledger(
             continue
         merged.insert(0, "strategy_leg", leg)
         merged["change_type"] = merged["_merge"].map(
-            {"left_only": "REMOVED", "right_only": "ADDED", "both": "REPLACE"}
+            {"left_only": "REMOVED", "right_only": "ADDED", "both": "REPLACED"}
         ).astype(str)
         ledgers.append(merged.drop(columns="_merge"))
     if not ledgers:

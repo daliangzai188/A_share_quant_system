@@ -39,9 +39,6 @@ OUTPUT_DIR = PROJECT_ROOT / "reports" / "strategy_s" / "chinext20"
 CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
 EXPANSION_DIR = PROJECT_ROOT / "reports" / "strategy_expansion"
 CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abc_expansion_selected_e2_equity_curve.csv"
-if not CURRENT_COMBO_CURVE_PATH.exists():
-    # 旧档仅取分项数据，不得沿用组合收益或已有净值。
-    CURRENT_COMBO_CURVE_PATH = EXPANSION_DIR / "abcd_expansion_selected_e2_equity_curve.csv"
 CURRENT_E2_TRADES_PATH = CURRENT_COMBO_CURVE_PATH.with_name(
     CURRENT_COMBO_CURVE_PATH.name.replace("_equity_curve.csv", "_trades.csv")
 )
@@ -170,7 +167,14 @@ def equity_stats(returns: pd.Series, initial_equity: float = INITIAL_EQUITY) -> 
 
 
 def load_current_combo_and_free_dates(open_dates: list[str]) -> tuple[pd.DataFrame, set[str]]:
-    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, usecols=["date", "abc_return", "expansion_return", "operation_status"], dtype={"date": str})
+    # 旧组合在筛 E2 之前已排除占资日，不能靠减去某列收益还原可用日期。
+    if not CURRENT_COMBO_CURVE_PATH.is_file() or not CURRENT_E2_TRADES_PATH.is_file():
+        raise FileNotFoundError(
+            "缺少按 ABC 重算的 E2 曲线或成交明细，请先运行 research/search_abcd_expansion_strategy.py"
+        )
+    curve = pd.read_csv(CURRENT_COMBO_CURVE_PATH, dtype={"date": str})
+    if "d_return" in curve.columns:
+        raise ValueError("旧组合曲线不能还原 E2 可用日期，请从 ABC 重算")
     curve["date"] = curve["date"].map(clean_date)
     curve = curve[(curve["date"] >= START_DATE) & (curve["date"] <= END_DATE)].copy()
     abc = pd.to_numeric(curve["abc_return"], errors="raise").fillna(0.0)
@@ -184,21 +188,16 @@ def load_current_combo_and_free_dates(open_dates: list[str]) -> tuple[pd.DataFra
         ]
     )
     busy_dates |= set(curve.loc[curve["current_combo_return"].abs() > 0, "date"])
-    if "expansion_return" in curve.columns:
-        busy_dates |= set(
-            curve.loc[pd.to_numeric(curve["expansion_return"], errors="coerce").fillna(0).abs() > 0, "date"]
-        )
-
-    if CURRENT_E2_TRADES_PATH.exists():
-        e2 = pd.read_csv(CURRENT_E2_TRADES_PATH, low_memory=False)
-        e2["trade_date"] = e2["trade_date"].map(clean_date)
-        for _, row in e2.iterrows():
-            signal_date = clean_date(row.get("trade_date", ""))
-            exit_date = clean_date(row.get("exit_trade_date", next_trade_day(signal_date, 2, open_dates)))
-            busy_dates.add(signal_date)
-            for date in open_dates:
-                if signal_date < date <= exit_date:
-                    busy_dates.add(date)
+    busy_dates |= set(curve.loc[expansion.abs() > 0, "date"])
+    e2 = pd.read_csv(CURRENT_E2_TRADES_PATH, low_memory=False)
+    e2["trade_date"] = e2["trade_date"].map(clean_date)
+    for _, row in e2.iterrows():
+        signal_date = clean_date(row.get("trade_date", ""))
+        exit_date = clean_date(row.get("exit_trade_date", next_trade_day(signal_date, 2, open_dates)))
+        busy_dates.add(signal_date)
+        for date in open_dates:
+            if signal_date < date <= exit_date:
+                busy_dates.add(date)
 
     all_dates = set(curve["date"])
     free_dates = all_dates - busy_dates
