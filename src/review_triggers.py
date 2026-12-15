@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -25,7 +26,7 @@ CHECK_REPAIR_ACTION = "请在Claude发送：甲·临时复核（先修好这项�
 FINAL_STANDARD = (
     "终极警告的优化必须同时达到：①年度复核四条硬门槛（各腿各样本外时段不比现行差、全期最大回撤不超过-50%、"
     "样本外月均不低于现行、停手参数不动）；②ACE+M样本外月均不低于只用ACE；③触发的那一项按新版本不再触发；"
-    "④新版本全期回放从不触发终极警告；⑤最近12个月回撤不超过历史最深-31.5%（按成本记账）且收益不低于只用ACE。达不到就继续建议停止交易，"
+    "④新版本全期回放从不触发终极警告；⑤最近12个月回撤不超过本版冻结的组合历史最大回撤（按成本记账）且收益不低于只用ACE。达不到就继续建议停止交易，"
     "是否带着现行版本恢复由你决定"
 )
 M_LEG = "M"
@@ -774,6 +775,11 @@ def m_solo_early_triggers(recent: Mapping[str, Any] | None) -> list[ReviewTrigge
                                    "M规则年中不调，留还是撤在年度复核决定")
 
 
+def below_historical_line(value: float, line: float) -> bool:
+    """收益连乘和成本净值在复算时可能相差几个浮点尾数。显示时才按百分比取整。"""
+    return value < line and not math.isclose(value, line, rel_tol=0.0, abs_tol=1e-12)
+
+
 def leg_early_triggers(recent: Mapping[str, Any] | None, leg: str, *, prefix: str = "", subject: str = "",
                        tail: str = "") -> list[ReviewTrigger]:
     """M、L早期提醒（M 2026-11-24用户要求；L 2026-11-26随ACE+M+L），初级，只推送：按规则回放走出上线前的历史范围。
@@ -800,7 +806,7 @@ def leg_early_triggers(recent: Mapping[str, Any] | None, leg: str, *, prefix: st
         ))
     value = recent.get("window_return")
     worst = recent.get("worst_window_return")
-    if value is not None and worst is not None and float(value) < float(worst):
+    if value is not None and worst is not None and below_historical_line(float(value), float(worst)):
         found.append(ReviewTrigger(
             "%s:window" % prefix, leg,
             "%s最近%d笔连乘%+.1f%%（%s~%s买入），低于上线前历史最差%+.1f%%：%s" % (

@@ -111,7 +111,7 @@ def test_window_line_and_short_history_has_no_window():
 def test_frozen_lines_only_in_new_framework_block():
     config = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
     new = load_warning_settings(dict(config, portfolio_framework="ace_m_l")).m_solo_early
-    assert (new["window_trades"], new["max_loss_streak"], new["worst_window_return"]) == (10, 5, -0.422)
+    assert (new["window_trades"], new["max_loss_streak"], new["worst_window_return"]) == (10, 5, -0.4217633769059287)
     assert load_warning_settings(dict(config, portfolio_framework="ace_m")).m_solo_early == {}
 
 

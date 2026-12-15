@@ -156,8 +156,8 @@ class FormalConfigTests(unittest.TestCase):
         self.assertEqual((settings.window, settings.min_periods, settings.min_samples), (12, 10, 60))
         self.assertEqual(settings.consecutive_months, 2)
         self.assertEqual(settings.min_month_samples, 3)
-        self.assertAlmostEqual(settings.lines["A"], 0.00539085585714336)
-        self.assertAlmostEqual(settings.lines["C"], -0.004743001882088658)
+        self.assertAlmostEqual(settings.lines["A"], 0.005208487329476516)
+        self.assertAlmostEqual(settings.lines["C"], -0.004911812225823274)
         self.assertAlmostEqual(settings.lines["E"], -0.007118661714919691, msg="2026-11-13按同一规则算出（2023-04）")
         self.assertNotIn("M", settings.lines, "M候选太少，按样本要求一个月都判不了")
 

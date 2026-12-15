@@ -30,6 +30,7 @@ from src.strategy_warnings import (
     load_warning_settings,
     m_recent_stats,
     signal_activity,
+    warning_shadow_as_of,
     warning_triggers,
 )
 
@@ -46,7 +47,7 @@ def _config(framework=FRAMEWORK_ACE_M_L):
 def _metrics():
     return {
         "framework": FRAMEWORK_ACE_M_L,
-        "legs": {leg: {"value": 0.1, "trades": 20, "as_of": DAY} for leg in ("A", "C", "E", "M", "L")},
+        "legs": {leg: {"value": 0.40, "trades": 20, "as_of": DAY} for leg in ("A", "C", "E", "M", "L")},
         "factor_health": {leg: {"months_below": 0} for leg in ("A", "C", "E")},
         "shadow_drawdown": {"value": -0.1, "peak": "20260101", "as_of": DAY},
         "combo_drawdown": {"value": -0.1, "peak": "20260101", "as_of": DAY},
@@ -68,6 +69,80 @@ def test_new_frozen_settings_replace_old_blocks_without_mutating_config():
     for name in ("middle", "final", "reference", "m_early", "l_early", "m_solo_early", "signal_gap_days", "relative_days"):
         assert getattr(settings, name) == frozen[name], name
     assert config == before
+
+
+def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
+    settings = load_warning_settings(_config())
+    rows = [
+        ("20250930", -.07541559036005685), ("20251014", -.09048127496809655),
+        ("20251224", .1114561059723187), ("20251231", -.022596988074551794),
+        ("20260206", .0026607801356666183), ("20260319", -.10748239575285146),
+        ("20260417", .010805011034836554), ("20260609", -.06477838168199723),
+        ("20260814", -.011713256890475532), ("20260819", .002190099398297507),
+    ]
+    recent = m_recent_stats(rows, settings.m_early, "ACE+M+L")
+    assert recent["window_return"] == recent["worst_window_return"]
+    assert m_early_triggers(recent) == []
+    assert m_early_triggers(dict(recent, window_return=-.23456199854993542)) == []
+    for item in (dict(recent, worst_window_return=-.212), dict(recent, window_return=-.23457)):
+        assert [t.key for t in m_early_triggers(item)] == ["m_early:window"]
+
+
+def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
+    settings = load_warning_settings(_config())
+    metrics = _metrics()
+    for leg in "ACE":
+        metrics["legs"][leg]["value"] = settings.final[leg] - 1e-16
+    metrics["shadow_drawdown"]["value"] = settings.final["shadow_drawdown"] - 1e-16
+    metrics["combo_drawdown"]["value"] = settings.middle["combo_drawdown"] - 1e-16
+    # E 接近历史最差值，仍然要报中级。
+    assert [t.key for t in warning_triggers(metrics, settings)] == ["warn2:leg:E"]
+    metrics["legs"]["A"]["value"] -= 1e-8
+    metrics["shadow_drawdown"]["value"] -= 1e-8
+    metrics["legs"]["M"]["value"] = -1e-16
+    metrics["combo_drawdown"]["value"] = -.5 - 1e-16
+    keys = {t.key for t in warning_triggers(metrics, settings)}
+    assert {"warn3:leg:A", "warn3:all:shadow", "warn3:combo", "warn2:leg:M"} <= keys
+
+
+def test_l_positive_but_below_historical_percentile_can_trigger():
+    settings = load_warning_settings(_config())
+    metrics = _metrics()
+    metrics["legs"]["L"]["value"] = .20
+    found = warning_triggers(metrics, settings)
+    assert [t.key for t in found] == ["warn2:leg:L"]
+    assert "第 5 百分位" in found[0].detail
+
+
+@pytest.mark.parametrize("invalid", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_baseline_is_not_a_disabled_alarm(invalid):
+    cfg = _config()
+    cfg["strategy_warnings"]["ace_m_l"]["m_early"]["worst_window_return"] = invalid
+    with pytest.raises(ValueError, match="worst_window_return"):
+        load_warning_settings(cfg)
+
+
+def test_as_of_report_excludes_pending_and_future_outcomes_without_touching_trading_inputs():
+    days = ["20261012", "20261013", "20261014", "20261015", "20261016"]
+    rows = pd.DataFrame(dict(action_date=days[::2], exit_date=days[1::2] + ["20261019"],
+                             outcome_observable=[True, True, False]))
+    nav = pd.Series([1.2, 1.2, .9, .9, .9], index=days)
+    detail = rows.iloc[:2].assign(status="EXECUTED")
+    shadow = dict(nav=nav, detail=detail, legs={"A": rows, "C": None, "E": pd.DataFrame()})
+    original = deepcopy(shadow)
+    early = warning_shadow_as_of(shadow, days[0])
+    assert early["nav"].tolist() == [1.]
+    pending = warning_shadow_as_of(shadow, days[2])
+    assert pending["nav"].tolist() == [1.2, 1.2, 1.2]
+    assert pending["legs"]["A"]["outcome_observable"].tolist() == [True, False]
+    assert pending["legs"]["A"]["action_date"].tolist() == days[:3:2]
+    closed = warning_shadow_as_of(shadow, days[3])
+    assert closed["nav"].tolist() == [1.2, 1.2, .9, .9]
+    assert closed["legs"]["A"]["outcome_observable"].tolist() == [True, True]
+    assert warning_shadow_as_of(shadow, days[-1]) is shadow
+    pd.testing.assert_frame_equal(shadow["legs"]["A"], original["legs"]["A"])
+    pd.testing.assert_frame_equal(shadow["detail"], original["detail"])
+    pd.testing.assert_series_equal(nav, original["nav"])
 
 
 @pytest.mark.parametrize("missing", [None, {}, [], ""])

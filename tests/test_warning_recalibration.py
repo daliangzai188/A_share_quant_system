@@ -1,0 +1,95 @@
+"""用当前生产链的冻结输出交叉核对预警值。仅测试，不连接交易终端。"""
+import json
+from copy import deepcopy
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+from research.ace_m_l_benchmark.build_warning_thresholds import (
+    check_baselines, pct, require_complete, trailing_series,
+)
+from src.strategy_warnings import leg_trades
+
+
+ROOT = Path(__file__).resolve().parents[1]
+GOLDEN = ROOT / "tests/golden/expected_ace_m_l"
+CONFIG = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
+
+
+@pytest.fixture
+def reference():
+    path = ROOT / "research/ace_m_l_benchmark/warning_baselines.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def test_missing_history_is_not_an_empty_candidate_list():
+    dates = ["20261109", "20261110"]
+    complete = {d: [] for d in dates}
+    require_complete(dates, {}, complete)
+    with pytest.raises(ValueError, match="L 首选缓存缺少.*20261110"):
+        require_complete(dates, {}, {"20261109": []})
+    with pytest.raises(ValueError, match="M 候选重算失败.*20261109"):
+        require_complete(dates, {"20261109": "缺少行情"}, complete)
+
+
+def test_thresholds_match_frozen_production_replay(reference):
+    check_baselines(CONFIG, reference)
+    metrics = json.loads((GOLDEN / "warnings_metrics.json").read_text(encoding="utf-8"))
+    replay = metrics["replay"]
+    assert metrics["framework"] == reference["framework"]
+    assert [replay["start"], replay["end"]] == reference["window"]
+    assert replay["m_reference_error_days"] == 0
+    assert float(replay["ace_m_multiple"]) == reference["combo_multiple"]
+    assert float(replay["ace_only_multiple"]) == reference["ace_only_multiple"]
+    for key, stats in [("m_recent", reference["family_M"]["early"]),
+                       ("l_recent", reference["family_L"]["early"]), ("m_solo_recent", reference["m_solo"])]:
+        assert metrics[key]["trades"] == stats["trades"]
+        assert metrics[key]["max_loss_streak"] == stats["max_loss_streak"]
+    assert float(metrics["m_recent"]["window_return"]) == reference["family_M"]["early"]["worst_window_return"][1]
+    assert metrics["m_recent"]["as_of"] == reference["family_M"]["early"]["worst_window_return"][0]
+    flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str})
+    assert (~flags.loc[flags.date.between(*reference["window"]), "allowed"]).sum() == reference["stop_days"]
+
+
+def test_individual_legs_reproduce_frozen_extremes_from_plan_files(reference):
+    frames = {leg: pd.read_csv(GOLDEN / f"plans_{leg}.csv", dtype=str, keep_default_na=False) for leg in "ACE"}
+    trades = leg_trades(frames, cost=CONFIG["strategy_warnings"]["trade_cost"])
+    start, end = reference["window"]
+    for leg in "ACE":
+        data = [(day, ret) for day, ret in trades[leg] if start <= day <= end]
+        series = trailing_series(data)
+        baseline = reference["leg_" + leg]
+        assert (len(data), len(series)) == (baseline["trades"], baseline["windows"])
+        assert list(min(series, key=lambda row: row[1])) == baseline["worst_12m"]
+        assert pct(series, .05) == pytest.approx(baseline["p05_12m"], abs=1e-12)
+
+
+@pytest.mark.parametrize("path,changed", [
+    ("strategy_warnings.ace_m_l.m_early.worst_window_return", -.212),
+    ("strategy_warnings.ace_m_l.middle.L", -.146),
+    ("strategy_warnings.ace_m_l.relative_days", 27),
+    ("strategy_warnings.ace_m_l.final.combo_drawdown", -.51),
+    ("drawdown_alert.threshold", -.31),
+    ("review_triggers.enabled", False),
+    ("factor_health.lines.C", -.00474),
+    ("equity_curve_stop.weekly_report.shadow_6m_fail", -.194),
+])
+def test_old_or_relaxed_lines_fail_audit(reference, path, changed):
+    config = deepcopy(CONFIG)
+    node = config
+    keys = path.split(".")
+    for key in keys[:-1]:
+        node = node[key]
+    node[keys[-1]] = changed
+    with pytest.raises(ValueError, match=path):
+        check_baselines(config, reference)
+
+
+def test_reference_cannot_be_extended_to_the_alert_day_or_use_incomplete_m(reference):
+    reference["m_reference_error_days"] = 1
+    with pytest.raises(ValueError, match="重算存在缺口"):
+        check_baselines(CONFIG, reference)
+    reference["window"][1] = "20261215"
+    with pytest.raises(ValueError, match="正式冻结窗口"):
+        check_baselines(CONFIG, reference)

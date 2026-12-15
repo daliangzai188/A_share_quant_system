@@ -1,0 +1,238 @@
+{
+  "framework": "ace_m_l",
+  "window": [
+    "20191202",
+    "20261110"
+  ],
+  "m_reference_error_days": 0,
+  "combo_multiple": 4240167.892011633,
+  "ace_only_multiple": 20254.502126977477,
+  "trades": {
+    "ACE": 350,
+    "L": 720,
+    "M": 86
+  },
+  "leg_A": {
+    "worst_12m": [
+      "20210205",
+      -0.5071832558866568
+    ],
+    "p05_12m": -0.24700983675799942,
+    "trades": 280,
+    "windows": 271
+  },
+  "leg_C": {
+    "worst_12m": [
+      "20211020",
+      -0.7088446497653276
+    ],
+    "p05_12m": -0.6253629496097345,
+    "trades": 241,
+    "windows": 232
+  },
+  "leg_E": {
+    "worst_12m": [
+      "20221026",
+      -0.44621130690648647
+    ],
+    "p05_12m": -0.3481571553777829,
+    "trades": 88,
+    "windows": 61
+  },
+  "family_M": {
+    "min_12m": [
+      "20260814",
+      -0.20355034721240184
+    ],
+    "p05_12m": 0.22100638519033391,
+    "negative_share": 0.02857142857142857,
+    "windows": 70,
+    "early": {
+      "trades": 86,
+      "max_loss_streak": 5,
+      "worst_window_return": [
+        "20260819",
+        -0.2345619985499353
+      ]
+    }
+  },
+  "family_L": {
+    "min_12m": [
+      "20210930",
+      -0.5073348264179967
+    ],
+    "p05_12m": 0.30175070111752333,
+    "negative_share": 0.02250351617440225,
+    "windows": 711,
+    "early": {
+      "trades": 720,
+      "max_loss_streak": 8,
+      "worst_window_return": [
+        "20210205",
+        -0.5850350557429311
+      ]
+    }
+  },
+  "m_solo": {
+    "trades": 182,
+    "max_loss_streak": 5,
+    "worst_window_return": [
+      "20210514",
+      -0.4217633769059287
+    ],
+    "last_trade": [
+      "20261028",
+      -0.11914848119150678
+    ]
+  },
+  "combo_drawdown": {
+    "value": -0.3114290096345733,
+    "peak": "20201014",
+    "trough": "20210209"
+  },
+  "shadow_drawdown": {
+    "value": -0.5378108527261499,
+    "peak": "20200831",
+    "trough": "20210204"
+  },
+  "longest_behind_ace_only": {
+    "longest": 123,
+    "top5": [
+      [
+        123,
+        "20260917"
+      ],
+      [
+        26,
+        "20211104"
+      ],
+      [
+        7,
+        "20261027"
+      ],
+      [
+        4,
+        "20211111"
+      ],
+      [
+        3,
+        "20211209"
+      ]
+    ]
+  },
+  "longest_signal_gap": 8,
+  "stop_days": 431,
+  "health": {
+    "factor_health": {
+      "A": {
+        "line": 0.005208487329476516,
+        "month": "202112",
+        "months": 24,
+        "samples": 81,
+        "branches": 3
+      },
+      "C": {
+        "line": -0.004911812225823274,
+        "month": "202110",
+        "months": 44,
+        "samples": 158,
+        "branches": 5
+      },
+      "E": {
+        "line": -0.007118661714919691,
+        "month": "202304",
+        "months": 66,
+        "samples": 263,
+        "branches": 40
+      }
+    },
+    "data_quality": {
+      "pool_rows": 78356,
+      "pending": 130,
+      "missing_quotes": 263,
+      "priced": 77963
+    },
+    "shadow": {
+      "window_3m": 63,
+      "window_6m": 126,
+      "windows": 793,
+      "shadow_3m_fail": -0.2438428618214057,
+      "shadow_6m_fail": -0.2422892502403094,
+      "median_3m": 0.10352508730272669,
+      "negative_share_3m": 0.3871374527112232,
+      "stop_episodes": 9,
+      "worst_stop_missed_gain": 0.2307028002715692,
+      "worst_stop": {
+        "start": "20221014",
+        "end": "20221206",
+        "days": 38,
+        "gain": 0.2307028002715692
+      },
+      "peak_stop": {
+        "start": "20221014",
+        "end": "20221206",
+        "days": 38,
+        "gain": 0.36185130631187534,
+        "as_of": "20221202"
+      }
+    },
+    "regime_buckets": [
+      {
+        "limit_up_min": 0.0,
+        "limit_up_max": 40.0,
+        "oos_months": 8,
+        "oos_median": -0.05519157366834171,
+        "oos_win_rate": 0.25
+      },
+      {
+        "limit_up_min": 40.0,
+        "limit_up_max": 60.0,
+        "oos_months": 15,
+        "oos_median": 0.04711583641554107,
+        "oos_win_rate": 0.5333333333333333
+      },
+      {
+        "limit_up_min": 60.0,
+        "limit_up_max": 80.0,
+        "oos_months": 15,
+        "oos_median": 0.018956831749927128,
+        "oos_win_rate": 0.5333333333333333
+      },
+      {
+        "limit_up_min": 80.0,
+        "limit_up_max": null,
+        "oos_months": 1,
+        "oos_median": 0.16874804151746425,
+        "oos_win_rate": 1.0
+      }
+    ],
+    "pool_coverage": {
+      "days": 1588,
+      "minimum": 0.32,
+      "median": 0.8059701492537313,
+      "date": "20200922",
+      "rows": 8,
+      "limit_up": 25
+    },
+    "ace_slippage": {
+      "trades": 277,
+      "oos_trades": 106,
+      "oos_days": 955,
+      "base_pct": 0.2,
+      "base_monthly": 0.0385619467166427,
+      "half_monthly": 0.01928097335832135,
+      "limit_pct": 1.2,
+      "limit_monthly": 0.01860841393041901,
+      "bracket": [
+        [
+          1.1,
+          0.020504220782557425
+        ],
+        [
+          1.2,
+          0.01860841393041901
+        ]
+      ]
+    }
+  }
+}

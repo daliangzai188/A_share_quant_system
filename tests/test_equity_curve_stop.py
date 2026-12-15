@@ -485,9 +485,9 @@ class WeeklyReportTests(unittest.TestCase):
         settings = load_weekly_report_settings(config)
         self.assertTrue(settings.enabled)
         self.assertEqual((settings.window_3m, settings.window_6m), (63, 126))
-        self.assertAlmostEqual(settings.shadow_3m_fail, -0.241)
-        self.assertAlmostEqual(settings.shadow_6m_fail, -0.194)
-        self.assertAlmostEqual(settings.worst_stop_missed_gain, 0.269)
+        self.assertAlmostEqual(settings.shadow_3m_fail, -0.2438428618214057)
+        self.assertAlmostEqual(settings.shadow_6m_fail, -0.2422892502403094)
+        self.assertAlmostEqual(settings.worst_stop_missed_gain, 0.2307028002715692)
 
     def test_report_failure_never_breaks_the_gate(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -519,9 +519,9 @@ class RegimeCalibrationTests(unittest.TestCase):
         self.assertEqual([b.label for b in self.buckets], ["0~40", "40~60", "60~80", "80以上"])
         self.assertEqual(self.min_months, 5)
         sixty = self.buckets[2]
-        self.assertEqual(sixty.oos_months, 16)
-        self.assertAlmostEqual(sixty.oos_median, 0.0229)
-        self.assertAlmostEqual(sixty.oos_win_rate, 0.562)
+        self.assertEqual(sixty.oos_months, 15)
+        self.assertAlmostEqual(sixty.oos_median, 0.018956831749927128)
+        self.assertAlmostEqual(sixty.oos_win_rate, 8 / 15)
 
     def test_bucket_edges_are_left_closed_right_open(self) -> None:
         self.assertEqual(regime_calibration(39.9, 0.0, self.buckets, min_months=5)["bucket"], "0~40")
@@ -532,7 +532,7 @@ class RegimeCalibrationTests(unittest.TestCase):
     def test_gap_is_actual_minus_bucket_median(self) -> None:
         out = regime_calibration(70.0, 0.10, self.buckets, min_months=5)
         self.assertTrue(out["sufficient_sample"])
-        self.assertAlmostEqual(out["gap"], 0.10 - 0.0229)
+        self.assertAlmostEqual(out["gap"], 0.10 - 0.018956831749927128)
 
     def test_thin_bucket_reports_regime_without_comparison(self) -> None:
         out = regime_calibration(150.0, 0.10, self.buckets, min_months=5)
@@ -567,7 +567,8 @@ class RegimeCalibrationTests(unittest.TestCase):
         body = format_weekly_report(payload)[1]
         self.assertIn("行情校准", body)
         self.assertIn("60~80档", body)
-        self.assertIn("+2.3%", body)
+        self.assertIn("+1.9%", body)
+        self.assertIn("差-6.9%", body)
 
     def test_report_without_regime_keeps_old_shape(self) -> None:
         dates = pd.bdate_range("2026-01-01", periods=200).strftime("%Y%m%d").tolist()

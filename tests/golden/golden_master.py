@@ -367,7 +367,7 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
     from src.review_triggers import FINAL_STANDARD, active_acknowledgements
     from src.strategy_m_reference import MReference
     from src.strategy_m import M_SORT_RET5, m_sort_for_config
-    from src.strategy_warnings import load_warning_settings, run_strategy_warnings
+    from src.strategy_warnings import load_warning_settings, run_strategy_warnings, warning_shadow_as_of
     from src.utils.config import load_json_config
 
     if Path(prod.__file__).resolve().parents[1] != root.resolve():
@@ -522,7 +522,8 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
         day_ack = active_acknowledgements(entries, day)
         day_recheck = {str(e.get("key", "")): str(e.get("recheck_by", "")) for e in entries
                        if str(e.get("key", "")) in day_ack}
-        day_nav = nav[[str(i) <= day for i in nav.index]]
+        day_nav = (warning_shadow_as_of(shadow, day)["nav"] if framework == "ace_m_l"
+                   else nav[[str(i) <= day for i in nav.index]])
         day_navs = day_nav.to_numpy()
 
         def day_change(n, v=day_navs):

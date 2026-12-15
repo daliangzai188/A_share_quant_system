@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -41,6 +42,7 @@ from src.portfolio_ace_m import (
 from src.review_triggers import (
     FINAL_STANDARD,
     ReviewTrigger,
+    below_historical_line,
     l_early_triggers,
     m_early_triggers,
     m_solo_early_triggers,
@@ -106,6 +108,8 @@ def _validate_framework_warning_override(override: Mapping[str, Any]) -> None:
         for key in keys:
             if item.get(key) is None or (block == "reference" and not str(item[key]).strip()):
                 missing.append("%s.%s" % (block, key))
+            elif block != "reference" and not math.isfinite(float(item[key])):
+                raise ValueError("冻结预警线无效：%s.%s" % (block, key))
     if missing:
         raise ValueError("strategy_warnings.ace_m_l冻结配置不完整：%s" % "、".join(missing))
 
@@ -292,6 +296,33 @@ def relative_behind(live: pd.Series, base: pd.Series, *, window: int) -> dict[st
     return {"value": float(rel.iloc[-1]), "days_behind": behind, "as_of": str(rel.index[-1])}
 
 
+def warning_shadow_as_of(shadow: Mapping[str, Any], day: str) -> Mapping[str, Any]:
+    """复查历史日报时，只给统计层当日收盘已知的结果。保持原始计划和交易门禁输入不变。"""
+    nav = shadow["nav"]
+    if nav.empty or str(nav.index[-1]) <= day:
+        return shadow
+    from src.equity_curve_stop import shadow_executions
+
+    # 影子账把整笔收益记在买入日。截止日还未平仓的交易只保留占仓，不能算入收益。
+    visible = nav.loc[nav.index.astype(str) <= day].copy()
+    for entry, exit_day in shadow_executions(shadow["detail"]):
+        if entry <= day < exit_day:
+            start = visible.index.get_loc(entry)
+            visible.iloc[start:] = visible.iloc[start - 1] if start else 1.0
+            break
+    legs = {}
+    for leg, frame in shadow["legs"].items():
+        if frame is None or frame.empty:
+            legs[leg] = frame
+            continue
+        rows = frame.loc[frame["action_date"].astype(str) <= day].copy()
+        if not rows.empty:
+            pending = rows["exit_date"].astype(str) > day
+            rows.loc[pending, "outcome_observable"] = False
+        legs[leg] = rows
+    return dict(shadow, nav=visible, legs=legs)
+
+
 def compute_metrics(
     shadow: Mapping[str, Any],
     health: Mapping[str, Mapping[str, Any]] | None,
@@ -401,7 +432,7 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
         if value is None:
             continue
         label = "%s腿单独按规则" % leg if leg not in ("M", L_LEG) else "%s按规则" % leg
-        if leg in final and value < final[leg]:
+        if leg in final and below_historical_line(value, final[leg]):
             final_scopes.append(leg)
             triggers.append(_trigger(TIER_FINAL, leg, "warn3:leg:%s" % leg,
                 "%s最近12个月收益%s（%d笔，截至%s），低于历史最差%s" % (
@@ -421,7 +452,8 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
         names = "、".join(SCOPE_NAMES[s] for s in final_scopes)
         triggers.append(_trigger(TIER_FINAL, "ALL", "warn3:all", "%s同时到终极警告" % names))
     shadow = metrics["shadow_drawdown"]
-    if shadow["value"] is not None and "shadow_drawdown" in final and shadow["value"] < final["shadow_drawdown"]:
+    if (shadow["value"] is not None and "shadow_drawdown" in final
+            and below_historical_line(shadow["value"], final["shadow_drawdown"])):
         triggers.append(_trigger(TIER_FINAL, "ALL", "warn3:all:shadow",
             "ACE影子账（A/C/E选股、从不停手）自%s回撤%s，超过历史最深%s" % (
                 shadow["peak"], _pct(shadow["value"]), _pct(final["shadow_drawdown"]))))
@@ -431,14 +463,14 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
             triggers.append(_trigger(TIER_FINAL, "COMBO", "warn3:combo",
                 "%s按现行规则和仓位回放，自%s回撤%s，超过现行版本的上线硬门槛%s" % (
                     combo_name, combo["peak"], _pct(combo["value"]), _pct(final["combo_drawdown"]))))
-        elif "combo_drawdown" in middle and combo["value"] < middle["combo_drawdown"]:
+        elif "combo_drawdown" in middle and below_historical_line(combo["value"], middle["combo_drawdown"]):
             triggers.append(_trigger(TIER_MIDDLE, "COMBO", "warn2:combo:drawdown",
                 "%s按现行规则和仓位回放，自%s回撤%s，超过历史最深%s" % (
                     combo_name, combo["peak"], _pct(combo["value"]), _pct(middle["combo_drawdown"]))))
     relative = metrics["combo_relative"]
     if relative["value"] is not None and relative["days_behind"] >= settings.relative_days:
         triggers.append(_trigger(TIER_MIDDLE, "COMBO", "warn2:combo:relative",
-            "%s最近12个月收益比只用ACE（甲v1）低%.1f%%，已连续%d个交易日落后（中级线：连续%d个交易日%s）" % (
+            "%s最近12个月收益比只用ACE（同版判定，停手不开仓）低%.1f%%，已连续%d个交易日落后（中级线：连续%d个交易日%s）" % (
                 combo_name, abs(relative["value"]) * 100, relative["days_behind"], settings.relative_days,
                 "；%s" % reference["relative_history"] if reference.get("relative_history") else "")))
     return triggers
@@ -664,7 +696,8 @@ def run_strategy_warnings(
                                             transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"]),
                               settings.m_solo_early, "M单独")
     save()
-    metrics = compute_metrics(shadow, health, live_equity, ace_equity, live_trades, settings)
+    report_shadow = warning_shadow_as_of(shadow, str(today)) if l_picks is not None else shadow
+    metrics = compute_metrics(report_shadow, health, live_equity, ace_equity, live_trades, settings)
     metrics["signals"] = dict(signal_activity(shadow["legs"], candidates, days, l_picks), line=settings.signal_gap_days)
     if solo is not None:
         metrics["m_solo_recent"] = solo

@@ -11,12 +11,12 @@
  },
  "factor_health": {
   "A": {
-   "line": "0.0053908558571433597",
+   "line": "0.0052084873294765159",
    "months_below": 4,
    "value": "0.00052106005674763117"
   },
   "C": {
-   "line": "-0.0047430018820886584",
+   "line": "-0.0049118122258232739",
    "months_below": 0,
    "value": "0.016656858570970708"
   },
@@ -37,7 +37,7 @@
   "window_from": "20261013",
   "window_return": "-0.11323366431787685",
   "window_trades": 10,
-  "worst_window_return": "-0.58499999999999996"
+  "worst_window_return": "-0.58503505574293113"
  },
  "legs": {
   "A": {
@@ -76,7 +76,7 @@
   "window_from": "20250930",
   "window_return": "-0.23456199854993531",
   "window_trades": 10,
-  "worst_window_return": "-0.21199999999999999"
+  "worst_window_return": "-0.23456199854993531"
  },
  "m_solo_recent": {
   "as_of": "20261028",
@@ -88,7 +88,7 @@
   "window_from": "20260716",
   "window_return": "0.26263787723002796",
   "window_trades": 10,
-  "worst_window_return": "-0.42199999999999999"
+  "worst_window_return": "-0.42176337690592869"
  },
  "replay": {
   "ace_m_multiple": "4240167.8920116331",
