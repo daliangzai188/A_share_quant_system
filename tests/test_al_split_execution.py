@@ -203,9 +203,92 @@ def test_old_m_on_same_symbol_blocks_l_without_reducing_a_target(session):
     assert not session.adapter.orders
 
 
-def test_old_ace_blocks_splitting_even_with_cached_a_plan(session):
+@pytest.mark.parametrize("old_leg,plan_leg", [("C", "A"), ("E", "C"), ("A", "E")])
+def test_old_ace_blocks_splitting_without_reserving_an_unexecutable_plan(session, old_leg, plan_leg):
+    session.hold(old_leg, M, 40_000, PREV)
+    session.plan(leg=plan_leg)
+    budget = session.opening_budget()
+    assert budget["pct"] == pytest.approx(.25)
+    assert budget["amount"] == pytest.approx(50_000)
+    assert budget["by_total_cap"] == pytest.approx(159_000)
+    buy_l.job_l_premarket_buy()
+    [order] = session.adapter.orders
+    assert order.strategy_leg == "L"
+    assert order.quantity == 4100
+    [item] = state._l_load_state()["items"]
+    assert item["target_amount"] == pytest.approx(budget["amount"])
+
+
+@pytest.mark.parametrize("mode,mult,expected", [
+    ("FULL", 1., 44_000), ("REDUCED", 1., 44_000), ("FULL", .3, 15_000), ("REDUCED", .3, 36_000),
+])
+def test_old_ace_and_m_still_occupy_cash_until_sold(session, mode, mult, expected):
+    session.mode, session.streak = mode, mult
+    session.hold("C", "300600.SZ", 40_000, PREV)
+    session.local[0]["status"] = "sell_pending"
+    session.hold("M", M, 115_000, PREV)
+    budget = session.opening_budget()
+    assert budget["by_total_cap"] == pytest.approx(44_000)
+    assert budget["amount"] == pytest.approx(expected)
+
+
+def test_old_ace_still_blocks_l_on_the_same_stock(session):
+    session.hold("C", L, 40_000, PREV)
+    buy_l.job_l_premarket_buy()
+    assert not session.adapter.orders
+
+
+@pytest.mark.parametrize("leg", ["C", "E"])
+def test_same_day_partial_ace_fill_keeps_remaining_reserve_once(session, leg):
+    # 4 万已成交，16.5 万目标尚余 12.5 万。L 最多使用 19.9 - 4 - 12.5 = 3.4 万。
+    session.plan(leg=leg)
+    session.hold(leg, A, 40_000, DAY)
+    assert session.opening_budget()["amount"] == pytest.approx(34_000)
+
+
+@pytest.mark.parametrize("evidence", [
+    "pending", "pending_unknown", "missing_date", "locked_pov", "c_pov", "today_fill", "submitting", "intent",
+])
+def test_old_ace_never_frees_an_outstanding_ace_commitment(session, evidence):
+    # 模拟恢复时旧仓与当日真实买入证据并存，不能只根据旧仓取消缓存计划的预留。
     session.hold("C", M, 40_000, PREV)
-    assert session.opening_budget()["pct"] == pytest.approx(.25)
+    with ExitStack() as stack:
+        if evidence == "pending":
+            state.save_pending_buys([dict(order_id="pending-a", strategy_leg="A", ts_code=A,
+                                          qty=12000, ref_price=10.0)])
+        elif evidence == "pending_unknown":
+            stack.enter_context(patch_daemon("load_pending_buys", side_effect=OSError("无法读取待买")))
+        elif evidence == "missing_date":
+            session.local[0].pop("buy_date")
+        elif evidence == "c_pov":
+            session.plan(leg="C")
+            state._pov_save_state({"date": DAY, "items": [dict(strategy_leg="C", ts_code=A, done=False)]})
+        elif evidence == "locked_pov":
+            lock = dict(day=DAY, a_code=A, l_code="", target=165_000., hard=170_000., allowed=False)
+            state._pov_save_state({"date": DAY, "items": [dict(strategy_leg="A", ts_code=A,
+                                                               al_allocation=lock)]})
+        elif evidence == "today_fill":
+            session.hold("A", A, 10_000, DAY)
+        elif evidence == "submitting":
+            request = SimpleNamespace(business_date=DAY, quantity=12000, price=10.)
+            stack.enter_context(buy_l._reserve_ace_auction_for_l(request))
+        else:
+            intent = dict(business_date=DAY, strategy_leg="A", ts_code=A, target_qty=12000,
+                          filled_qty=0, limit_price=10.)
+            store = SimpleNamespace(list_active_intents=lambda **kw: [intent])
+            stack.enter_context(patch_daemon("_trade_intent_store", lambda: store))
+        assert session.opening_budget()["amount"] == pytest.approx(0)
+        buy_l.job_l_premarket_buy()
+        assert not session.adapter.orders
+
+
+def test_old_ace_ignores_finished_pov_and_unrelated_intents(session):
+    session.hold("C", M, 40_000, PREV)
+    state._pov_save_state({"date": DAY, "items": [dict(strategy_leg="C", ts_code=A, done=True)]})
+    rows = [dict(business_date=PREV, strategy_leg="A"), dict(business_date=DAY, strategy_leg="M")]
+    store = SimpleNamespace(list_active_intents=lambda **kw: rows)
+    with patch_daemon("_trade_intent_store", lambda: store):
+        assert session.opening_budget()["amount"] == pytest.approx(50_000)
 
 
 def test_existing_m_can_exhaust_a_and_still_caps_l(session):

@@ -98,7 +98,7 @@ def _reserve_ace_auction_for_l(request: Any, cash_before: float | None = None, a
             _ace_submissions.pop(token, None)
 
 
-def _ace_auction_inflight(today_str: str, ctx: dict[str, Any]) -> None:
+def _ace_auction_inflight(today_str: str, ctx: dict[str, Any]) -> bool:
     """先看仍在调用中的预挂，再查同一账户当日未终态意图，包括已返回结果未知的委托。"""
     with _ace_submission_lock:
         current = [v for v in _ace_submissions.values() if v[0] == today_str]
@@ -112,9 +112,11 @@ def _ace_auction_inflight(today_str: str, ctx: dict[str, Any]) -> None:
     active_codes = set()
     rows = _trade_intent_store().list_active_intents(account_fingerprint=_exit_account_fingerprint(), side="BUY")
     active = 0.0
+    inflight = bool(current)
     for row in rows:
         if row["business_date"] != today_str or not position_in_family(row, "ACE"):
             continue
+        inflight = True
         unfilled = max(int(row["target_qty"]) - int(row.get("filled_qty", 0)), 0)
         price = float(row["limit_price"])
         if not math.isfinite(price) or price <= 0:
@@ -133,13 +135,15 @@ def _ace_auction_inflight(today_str: str, ctx: dict[str, Any]) -> None:
                                and it.get("available_cash_snapshot") is not None)
     if cash_before:
         ctx["cash_before_ace"] = min(cash_before)
+    return inflight
 
 
 def _l_signal_for_today(today_str: str) -> dict[str, Any] | None:
     return _l_plan_signal(today_str, path=L_SIGNAL_RECENT_PATH, calendar_loader=_load_calendar)
 
 
-def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak_mult: float) -> dict[str, Any]:
+def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak_mult: float,
+               *, auction: bool = False) -> dict[str, Any]:
     """L 要回避的股票（ACE、M 持有或今日计划买入）、ACE/M 当前市值、需给 ACE 预留的未成交目标与已冻结的钱。"""
 
     avoid: set[str] = set()
@@ -178,7 +182,8 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
             avoid.update(_ts_code_aliases(p.get("ts_code", "")))
     ace_value = _strategy_only_market_value(broker_positions, family="ACE")
     m_value = _strategy_only_market_value(broker_positions, family=M_LEG)
-    if joint_ace_code and _broker_has_preexisting_strategy_position(broker_positions, today_str, family="ACE"):
+    old_ace = plan_active and _broker_has_preexisting_strategy_position(broker_positions, today_str, family="ACE")
+    if old_ace:
         joint_ace_code = ""
     # 午前缓存可能已由 BUY 刷新为持有。已成交的 A 成本仍要冲减锁定目标。
     bought_today = sum(float(p.get("shares", 0) or 0) * float(p.get("buy_price", 0) or 0)
@@ -190,18 +195,38 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
     frozen = 0.0
     cash_before = None
     pending = []
+    pending_known = False
     try:
         pending = [o for o in load_pending_buys()
                    if str(o.get("strategy_leg", "")).strip().upper() not in (M_LEG, L_LEG)]
         frozen = sum(float(o.get("qty", 0) or 0) * float(o.get("ref_price", 0) or 0) for o in pending)
         cash_before = min((float(o["available_cash_snapshot"]) for o in pending
                            if o.get("available_cash_snapshot") is not None), default=None)
+        pending_known = True
     except Exception as exc:
         logger().warning("读取ACE待成交买单失败，L按现金定仓时照旧全额给ACE预留：%s", exc)
     locked = _locked_a_allocation(today_str, pending=pending)
-    return {"locked_a": locked, "avoid": avoid, "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen,
-            "joint_signal_date": joint_signal_date, "joint_ace_code": joint_ace_code, "held": held, "bought_today": bought_today,
-            "cash_before_ace": cash_before, "ace_active": plan_active or bool(held_ace)}
+    ctx = {"locked_a": locked, "avoid": avoid, "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen,
+           "joint_signal_date": joint_signal_date, "joint_ace_code": joint_ace_code, "held": held, "bought_today": bought_today,
+           "cash_before_ace": cash_before, "ace_active": plan_active or bool(held_ace)}
+    # 旧仓已按券商市值占资，且阻断当日 ACE 新买。仅撤销无法执行的缓存预留。
+    # 竞价与开盘重算都核对当日实际承诺，不能把部分成交、未知委托或已锁定的 POV 当成空计划。
+    dates = [str(p.get("buy_date", "")).replace("-", "")[:8] for p in held_ace]
+    check_reserve = (old_ace and ace_value > 0 and bool(dates) and pending_known and not pending and not locked
+                     and all(len(d) == 8 and d.isdigit() and d < today_str for d in dates))
+    if not auction and not check_reserve:
+        return ctx
+    # 开盘后只查是否在途，不能把未确认的竞价冻结额加回可用现金。
+    commitments = ctx if auction else dict(ctx)
+    inflight = _ace_auction_inflight(today_str, commitments)
+    ctx["locked_a"] = commitments["locked_a"]
+    if check_reserve and not inflight and not ctx["locked_a"]:
+        pov = _pov_load_state()
+        active_pov = pov.get("date") == today_str and any(
+            position_in_family(it, "ACE") and not it.get("done") for it in pov.get("items", []))
+        if not active_pov:
+            ctx["reserve"] = 0.0
+    return ctx
 
 
 def _l_commitment_state(today_str: str) -> tuple[dict[str, Any], tuple[str, int, bool]]:
@@ -484,8 +509,7 @@ def job_l_premarket_buy() -> None:
             return
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
         streak = loss_streak_multiplier_for(today_str, config)
-        ctx = _l_context(today_str, positions_live, total_asset, streak)
-        _ace_auction_inflight(today_str, ctx)
+        ctx = _l_context(today_str, positions_live, total_asset, streak, auction=True)
         budget = _l_budget(config, account, ctx, signal, today_str, streak, use_broker_frozen=True,
                            positions=positions_live)
         cand, why = _l_check(signal, quotes, ctx["avoid"], require_open=False)

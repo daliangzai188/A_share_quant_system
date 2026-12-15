@@ -453,6 +453,35 @@ def test_l_with_c_or_e_keeps_existing_allocation(notice, leg):
     assert "同日分仓" not in body
 
 
+@pytest.mark.parametrize("leg,blocked", [("A", True), ("C", False), ("E", False)])
+def test_l_notice_does_not_reserve_cached_plan_on_top_of_old_ace(notice, leg, blocked):
+    _notice_for_al(notice, leg=leg)
+    notice.positions = [dict(strategy_leg="C", ts_code="300123.SZ", status="sell_pending", buy_date="20261117")]
+    notice.plan["live_sizing"].update(
+        blocked_by_existing_position=blocked, shares=0, ace_market_value=40000, available_cash=140000)
+    _, body = notice.push("早盘")
+    assert "预估开仓约4.50万" in body and "同日分仓" not in body
+    notice.plan["live_sizing"].update(ace_market_value=150000, available_cash=30000)
+    _, body = notice.push("早盘")
+    assert "预估开仓约2.91万" in body  # 留足旧仓市值，账户总仓位仍不超 99.5%。
+
+
+def test_l_notice_keeps_today_ace_reserve_and_withholds_amount_without_evidence(notice):
+    _notice_for_al(notice, leg="E")
+    notice.positions = [dict(strategy_leg="E", ts_code="300324.SZ", status="open", buy_date="20261118",
+                             shares=4000, buy_price=10)]
+    notice.plan["live_sizing"].update(ace_market_value=40000, available_cash=140000)
+    _, body = notice.push("早盘")
+    assert "预估开仓约3.06万" in body
+    notice.positions[0].pop("buy_date")
+    _, body = notice.push("早盘")
+    assert "预估金额待执行前定仓" in body
+    notice.positions[0]["buy_date"] = "20261117"
+    notice.plan["live_sizing"].pop("ace_market_value")
+    _, body = notice.push("早盘")
+    assert "预估金额待执行前定仓" in body
+
+
 @pytest.mark.parametrize("issue", ["candidate", "same", "held_l", "held_m", "m_holds_a", "version", "date", "disabled"])
 def test_l_unavailable_or_only_candidate_cannot_trigger_split(notice, issue):
     _notice_for_al(notice)

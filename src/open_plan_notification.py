@@ -190,11 +190,25 @@ def _l_budget_preview(plan, gate_mode, positions, config, *, target_pct, streak_
         return None
     ace_value = float(live.get("ace_market_value", 0.0) or 0.0)
     other_value = float(live.get("m_market_value", 0.0) or 0.0)
+    # ACE 旧仓阻断当日新增买入，已计入持仓市值，无需再为缓存计划预留一份目标。
+    # 当日部分成交仍需预留余量。持仓与快照不自洽时只展示规则比例。
+    reserve_plan = ace_notice_has_plan(plan, gate_mode)
+    action = str(plan.get("action_date", ""))
+    if reserve_plan and (held_ace or live.get("blocked_by_existing_position")):
+        dates = {str(p.get("buy_date", "")) for p in held_ace}
+        if (ace_value <= 0 or len(action) != 8 or not action.isdigit()
+                or any(len(d) != 8 or not d.isdigit() or d > action for d in dates)):
+            return None
+        if action in dates:
+            if len(dates) != 1 or live.get("blocked_by_existing_position"):
+                return None
+        else:
+            reserve_plan = False
     target = (ace_limits(gate_mode, equity, other_value, streak_mult=streak_mult,
                          al_joint=al_joint, l_self_allowed=l_self_allowed)["target_amount"]
-              if ace_notice_has_plan(plan, gate_mode) else 0.0)
+              if reserve_plan else 0.0)
     bought = sum(float(p.get("shares", 0) or 0) * float(p.get("buy_price", 0) or 0)
-                 for p in held_ace if str(p.get("buy_date", "")) == str((plan or {}).get("action_date", "")))
+                 for p in held_ace if str(p.get("buy_date", "")) == action)
     buffer = float(config.get("live_trade", {}).get("cash_buffer_amount", 1000))
     if any(not math.isfinite(x) or x < 0 for x in (ace_value, other_value, target, bought, buffer)):
         return None

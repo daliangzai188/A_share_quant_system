@@ -164,7 +164,9 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
                 cash_buffer=buffer)
     if split_args:
         split_args['l_self_allowed'] = own
-    reserve = ace_limits(gate, total, m, streak_mult=streak, **split_args)['target_amount']
+    # 收盘账户市值与未平仓记录已核对。仍持有 ACE 时次日不能新开 ACE，
+    # 只扣旧仓市值，不因终端残留计划或计划未知重复预留。
+    reserve = 0.0 if ace else ace_limits(gate, total, m, streak_mult=streak, **split_args)['target_amount']
     amount = l_budget(**args, ace_unfilled_target=reserve if ace_code else 0.0)['amount']
     if ace_code is None:
         after_reserve = l_budget(**args, ace_unfilled_target=reserve)['amount']

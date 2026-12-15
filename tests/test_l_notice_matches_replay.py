@@ -86,7 +86,7 @@ def test_evening_push_position_carried_over():
     assert F.l_exit_words("20261130", "20261130") == "计划11-30收盘卖出"
 
 
-def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, losing, missing_fill):
+def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, losing, missing_fill, ace_value=0):
     folder = root / 'state' / 'live'
     folder.mkdir(parents=True)
     decision = dict(signal_date=decision_date, action_date='20261130', allowed=allowed, method_id=METHOD_ID,
@@ -99,7 +99,7 @@ def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, 
     files = {
         DECISION: json.dumps(decision),
         ACCOUNT: ('date,recorded_at,total_asset,available_cash,ace_market_value,m_market_value,l_market_value\n'
-                  f'{account_date},2026-11-27 15:05:04,179039.40,{cash},0,0,0\n'),
+                  f'{account_date},2026-11-27 15:05:04,179039.40,{cash},{ace_value},0,0\n'),
         TRADES: ('trade_key,entry_date,exit_date,ts_code,strategy_leg,entry_filled_qty,entry_fill_amount,'
                  'exit_filled_qty,exit_fill_amount\n'
                  f'a,20261126,20261127,300324.SZ,A,1000,10000,1000,{pnl}\n'
@@ -142,13 +142,14 @@ def test_close_budget_notice(monkeypatch, tmp_path, allowed, own, losing, cash, 
 
 def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=False, cash=179039.40,
                     ace_line=None, decision_date='20261127', account_date='20261127', corrupt=False,
-                    require_producer=False, missing_fill=False, terminal_log=None):
+                    require_producer=False, missing_fill=False, terminal_log=None, ace_value=0, held_rows=()):
     (tmp_path / 'config').mkdir()
     config = {'portfolio_framework': 'ace_m_l',
               'equity_curve_stop': {'enabled': True, 'require_producer_identity': require_producer}}
     (tmp_path / 'config/config.json').write_text(json.dumps(config), encoding='utf-8')
     _write_budget_snapshot(tmp_path, allowed=allowed, decision_date=decision_date,
-                           account_date=account_date, cash=cash, losing=losing, missing_fill=missing_fill)
+                           account_date=account_date, cash=cash, losing=losing, missing_fill=missing_fill,
+                           ace_value=ace_value)
     if corrupt:
         body = next((tmp_path / 'state/live').glob('B_*'))
         body.write_bytes(base64.b64encode(zlib.compress(b'changed')))
@@ -164,7 +165,24 @@ def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=Fal
     monkeypatch.setattr(F, 'STATE_DIR', tmp_path / 'state')
     monkeypatch.setattr(F, 'LOG_MIRROR_DIR', tmp_path)
     monkeypatch.setattr(F, 'log', lambda _message: None)
-    return _forwarder_message(monkeypatch, tmp_path, [C_DONE], plan=dict(PLAN, l_allowed=own))
+    return _forwarder_message(monkeypatch, tmp_path, [C_DONE, *held_rows], plan=dict(PLAN, l_allowed=own))
+
+
+@pytest.mark.parametrize("ace_line", ["开仓计划：策略E 002652.SZ 扬子新材", None])
+def test_evening_budget_counts_carried_ace_once(monkeypatch, tmp_path, ace_line):
+    _, body = _budget_message(monkeypatch, tmp_path, cash=139039.40, ace_value=40000,
+                              held_rows=(A_OPEN,), ace_line=ace_line)
+    assert "预估开仓约4.48万元" in body and "取决于ACE资金预留" not in body
+
+
+def test_evening_budget_with_old_ace_still_checks_conflicts_and_missing_market_value(monkeypatch, tmp_path):
+    _, body = _budget_message(monkeypatch, tmp_path, cash=139039.40, ace_value=40000,
+                              held_rows=(A_OPEN,), ace_line="开仓计划：策略A 301313.SZ 凡拓数创")
+    assert "与ACE同票" in body and "预计开仓0元" in body
+    (tmp_path / "missing").mkdir()
+    _, body = _budget_message(monkeypatch, tmp_path / "missing", cash=139039.40,
+                              held_rows=(A_OPEN,), ace_line="开仓计划：策略C 002173.SZ 创新医疗")
+    assert "收盘账户与持仓需核对" in body and "万元" not in body
 
 
 @pytest.mark.parametrize(('option', 'expected'), [
