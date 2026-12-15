@@ -80,7 +80,12 @@ class FrameworkRuleTests(unittest.TestCase):
     def test_l_target_pct(self) -> None:
         self.assertAlmostEqual(PM.l_target_pct(ace_mode=PM.GATE_FULL, l_self_allowed=True), 0.25)
         self.assertAlmostEqual(PM.l_target_pct(ace_mode=PM.GATE_REDUCED, l_self_allowed=True), 0.60)
-        self.assertAlmostEqual(PM.l_target_pct(ace_mode=PM.GATE_FULL, l_self_allowed=False), 0.60 * 20 / 82.5)
+        for mode in (PM.GATE_FULL, PM.GATE_REDUCED, PM.GATE_BLOCKED):
+            for joint in (False, True):
+                for mult, expected in ((1.0, 0.25), (0.3, 0.075)):
+                    with self.subTest(mode=mode, joint=joint, mult=mult):
+                        self.assertAlmostEqual(PM.l_target_pct(ace_mode=mode, l_self_allowed=False,
+                                                              al_joint=joint, streak_mult=mult), expected)
         self.assertAlmostEqual(PM.l_target_pct(ace_mode=PM.GATE_REDUCED, l_self_allowed=True, streak_mult=0.3), 0.18)
 
 
@@ -209,7 +214,10 @@ class LExecutionTests(unittest.TestCase):
 
     def test_ace_halted_60pct_self_stop_and_streak(self) -> None:
         cases = [(PM.GATE_REDUCED, True, 1.0, 5000),                  # 60,000 / 11.99 → 5000 股
-                 (PM.GATE_FULL, False, 1.0, 1200),                    # 25% 与 60%×20/82.5=14.5% 取小 → 1200 股
+                 (PM.GATE_FULL, False, 1.0, 2000),                    # 25,000 / 11.99 → 2000 股
+                 (PM.GATE_REDUCED, False, 1.0, 2000),
+                 (PM.GATE_FULL, False, 0.3, 600),
+                 (PM.GATE_REDUCED, False, 0.3, 600),                  # 7,500 / 11.99 → 600 股
                  (PM.GATE_REDUCED, True, 0.3, 1500)]                  # 60%×0.3=18,000 → 1500 股
         for mode, allowed, streak, qty in cases:
             with self.subTest(mode=mode, allowed=allowed, streak=streak):

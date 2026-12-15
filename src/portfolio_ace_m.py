@@ -16,9 +16,9 @@ M（20cm 强势涨停接力）
 - ACE + M 合计不超过 99.5%；M 不设停手；同一时间最多 1 只；不买 ACE 持有/计划买入的股票。
 
 ACE + M + L 新框架（2026-11-26 用户确认落地，配置 portfolio_framework="ace_m_l" 时生效；默认 "ace_m" 即上面的现行规则）
-- A 与 L 同日不同票且均有有效计划，方案甲正常时 A 39.8%、L 59.7%（L 自停时保留 14.55%），先给 L 留额度；
+- A 与 L 同日不同票且均有有效计划，方案甲正常时 A 39.8%、L 59.7%（L 自身停手时 25%），先给 L 留额度；
 - 其余 ACE 82.5%，停手期 20%，不超过 99.5% − M − L 当前持仓；
-- L：ACE 停手期 60%，ACE 正常期 25%；L 自身停手时 ×20/82.5；不超过 99.5% − ACE − M；
+- L：ACE 停手期 60%，ACE 正常期 25%；L 自身停手时统一按 25%；不超过 99.5% − ACE − M；
 - M：只在 ACE 当日无计划且无持仓时开仓，min(82.5%, 99.5% − L 持仓)；ACE 持仓或当日开仓时不开；
 - 同日顺序 ACE → L → M；
 - 连亏降仓：最近连续 2 笔已平仓交易都亏损时，当天所有新开仓仓位 ×0.3，直到出现 1 笔盈利。
@@ -58,7 +58,9 @@ L_PCT_WHEN_ACE_HALTED = 0.60          # 方案甲停手期（ACE 只用 20%）L 
 L_PCT_WHEN_ACE_NORMAL = 0.25          # 未触发 A/L 同日分仓的正常期
 AL_A_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.40
 AL_L_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.60
-L_SELF_STOP_SCALE = ACE_REDUCED_TARGET_PCT / ACE_FULL_TARGET_PCT   # L 自身停手时仓位 ×20/82.5（同 ACE 停手比例）
+L_SELF_STOP_TARGET_PCT = 0.25        # L 自身停手的独立目标，连亏缩放前
+# 兼容历史计划的 l_scale 字段，仅表示相对 60% 基数的比例。定仓直接使用目标仓位。
+L_SELF_STOP_SCALE = L_SELF_STOP_TARGET_PCT / L_PCT_WHEN_ACE_HALTED
 M_PCT_BESIDE_ACE_L_FRAMEWORK = 0.0    # 新框架：ACE 持仓或当日开仓时 M 不开
 LOSS_STREAK_TRIGGER = 2               # 连亏降仓：最近连续 2 笔已平仓交易都亏损
 LOSS_STREAK_MULTIPLIER = 0.3          # 当天所有新开仓仓位 ×0.3，直到出现 1 笔盈利
@@ -155,18 +157,19 @@ def al_joint_plan(*, ace_leg: str, ace_code: str, l_code: str) -> bool:
 
 def l_target_pct(*, ace_mode: str, l_self_allowed: bool, streak_mult: float = 1.0,
                  al_joint: bool = False) -> float:
-    """L 的目标仓位（相对总资产，未扣其它腿占用）：ACE 停手期 60%，ACE 正常期 25%；L 自身停手 ×20/82.5；再乘连亏降仓倍数。
+    """L 自身停手时基础目标为总资产的 25%，再乘组合连亏倍数。
 
-    ACE 判定 fail-closed（BLOCKED）时按正常期 25% 处理（和研究一致：只有方案甲明确停手才算停手期）。
+    L 正常时沿用原分仓。仅方案甲明确停手才按 60%，判定无效时仍按 25%。
     """
 
-    if al_joint and ace_mode == GATE_FULL and l_self_allowed:
-        return AL_L_TARGET_PCT * float(streak_mult)
-    scale = 1.0 if l_self_allowed else L_SELF_STOP_SCALE
-    if ace_mode == GATE_REDUCED:
-        base = L_PCT_WHEN_ACE_HALTED * scale
+    if not l_self_allowed:
+        base = L_SELF_STOP_TARGET_PCT
+    elif al_joint and ace_mode == GATE_FULL:
+        base = AL_L_TARGET_PCT
+    elif ace_mode == GATE_REDUCED:
+        base = L_PCT_WHEN_ACE_HALTED
     else:
-        base = min(L_PCT_WHEN_ACE_NORMAL, L_PCT_WHEN_ACE_HALTED * scale)
+        base = L_PCT_WHEN_ACE_NORMAL
     return base * float(streak_mult)
 
 

@@ -581,7 +581,7 @@ class CombinedLiveEngine:
                 decisions.append(CombinedLiveDecision(
                     action="ACE_REDUCED_POSITION", strategy_leg=opened_leg,
                     reason=(
-                        f"方案甲停手期（影子净值低于60日均线）：{opened_leg}按停手期目标仓位"
+                        f"方案甲停手期（均线与三笔确认）：{opened_leg}按停手期目标仓位"
                         f"{self._ace_target_pct:.1%}开仓（2026-11-12 ACE+M规则）。"
                     ),
                     source=stop_gate.source,

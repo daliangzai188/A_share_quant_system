@@ -13,9 +13,11 @@ from pathlib import Path
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = os.path.dirname(HERE)
 from qn_paths import A_SYSTEM_REPO
+from test_confirm_history import checkpoint_cases, l_allocation_cases, reference
 
 OLD_EQ = 'qn_state/equity_stop'
-NEW_EQ = 'qn_state/equity_stop_ace_m_l'
+PREVIOUS_EQ = 'qn_state/equity_stop_ace_m_l'
+NEW_EQ = 'qn_state/equity_stop_ace_m_l_confirm3'
 SHADOW_NAV = 'reports/equity_curve_stop/shadow_nav_latest.csv'
 
 
@@ -47,6 +49,10 @@ def run(seed, day, new_seed=None, replay_dates=()):
             rel = 'daily/' + date + '.csv'
             # Static outcomes query actual daily bars, independently of the compact features.
             vfs.put_bytes('data/raw/' + rel, (Path(new_seed) / 'fixtures' / rel).read_bytes())
+        # Restoring a pre-upgrade snapshot happens AFTER the shipping seed.
+        # Neither its NAV nor its (more recent) restart may replace the new history.
+        vfs.put_text(PREVIOUS_EQ + '/state.json', '{"replay_start":"20991231"}')
+        vfs.put_text(PREVIOUS_EQ + '/shadow_nav.csv', 'old')
     old_state = vfs.get_text(OLD_EQ + '/state.json')
     src = open(os.path.join(A_SYSTEM_REPO, 'src/execution_completion_tracker.py'), encoding='utf-8').read()
     fields = ast.literal_eval(re.search(r'^SUMMARY_FIELDS = (\[.*?\])\n', src, re.S | re.M).group(1))
@@ -54,7 +60,8 @@ def run(seed, day, new_seed=None, replay_dates=()):
     ns['QN_ENVIRON']['BARK_URL'] = ns['QN_NOTIFY_BASE']
     ns['QN_ENVIRON'].pop('A_SYSTEM_DISABLE_NOTIFICATIONS', None)
     ns['QN_NOTIFY_MODE'][0] = 'live'
-    ns['QnLoader'](ns['QnCodeBase'](ns['QN_MODULES'])).run_main('scripts.update_equity_curve_stop', ['--signal-date', day])
+    loader = ns['QnLoader'](ns['QnCodeBase'](ns['QN_MODULES']))
+    module = loader.run_main('scripts.update_equity_curve_stop', ['--signal-date', day])
     pushes = []
     for line in ns['QN_PRINT_LINES']:
         if line.startswith('[A_SYSTEM_NOTIFY live]'):
@@ -65,7 +72,32 @@ def run(seed, day, new_seed=None, replay_dates=()):
     state = json.loads(vfs.get_text('data/state/review_trigger_state.json')) if vfs.exists(
         'data/state/review_trigger_state.json') else None
     if new_seed:
-        return decision, vfs.get_text(SHADOW_NAV), lines, old_state == vfs.get_text(OLD_EQ + '/state.json')
+        checkpoint_cases(loader.load('qn.eq_confirm_history'))
+        l_allocation_cases(loader.load('src.portfolio_ace_m'))
+        gate = loader.load('src.equity_curve_stop')
+        config = json.loads(vfs.get_text('config/config.json'))
+        payload = 'data/state/equity_curve_stop_decision.json'
+        def active():
+            return gate.live_gate(config, module.PROJECT_ROOT, decision['action_date'])
+        live = active()
+        assert (live.allowed, live.halt_valid) == (decision['allowed'], not decision['allowed'])
+        vfs.put_text(payload, json.dumps(dict(decision, method_id=gate.LEGACY_METHOD_ID, allowed=True)))
+        legacy = active()
+        assert not legacy.allowed and not legacy.halt_valid
+        for mutation in (dict(allowed=not decision['allowed']), dict(recent_closed_count=-1),
+                         dict(recent_exit_dates=[decision['action_date']]), dict(recent_compound_return=None)):
+            vfs.put_text(payload, json.dumps(dict(decision, **mutation)))
+            bad = active()
+            assert not bad.allowed and not bad.halt_valid
+        assert not any(line.startswith('EQUITY_CURVE_STOP_WEEKLY_FAILED') for line in lines)
+        unchanged = (old_state == vfs.get_text(OLD_EQ + '/state.json')
+                     and vfs.get_text(PREVIOUS_EQ + '/shadow_nav.csv') == 'old'
+                     and json.loads(vfs.get_text(PREVIOUS_EQ + '/state.json')) == {'replay_start': '20991231'})
+        return decision, vfs.get_text(SHADOW_NAV), lines, unchanged
+    gate = loader.load('src.equity_curve_stop')
+    config = dict(json.loads(vfs.get_text('config/config.json')), portfolio_framework='ace_m')
+    assert gate.decision_matches_method(config, decision)
+    assert not gate.decision_matches_method(dict(config, portfolio_framework='ace_m_l'), decision)
     return decision, state, lines, pushes
 
 
@@ -104,11 +136,19 @@ def new_framework_check():
     lag = int(stop_settings.get('lag_trading_days', 6))
     lag_index = len(nums) - lag
     expected_ma = sum(nums[lag_index - ma_window + 1:lag_index + 1]) / ma_window
+    trades = json.loads((Path(seed) / 'fixtures' / 'executions.json').read_text(encoding='utf-8'))
+    previous, allowed, pnl = reference(expected, trades, action_date, ma_window, lag)
     state_ok = (decision.get('action_date') == action_date
+                and decision.get('method_id') == 'shadow_nav_lag6_ma60_closed3_v2'
+                and decision.get('previous_allowed') is previous
+                and decision.get('allowed') is allowed
+                and decision.get('recent_exit_dates') == [e for s, e in trades[-3:]]
+                and decision.get('qmt_native_incremental', {}).get('execution_count') == len(trades)
+                and math.isclose(decision.get('recent_compound_return'), pnl, abs_tol=1e-11)
                 and decision.get('lag_date') == expected[lag_index][0]
                 and math.isclose(decision.get('lag_nav', 0), nums[lag_index], rel_tol=1e-11)
                 and math.isclose(decision.get('lag_ma', 0), expected_ma, rel_tol=1e-11)
-                and decision.get('allowed') == (nums[lag_index] >= expected_ma)
+                and decision.get('ma_allowed') == (nums[lag_index] >= expected_ma)
                 and decision.get('qmt_native_incremental', {}).get('framework') == 'ace_m_l')
     print('ACE+M+L seed NAV dates equal:', same_dates, '| NAV equal:', same_nav,
           '| decision equal:', state_ok, '| legacy state unchanged:', legacy_unchanged)
@@ -128,6 +168,7 @@ def main():
                                 encoding='utf-8-sig'))
     d, state, lines, pushes = run(os.path.join(BASE, 'eqseed_prod_full'), '20261020')
     same = all(d.get(k) == prod.get(k) for k in ('signal_date', 'action_date', 'allowed', 'lag_nav', 'lag_ma', 'shadow_last_nav'))
+    same &= d.get('method_id') == 'shadow_nav_lag6_below_ma60_blocks_new_entries_v1'
     print('10-20 decision equal to production:', same, '| review state equal:', state == prod_state, '| pushes:', len(pushes))
     for l in lines:
         print('  ', l[:120])

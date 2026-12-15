@@ -57,6 +57,23 @@ class CurrentPortfolioAlignmentTests(unittest.TestCase):
         self.assertTrue(current["live_decision_equals_certification"])
         self.assertTrue(current["deterministic_double_replay"])
 
+    def test_current_ace_gate_has_its_own_daily_anchor(self) -> None:
+        current = json.loads(
+            (ROOT / "reports/current_portfolio_alignment/return_first_live_certification.json")
+            .read_text(encoding="utf-8")
+        )
+        self.assertEqual(current["current_ace_gate"], {
+            "method_id": "shadow_nav_lag6_ma60_closed3_v2",
+            "confirmation_trades": 3,
+            "history_days": 1858,
+            "executed_trades": 347,
+            "stop_days": 397,
+            "stop_days_in_window": 0,
+            "daily_decisions_sha256": "d1db37b2fb53b496fbafee76bc0bb04afb36f9df8f321a48acf8eef94450fa72",
+        })
+        self.assertTrue(current["rule_checks"]["l_self_stop_target_25pct"])
+        self.assertTrue(current["rule_checks"]["joint_a_l_targets_and_streak"])
+
     def test_legacy_leg_breakdown_stays_archived(self) -> None:
         self.assertEqual(self.legacy["executed_trade_count"], 128)
         self.assertAlmostEqual(self.legacy["equity_multiple"], 1727.906227926422)

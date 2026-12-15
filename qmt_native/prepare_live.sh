@@ -72,15 +72,22 @@ cp "$REPO"/data/processed/fill_rate_*.csv "$SEED/data/processed/"
 [ -f "$W/raw/data/processed/stock_theme_reference.csv" ] && cp "$W/raw/data/processed/stock_theme_reference.csv" "$SEED/data/processed/"
 cp "$W/raw/data/raw/stock_basic/stock_basic_all.csv" "$SEED/data/raw/stock_basic/"
 
+# Use the same D0 checkpoint for the embedded replay and the packaged namespace.
+if [ -s "$SEED/fixtures/executions.json" ]; then
+  export QN_EQ_SEED_ACE_M_L="$SEED"
+fi
 echo "== 4. step 13 for $D0 inside the bundle vs production"
 venv/bin/python build_inqmt.py "$REPO" inqmt/qn_core_full.py full | tail -1
 (cd inqmt && PYTHONIOENCODING=utf-8 $PY36 - "$SEED" "$D0" "$PWD/../$W/state/equity_curve_stop_decision.json" <<'EOF'
-import json, sys
+import json, os, sys
+from pathlib import Path
 sys.argv = [sys.argv[0], 'qn_core_full.py'] + sys.argv[1:]
 import test_eq_advisory as t
 seed, day, prod_path = sys.argv[2], sys.argv[3], sys.argv[4]
 prod = json.load(open(prod_path, encoding='utf-8-sig'))
-d, state, lines, pushes = t.run(seed, day)
+active_seed = seed if os.environ.get('QN_EQ_SEED_ACE_M_L') == seed else None
+replay_dates = sorted(p.stem for p in (Path(seed) / 'fixtures' / 'daily').glob('*.csv')) if active_seed else ()
+d, state, lines, pushes = t.run(seed, day, new_seed=active_seed, replay_dates=replay_dates)
 keys = ('signal_date', 'action_date', 'allowed', 'lag_nav', 'lag_ma', 'shadow_last_nav')
 diff = dict((k, (d.get(k), prod.get(k))) for k in keys if d.get(k) != prod.get(k))
 for l in lines:

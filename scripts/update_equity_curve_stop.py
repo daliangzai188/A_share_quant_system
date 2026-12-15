@@ -39,7 +39,10 @@ if str(PROJECT_ROOT) not in sys.path:
 from src.equity_curve_stop import (  # noqa: E402
     build_shadow_replay,
     current_stop_episode,
+    confirmed_decision_for_next_action_date,
     decision_for_next_action_date,
+    expected_method,
+    METHOD_ID,
     format_weekly_report,
     is_week_last_open_day,
     load_decision,
@@ -271,6 +274,7 @@ def push_weekly_report(
     signal_date: str,
     sentiment_path: Path | None = None,
     factor_health: dict | None = None,
+    detail=None,
 ) -> bool:
     """每周最后一个开市日推送周报；任何异常只记录，不影响已写出的判定。"""
 
@@ -307,6 +311,7 @@ def push_weekly_report(
             weekly,
             ma_window=settings.ma_window,
             lag=settings.lag_trading_days,
+            detail=detail,
             future_open_dates=[date for date in opens if date > str(signal_date)],
             regime=regime,
             regime_stall=stall,
@@ -400,7 +405,8 @@ def run_review_trigger_check(
         fail_3m=weekly.shadow_3m_fail,
         fail_6m=weekly.shadow_6m_fail,
         stop_episode=current_stop_episode(
-            labels, values, ma_window=settings.ma_window, lag=settings.lag_trading_days
+            labels, values, ma_window=settings.ma_window, lag=settings.lag_trading_days,
+            detail=shadow["detail"] if expected_method(config) == METHOD_ID else None,
         ),
         worst_missed_gain=weekly.worst_stop_missed_gain,
     ))
@@ -570,13 +576,17 @@ def main() -> int:
             f"影子净值最后一个行动日={nav.index[-1] if len(nav) else '空'}，不是收盘日{signal_date}"
         )
     previous = load_decision(settings)
-    decision = decision_for_next_action_date(
-        list(nav.index),
-        nav.to_numpy(),
-        next_date,
-        ma_window=settings.ma_window,
-        lag=settings.lag_trading_days,
-    )
+    confirmed = expected_method(config) == METHOD_ID
+    if confirmed:
+        decision = confirmed_decision_for_next_action_date(
+            list(nav.index), nav.to_numpy(), next_date, shadow["detail"],
+            ma_window=settings.ma_window, lag=settings.lag_trading_days,
+        )
+    else:
+        decision = decision_for_next_action_date(
+            list(nav.index), nav.to_numpy(), next_date,
+            ma_window=settings.ma_window, lag=settings.lag_trading_days,
+        )
     decision.update(
         signal_date=signal_date,
         computed_at=utc_now_iso(),
@@ -601,17 +611,15 @@ def main() -> int:
             notify(
                 f"✅ 方案甲恢复开仓：{next_date}",
                 f"{decision['reason']}。{next_date}起A/C/E恢复正常目标上限；"
-                "实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。",
+                "实际新仓另受联开、连亏、总仓位及现金约束。",
                 level="timeSensitive",
             )
         else:
+            reason = (f"{decision['reason']}。影子净值回到均线或以上且近三笔已平仓复利为正，才恢复正常目标。"
+                      if confirmed else "滞后影子净值低于均线，回到均线或以上后恢复正常目标。")
             notify(
                 f"⏸ 方案甲停手：{next_date}起ACE按20%小仓执行",
-                f"影子净值{decision.get('lag_date', '')}={float(decision.get('lag_nav') or 0):.4f}，"
-                f"低于其60日均线{float(decision.get('lag_ma') or 0):.4f}。"
-                "2026-11-12起停手期A/C/E按20%目标仓位照常开仓，M不受影响；"
-                "已有持仓照常到期卖出；影子净值回到均线上方后恢复正常目标上限，"
-                "实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。",
+                reason + "已有持仓照常到期卖出。实际新仓另受联开、连亏、总仓位及现金约束。",
                 level="timeSensitive",
             )
     sentiment_path = dataset_root / "market_sentiment.csv"
@@ -625,6 +633,7 @@ def main() -> int:
         signal_date,
         sentiment_path=sentiment_path,
         factor_health=factor_health,
+        detail=shadow["detail"] if confirmed else None,
     )
     try:
         run_review_trigger_check(

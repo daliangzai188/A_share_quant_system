@@ -21,7 +21,7 @@ from scripts import trading_daemon as td
 from tests.daemon_testing import patch_daemon
 from src import portfolio_ace_m as PM
 from src import strategy_m as SM
-from src.equity_curve_stop import METHOD_ID, live_gate
+from src.equity_curve_stop import LEGACY_METHOD_ID, live_gate
 
 from tests.test_equity_curve_stop import make_engine
 
@@ -79,7 +79,7 @@ class LiveGateHaltValidTests(unittest.TestCase):
                                             "decision_path": "d.json"}}
             path = root / "d.json"
             self.assertFalse(live_gate(config, root, "20260921").halt_valid)   # 判定缺失 → fail-closed
-            payload = {"method_id": METHOD_ID, "action_date": "20260921", "ma_window": 60, "lag_trading_days": 6,
+            payload = {"method_id": LEGACY_METHOD_ID, "action_date": "20260921", "ma_window": 60, "lag_trading_days": 6,
                        "allowed": False, "reason": "影子净值低于60日均线，方案甲停手"}
             path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             check = live_gate(config, root, "20260921")

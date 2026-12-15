@@ -7,9 +7,8 @@
    完全同源（``replay_action_date_cash_portfolio``）。
 2. 行动日序列第i天，取第 ``i - lag`` 天的影子净值 v，与截至该天（含）的
    ``ma_window`` 日简单均值比较；该天之前不足 ``ma_window`` 个交易日时视为允许。
-3. v < 均值：该行动日是停手日。2026-11-12 ACE+M起，停手日A/C/E按停手期小仓照常
-   开仓、M不受影响（仓位见 ``src/portfolio_ace_m.py``）；此前是A/C/E
-   全部不开新仓。已有持仓照常按原规则退出。影子账停手期间照常记账，用于判断何时恢复。
+3. ACE 只在均线和最近三笔已平仓影子交易复利同向时切换，分歧保持前态。
+   停手时仍按小仓开仓，已有持仓照常退出。L 自身和历史 v1 认证保留独立均线。
 
 参数（60日均线、滞后6个交易日）是2026-09-19研究时事先写死的，研究结论见
 ``docs/equity_curve_stop.md``；年度复核也不得调整。
@@ -27,11 +26,13 @@ from typing import Any, Iterable, Mapping, Sequence
 import numpy as np
 import pandas as pd
 
-from src.portfolio_ace_m import ACE_LEG_PRIORITY, ACE_STATIC_LEGS
+from src.portfolio_ace_m import ACE_LEG_PRIORITY, ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, portfolio_framework
 
 
 SCHEMA_VERSION = 1
-METHOD_ID = "shadow_nav_lag6_below_ma60_blocks_new_entries_v1"
+LEGACY_METHOD_ID = "shadow_nav_lag6_below_ma60_blocks_new_entries_v1"
+METHOD_ID = "shadow_nav_lag6_ma60_closed3_v2"
+ACE_CONFIRM_TRADES = 3
 DEFAULT_MA_WINDOW = 60
 DEFAULT_LAG_TRADING_DAYS = 6
 SHADOW_LEGS = ACE_STATIC_LEGS
@@ -55,9 +56,14 @@ class LiveGateCheck:
     reason: str
     source: str
     payload: dict[str, Any]
-    # 2026-11-12 ACE+M：True 表示判定文件完整有效、且明确判为停手（影子净值低于均线）。
+    # 2026-11-12 ACE+M：True 表示判定文件完整有效、且明确判为停手（均线与三笔确认状态）。
     # 此时 ACE 按停手期小仓执行；判定缺失/过期/版本不符等 fail-closed 情形保持 False，照旧不开新仓。
     halt_valid: bool = False
+
+
+def expected_method(config: Mapping[str, Any]) -> str:
+    """历史 ACE+M 仍用原判定，现行 ACE+M+L 不接受仅有均线的旧存档。"""
+    return METHOD_ID if portfolio_framework(config) == FRAMEWORK_ACE_M_L else LEGACY_METHOD_ID
 
 
 def load_settings(config: Mapping[str, Any], project_root: Path) -> EquityCurveStopSettings:
@@ -98,6 +104,121 @@ def allowed_flags(nav: Sequence[float], *, ma_window: int, lag: int) -> np.ndarr
     return allowed
 
 
+def shadow_executions(detail: pd.DataFrame) -> list[tuple[str, str]]:
+    """提取单账户真实已结算的影子交易，零收益也算一笔。"""
+    if detail is None or not {"action_date", "status"}.issubset(detail.columns):
+        raise ValueError("缺少影子账成交明细，不能判定三笔确认")
+    executed = detail.loc[detail["status"].eq("EXECUTED")]
+    if executed.empty:
+        return []
+    if "exit_date" not in executed.columns:
+        raise ValueError("影子成交缺少退出日期")
+    trades = sorted(zip(executed["action_date"].astype(str), executed["exit_date"].astype(str)))
+    last_exit = ""
+    for entry, close in trades:
+        if (len(entry) != 8 or len(close) != 8 or not entry.isdigit() or not close.isdigit()
+                or not last_exit < entry < close):
+            raise ValueError("影子成交日期非法、重复或重叠：%s—%s" % (entry, close))
+        last_exit = close
+    return trades
+
+
+def _confirmed_path(dates, nav, detail, ma_window, lag):
+    """复原每个行动日盘前可见的两个信号；不允许用当天的退出结果。"""
+    labels = [str(d) for d in dates]
+    values = np.asarray(nav, dtype=float)
+    if (len(labels) != len(values) or values.ndim != 1 or labels != sorted(set(labels))
+            or ma_window < 1 or lag < 1 or not np.isfinite(values).all() or (values <= 0).any()):
+        raise ValueError("影子净值、交易日序列或确认参数无效")
+    index = {date: i for i, date in enumerate(labels)}
+    trades = shadow_executions(detail)
+    starts, ends = [], []
+    for entry, close in trades:
+        if entry not in index or close not in index:
+            raise ValueError("影子成交不在净值日期轴：%s—%s" % (entry, close))
+        starts.append(index[entry])
+        ends.append(index[close])
+    # 影子账在开仓日一次记入该笔全部损益。净值不能替代交易记录（尤其是平手）。
+    # 增量存档从 CSV 读回，拼接点可能有最后一位浮点误差。
+    before_values = np.r_[1.0, values[:-1]] if len(values) else values
+    moves = np.flatnonzero(~np.isclose(values, before_values, rtol=1e-12, atol=0.0))
+    if not set(moves).issubset(starts):
+        raise ValueError("影子净值变化缺少对应的已成交记录，拒绝推算三笔确认")
+    size = len(values)
+    obs = np.arange(size) - lag
+    ready = obs >= ma_window
+    slow = np.ones(size, dtype=bool)
+    lag_nav = np.full(size, np.nan)
+    lag_ma = np.full(size, np.nan)
+    moving = pd.Series(values).rolling(ma_window).mean().to_numpy()
+    lag_nav[ready] = values[obs[ready]]
+    lag_ma[ready] = moving[obs[ready]]
+    # 延迟退出跨过 lag 时，从观察窗剔除尚未知的收益，连退出日盘前也不使用。
+    for start, end in zip(starts, ends):
+        before = values[start - 1] if start else 1.0
+        for i in range(max(start, ma_window) + lag, end + 1):
+            left = obs[i] + 1 - ma_window
+            window = values[left:obs[i] + 1].copy()
+            window[max(0, start - left):] = before
+            lag_nav[i], lag_ma[i] = before, window.mean()
+    slow[ready] = lag_nav[ready] >= lag_ma[ready]
+    counts = np.searchsorted(ends, np.arange(size), side="left")
+    profits = np.zeros(size, dtype=float)
+    flags = np.ones(size, dtype=bool)
+    normal = True
+    for i, count in enumerate(counts):
+        if count >= ACE_CONFIRM_TRADES:
+            first = starts[count - ACE_CONFIRM_TRADES]
+            before = values[first - 1] if first else 1.0
+            profits[i] = values[starts[count - 1]] / before - 1.0
+        if slow[i] == (profits[i] > 0):
+            normal = bool(slow[i])
+        flags[i] = normal
+    return flags, slow, profits, counts, trades, lag_nav, lag_ma
+
+
+def ace_confirmed_flags(dates, nav, detail, *, ma_window: int, lag: int) -> np.ndarray:
+    """ACE 正常仓位为 True，停手小仓为 False。L 仍用独立的 allowed_flags。"""
+    return _confirmed_path(dates, nav, detail, ma_window, lag)[0]
+
+
+def confirmed_decision_for_next_action_date(
+    dates, nav, next_action_date, detail, *, ma_window: int, lag: int,
+) -> dict[str, Any]:
+    """次日判定与逐日回放使用同一个状态机，初始正常，分歧沿用上次状态。"""
+    labels = [str(d) for d in dates]
+    day = str(next_action_date)
+    if not labels or day <= labels[-1] or len(labels) != len(nav):
+        raise ValueError("次日判定需要完整且早于行动日的影子净值")
+    values = np.asarray(nav, dtype=float)
+    path = _confirmed_path(labels + [day], np.append(values, values[-1]), detail, ma_window, lag)
+    flags, slow, profits, counts, trades, lag_nav, lag_ma = path
+    count = int(counts[-1])
+    if count != len(trades):
+        raise ValueError("次日判定明细包含尚未结算的交易")
+    enough = count >= ACE_CONFIRM_TRADES
+    recent = trades[-ACE_CONFIRM_TRADES:]
+    ready = len(labels) - lag >= ma_window
+    ma_text = ("滞后%d日净值%.4f%s%d日均线%.4f" %
+               (lag, lag_nav[-1], "不低于" if slow[-1] else "低于", ma_window, lag_ma[-1])
+               if ready else "均线历史不足，均线信号按正常处理")
+    pnl_text = ("影子账近三笔已平仓复利%+.2f%%" % (100 * profits[-1])
+                if enough else "影子账仅平仓%d笔，三笔复利按零处理" % count)
+    agree = bool(slow[-1]) == bool(profits[-1] > 0)
+    state = "正常仓位" if flags[-1] else "停手小仓"
+    return {
+        "method_id": METHOD_ID, "action_date": day, "ma_window": int(ma_window),
+        "lag_trading_days": int(lag), "shadow_last_date": labels[-1],
+        "shadow_last_nav": float(values[-1]), "lag_date": labels[-lag] if ready else "",
+        "lag_nav": float(lag_nav[-1]) if ready else None,
+        "lag_ma": float(lag_ma[-1]) if ready else None, "ma_allowed": bool(slow[-1]),
+        "recent_closed_count": len(recent), "recent_exit_dates": [end for _, end in recent],
+        "recent_compound_return": float(profits[-1]), "signals_agree": agree,
+        "previous_allowed": bool(flags[-2]), "allowed": bool(flags[-1]),
+        "reason": "，".join((ma_text, pnl_text, "两项一致" if agree else "两项分歧，维持原状态", state)),
+    }
+
+
 def allowed_action_dates(
     dates: Sequence[str],
     nav: Sequence[float],
@@ -131,6 +252,7 @@ def decision_for_next_action_date(
     index = len(dates)
     lagged = index - int(lag)
     payload: dict[str, Any] = {
+        "method_id": LEGACY_METHOD_ID,
         "action_date": str(next_action_date),
         "ma_window": int(ma_window),
         "lag_trading_days": int(lag),
@@ -368,7 +490,8 @@ def _atomic_write_text(path: Path, text: str) -> None:
 def write_decision(settings: EquityCurveStopSettings, payload: Mapping[str, Any]) -> None:
     body = dict(payload)
     body.setdefault("schema_version", SCHEMA_VERSION)
-    body.setdefault("method_id", METHOD_ID)
+    if body.get("method_id") not in (METHOD_ID, LEGACY_METHOD_ID):
+        raise ValueError("停手判定缺少有效方法版本，不能自动标成新版")
     _atomic_write_text(
         settings.decision_path,
         json.dumps(body, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
@@ -391,6 +514,30 @@ def load_decision(settings: EquityCurveStopSettings) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
+def decision_matches_method(config, payload):
+    """旧文件或不完整的确认记录不能被当作正常仓位，也不能当作有效停手小仓。"""
+    if payload.get("method_id") != expected_method(config):
+        return False
+    if payload["method_id"] == LEGACY_METHOD_ID:
+        return True
+    dates = payload.get("recent_exit_dates")
+    profit = payload.get("recent_compound_return")
+    slow = payload.get("ma_allowed")
+    previous = payload.get("previous_allowed")
+    last = payload.get("shadow_last_date")
+    if (not isinstance(dates, list) or len(dates) > ACE_CONFIRM_TRADES
+            or payload.get("recent_closed_count") != len(dates)
+            or not isinstance(last, str) or not last or last >= str(payload.get("action_date", ""))
+            or any(not isinstance(d, str) or not d.isdigit() or len(d) != 8 or d > last for d in dates)
+            or sorted(set(dates)) != dates or type(profit) not in (int, float) or not np.isfinite(profit)
+            or (len(dates) < ACE_CONFIRM_TRADES and profit != 0)
+            or not isinstance(slow, bool) or not isinstance(previous, bool)):
+        return False
+    agree = slow == (profit > 0)
+    return (payload.get("signals_agree") is agree
+            and payload.get("allowed") is (slow if agree else previous))
+
+
 def live_gate(config: Mapping[str, Any], project_root: Path, action_date: str) -> LiveGateCheck:
     """实盘开新仓前的停手检查；启用时任何数据缺失、过期或格式错误都按停手处理。"""
 
@@ -406,8 +553,8 @@ def live_gate(config: Mapping[str, Any], project_root: Path, action_date: str) -
             source,
             {},
         )
-    if str(payload.get("method_id", "")) != METHOD_ID:
-        return LiveGateCheck(False, "方案甲停手判定文件方法版本不符，按fail-closed不开新仓", source, payload)
+    if not decision_matches_method(config, payload):
+        return LiveGateCheck(False, "方案甲停手判定方法版本不符或确认记录不完整，按fail-closed不开新仓", source, payload)
     if str(payload.get("action_date", "")) != str(action_date):
         return LiveGateCheck(
             False,
@@ -416,10 +563,7 @@ def live_gate(config: Mapping[str, Any], project_root: Path, action_date: str) -
             source,
             payload,
         )
-    if (
-        int(payload.get("ma_window", -1)) != settings.ma_window
-        or int(payload.get("lag_trading_days", -1)) != settings.lag_trading_days
-    ):
+    if payload.get("ma_window") != settings.ma_window or payload.get("lag_trading_days") != settings.lag_trading_days:
         return LiveGateCheck(False, "方案甲停手判定参数与正式配置不一致，按fail-closed不开新仓", source, payload)
     allowed = payload.get("allowed")
     if bool((config.get("equity_curve_stop", {}) or {}).get("require_producer_identity", False)):
@@ -634,13 +778,15 @@ def current_stop_episode(
     *,
     ma_window: int,
     lag: int,
+    detail=None,
 ) -> dict[str, Any] | None:
     """最新行动日仍在停手时，返回本段停手的起点、交易日数与期间影子账涨跌。
 
     ``shadow_return`` 为正表示这段停手踏空了行情，为负表示躲掉了下跌。
     """
 
-    flags = allowed_flags(nav, ma_window=ma_window, lag=lag)
+    flags = (ace_confirmed_flags(dates, nav, detail, ma_window=ma_window, lag=lag)
+             if detail is not None else allowed_flags(nav, ma_window=ma_window, lag=lag))
     if len(flags) == 0 or bool(flags[-1]):
         return None
     start = len(flags) - 1
@@ -687,6 +833,7 @@ def weekly_report_payload(
     *,
     ma_window: int,
     lag: int,
+    detail=None,
     future_open_dates: Sequence[str] = (),
     regime: Mapping[str, Any] | None = None,
     regime_stall: Mapping[str, Any] | None = None,
@@ -720,7 +867,11 @@ def weekly_report_payload(
     )
     return_3m = _change(settings.window_3m)
     return_6m = _change(settings.window_6m)
-    episode = current_stop_episode(labels, values, ma_window=ma_window, lag=lag)
+    confirmed = decision.get("method_id") == METHOD_ID
+    if confirmed and detail is None:
+        raise ValueError("三笔确认周报缺少影子成交记录")
+    episode = current_stop_episode(labels, values, ma_window=ma_window, lag=lag, detail=detail)
+    waiting_for_profit = confirmed and float(decision["recent_compound_return"]) <= 0.0
     projection_limit = max(1, int(settings.resume_projection_max_days))
     projection_dates = list(future_open_dates)[:projection_limit]
     flat_resume = (
@@ -731,7 +882,7 @@ def weekly_report_payload(
             lag=lag,
             max_days=projection_limit,
         )
-        if episode and projection_dates
+        if episode and projection_dates and not waiting_for_profit
         else None
     )
     lag_nav = decision.get("lag_nav")
@@ -768,6 +919,8 @@ def weekly_report_payload(
     return {
         "signal_date": last,
         "next_action_date": str(decision.get("action_date", "")),
+        "confirmed_reason": decision.get("reason") if confirmed else None,
+        "waiting_for_profit": waiting_for_profit,
         "earliest_resume_if_flat": flat_resume,
         "resume_projection_checked_days": len(projection_dates),
         "resume_projection_end_date": str(projection_dates[-1]) if projection_dates else None,
@@ -816,10 +969,14 @@ def format_weekly_report(payload: Mapping[str, Any]) -> tuple[str, str]:
             f"（{'踏空' if missed > 0 else '躲掉下跌' if missed < 0 else '持平'}）。"
         )
         gap = payload.get("gap_to_resume")
-        if isinstance(gap, (int, float)):
+        if not payload.get("confirmed_reason") and isinstance(gap, (int, float)):
             lines.append(f"恢复开仓还差：滞后6日口径的影子净值需再涨{float(gap):+.1%}。")
         flat = payload.get("earliest_resume_if_flat")
-        if flat:
+        if payload.get("waiting_for_profit"):
+            lines.append("恢复正常仓位还需近三笔已平仓复利为正，暂无确定日期。")
+        elif flat and payload.get("confirmed_reason"):
+            lines.append(f"若净值不变且没有新平仓，最早{flat}恢复正常仓位。")
+        elif flat:
             lines.append(f"影子账若原地不动，最早{flat}恢复开仓；它上涨会提前，继续下跌会更晚。")
         else:
             checked = int(payload.get("resume_projection_checked_days", 0) or 0)
@@ -838,8 +995,10 @@ def format_weekly_report(payload: Mapping[str, Any]) -> tuple[str, str]:
                     f"影子账若原地不动，完整推演未来{horizon}个交易日仍未找到恢复日期；"
                     "请核查影子净值和交易日历。"
                 )
-    else:
+    elif not payload.get("confirmed_reason"):
         lines.append(f"当前允许开仓，下一个行动日{payload.get('next_action_date', '')}。")
+    if payload.get("confirmed_reason"):
+        lines.append("下个行动日%s，%s。" % (payload["next_action_date"], payload["confirmed_reason"]))
     regime = payload.get("regime")
     if regime:
         head = f"行情校准：本月全市场平均涨停{float(regime['limit_up_mean']):.0f}只（{regime['bucket']}档）"

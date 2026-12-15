@@ -3,7 +3,7 @@
 结构照 src/daemon/buy_m.py（M 的执行代码不动）；差别：
 - 计划来自 QMT 外算好、经注册表进来的 reports/strategy_l/l_signals_recent.json（docs/strategy_l.md 第二节第5小节），
   只有一只首选，买不到当天就不买（不递补）；
-- 仓位按 src/portfolio_ace_m.py：ACE 停手期 60%、正常期 25%，L 自身停手 ×20/82.5，连亏降仓 ×0.3，
+- 仓位按 src/portfolio_ace_m.py：ACE 停手期 60%、正常期 25%，L 自身停手时目标 25%，连亏降仓 ×0.3，
   不超过 99.5% − ACE − M（给 ACE 今日未成交目标留足）；
 - 不买 ACE、M 持有或今日计划买入的股票；ST/上市前5日不买；开盘涨停不买（09:20 按“涨停价−0.01”预挂，开盘涨停不成交）；
 - 卖出：planned_exit_date（买入后下一个交易日）随 A/C/E/M 同一收盘平仓链路。
@@ -26,6 +26,7 @@ from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_seg
 from src.broker_execution_service import release_next_order_job
 from src.portfolio_ace_m import (
     L_LEG,
+    L_SELF_STOP_TARGET_PCT,
     M_LEG,
     ace_limits,
     l_budget,
@@ -539,7 +540,7 @@ def job_l_premarket_buy() -> None:
         _l_register_plan(item, today_str, "L竞价预挂" if ok else
                          "L竞价资金被ACE冻结，转开盘后POV" if qty <= 0 else "L竞价未受理，转开盘后POV")
         note = ("方案甲停手期" if _ace_gate_mode_for(today_str) == "REDUCED" else "ACE正常期") + \
-            ("" if item["l_allowed"] else "、L自身停手") + ("" if streak >= 1.0 else "、连亏降仓×%.1f" % streak)
+            ("" if item["l_allowed"] else f"、L自身停手基础目标{L_SELF_STOP_TARGET_PCT:.0%}") + ("" if streak >= 1.0 else "、连亏降仓×%.1f" % streak)
         rest = ("；竞价先挂%d股（ACE按涨停价预挂，暂时多冻结了资金），缺口09:30:10起按实际成交额和可用资金走POV" % qty
                 if cash_limited and qty > 0 else "")
         budget_text = "预算%s（%s，规则比例上限%.2f%%）" % (_entry_amount_text(budget["amount"], total_asset), note,

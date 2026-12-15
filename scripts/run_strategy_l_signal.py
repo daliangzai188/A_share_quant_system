@@ -32,7 +32,7 @@ import pandas as pd
 from scripts.strategy_l_eastmoney import EastmoneyLhbError, fetch_lhb
 from src.ace_m_replay import RawPrices, make_l_outcome
 from src.equity_curve_stop import allowed_flags
-from src.portfolio_ace_m import L_SELF_STOP_SCALE
+from src.portfolio_ace_m import L_SELF_STOP_SCALE, L_SELF_STOP_TARGET_PCT
 from src.rolling_signal_store import (ERROR, NO_CANDIDATE, SIGNAL_READY, save_recent_signal, save_recent_signal_run,
                                       signal_by_signal_date)
 from src.strategy_l import (
@@ -575,7 +575,7 @@ def run(signal_date: str | None, *, fetch: bool = True, registry: bool = False) 
     print("L 信号 %s（%s 买入，%s）：分支%s，%s；L%s" % (
         signal_date, buy_date, "东方财富" if lhb_source == "eastmoney" else "Tushare", diag.get("branch"),
         ("首选 %s(%s)" % (plan["name"], plan["ts_code"])) if rows else "无合格股票",
-        "正常仓位" if allowed else "自身停手（仓位×20/82.5）"))
+        "正常仓位" if allowed else f"自身停手（基础目标{L_SELF_STOP_TARGET_PCT:.0%}，连亏降仓及实际预算另计）"))
     return EXIT_DONE
 
 
@@ -637,8 +637,9 @@ def _apply_tushare_plan(signal, rows, diag, *, registry, recovered=None) -> bool
     if not isinstance(signal.get("l_allowed"), bool):
         raise ValueError("更正前缺少有效的 L 自身停手判定")
     status = SIGNAL_READY if rows else NO_CANDIDATE
-    plan_keys = ("signal_date", "planned_buy_date", "strategy_leg", "l_version", "l_allowed", "l_scale")
+    plan_keys = ("signal_date", "planned_buy_date", "strategy_leg", "l_version", "l_allowed")
     plan = {key: signal[key] for key in plan_keys}
+    plan["l_scale"] = 1.0 if plan["l_allowed"] else L_SELF_STOP_SCALE
     plan.update(status=status, ts_code=rows[0]["ts_code"] if rows else "", name=rows[0]["name"] if rows else "",
                 branch=diag.get("branch"), generated_at=now_beijing().strftime("%Y-%m-%d %H:%M:%S"))
     if not recovered and (not registry or not _can_publish(signal["signal_date"], buy_date)):

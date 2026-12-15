@@ -618,11 +618,14 @@ def run_strategy_warnings(
     if not settings.enabled:
         return [], {}
     from src.ace_m_replay import RawPrices, ace_plans_by_day, make_m_outcome, replay_ace_m
-    from src.equity_curve_stop import allowed_flags
+    from src.equity_curve_stop import ace_confirmed_flags, allowed_flags
     from src.strategy_m_reference import MReference
 
     nav = shadow["nav"]
-    flags = allowed_flags(nav.to_numpy(), ma_window=ma_window, lag=lag)
+    if settings.framework == FRAMEWORK_ACE_M_L:
+        flags = ace_confirmed_flags(list(nav.index), nav.to_numpy(), shadow["detail"], ma_window=ma_window, lag=lag)
+    else:
+        flags = allowed_flags(nav.to_numpy(), ma_window=ma_window, lag=lag)
     ace_allowed = {str(day): bool(ok) for day, ok in zip(nav.index, flags)}
     days = [str(d) for d in shadow["action_dates"] if settings.replay_start <= str(d) <= str(today)]
     from src.strategy_m import M_SORT_RET5, m_sort_for_config

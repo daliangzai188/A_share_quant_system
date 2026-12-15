@@ -13,7 +13,9 @@ production functions, from a seed taken from the production run plus a short win
   * shadow account: replay_action_date_cash_portfolio restarted at a flat action date with
     that date's exact cash; NAV is normalised by the configured initial cash, so every NAV
     value from the restart date on is bit-identical to the full replay;
-  * NAV before the restart date comes from the production NAV history (fixed history).
+  * NAV before the restart date comes from the production NAV history (fixed history);
+  * actual ACE shadow entry/exit pairs before the restart date are checkpointed
+    with the restart cash. Rebuild the confirmation latch from these and the replay.
 
 Validated offline against full production rebuilds (identical NAV and decisions).
 Pushes go through the QMT log forwarder. Weekly report and daily review checks run with the
@@ -34,8 +36,10 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from qn.eq_confirm_history import checkpoint, combined_executions
 from src.data_cleaner import DataCleaner
 from src.equity_curve_stop import (_apply_framework_to_baselines, decision_for_next_action_date,
+                                   confirmed_decision_for_next_action_date, shadow_executions, LEGACY_METHOD_ID,
                                    load_decision, load_settings,
                                    next_open_date, shadow_nav_from_detail, utc_now_iso, write_decision,
                                    write_shadow_nav)
@@ -48,7 +52,7 @@ from src.theme_heat import ThemeHeatBuilder
 from src.utils.config import load_json_config
 
 EQ = PROJECT_ROOT / 'qn_state' / 'equity_stop'
-EQ_ACE_M_L = EQ.with_name('equity_stop_ace_m_l')
+EQ_ACE_M_L = EQ.with_name('equity_stop_ace_m_l_confirm3')
 LOOKBACK_DAYS = 5
 CONTEXT_DAYS = 2  # segment state features use the previous two trading days
 
@@ -156,6 +160,16 @@ def main():
     window_start = days[days.index(replay_start) - LOOKBACK_DAYS]
     first_table_day = days[days.index(window_start) - CONTEXT_DAYS]
     window_days = [d for d in days if first_table_day <= d <= signal_date]
+    if new_shadow:
+        # A missing raw daily file is otherwise treated as NO_PRICE in the
+        # static execution replay. A seed only carries compact signal features.
+        for d in window_days:
+            if d >= replay_start:
+                path = PROJECT_ROOT / 'data' / 'raw' / 'daily' / (d + '.csv')
+                with path.open(encoding='utf-8-sig') as stream:
+                    stream.readline()
+                    if not stream.readline().strip():
+                        raise RuntimeError('%s 缺少影子交易所需的日线，拒绝三笔确认' % d)
     tables = build_window_tables(window_days, state['seed_until'], eq)
     work = PROJECT_ROOT / 'qn_state' / 'equity_stop_work'
     work.mkdir(parents=True, exist_ok=True)
@@ -255,8 +269,21 @@ def main():
     if nav.empty or str(nav.index[-1]) != signal_date:
         raise RuntimeError('影子净值最后一个行动日=%s，不是收盘日%s' % (nav.index[-1] if len(nav) else '空', signal_date))
     previous = load_decision(settings)
-    decision = decision_for_next_action_date(list(nav.index), nav.values, next_date, ma_window=settings.ma_window,
-                                             lag=settings.lag_trading_days)
+    confirmed_detail = None
+    if new_shadow:
+        history_dates = list(nav.index)
+        if history_dates != [d for d in days if history_dates[0] <= d <= signal_date]:
+            raise RuntimeError('三笔确认的影子净值交易日序列不完整')
+        events = combined_executions(state, history_dates, nav.values, shadow_executions(detail))
+        confirmed_detail = pd.DataFrame(events, columns=['action_date', 'exit_date'])
+        confirmed_detail['status'] = 'EXECUTED'
+        decision = confirmed_decision_for_next_action_date(
+            history_dates, nav.values, next_date, confirmed_detail, ma_window=settings.ma_window,
+            lag=settings.lag_trading_days)
+    else:
+        decision = decision_for_next_action_date(list(nav.index), nav.values, next_date, ma_window=settings.ma_window,
+                                                 lag=settings.lag_trading_days)
+        decision['method_id'] = LEGACY_METHOD_ID
     decision.update(signal_date=signal_date, computed_at=utc_now_iso(), history_start=settings.history_start,
                     elapsed_seconds=round(time.time() - started, 1))
     built_identity = producer_identity(PROJECT_ROOT, signal_date, config)
@@ -273,8 +300,7 @@ def main():
         temp_history.write_bytes(settings.shadow_nav_path.read_bytes())
         temp_history.replace(history_nav_path)
         decision['qmt_native_incremental']['framework'] = FRAMEWORK_ACE_M_L
-    write_decision(settings, decision)
-    sentiment_history = update_sentiment_history(market, eq)
+        decision['qmt_native_incremental']['execution_count'] = len(events)
 
     # advance the restart point to a newer flat date (keeps the window short)
     flat = detail[(detail['status'].astype(str) == 'NO_PLAN') & (detail['action_date'].astype(str) > replay_start)
@@ -282,7 +308,16 @@ def main():
     if len(flat):
         row = flat.iloc[-1]
         state.update(replay_start=str(row['action_date']), replay_cash=float(row['cash_before']))
-        (eq / 'state.json').write_text(json.dumps(state, sort_keys=True, indent=1), encoding='utf-8')
+        if new_shadow:
+            state = checkpoint(state, events)
+        # The new checkpoint is published after its NAV and before the decision.
+        # Interruption before the replace safely replays the previous flat point.
+        temp_state = eq / 'state.tmp'
+        temp_state.write_text(json.dumps(state, sort_keys=True, separators=(',', ':'), allow_nan=False),
+                              encoding='utf-8')
+        temp_state.replace(eq / 'state.json')
+    write_decision(settings, decision)
+    sentiment_history = update_sentiment_history(market, eq)
     state_text = '允许开仓' if decision['allowed'] else '停手'
     print('EQUITY_CURVE_STOP %s %s：%s' % (next_date, state_text, decision['reason']), flush=True)
     was_allowed = previous.get('allowed') if previous else None
@@ -291,8 +326,13 @@ def main():
         # same pushes as production (delivered through the QMT log forwarder)
         if decision['allowed']:
             notify('✅ 方案甲恢复开仓：%s' % next_date,
-                   '%s。%s起A/C/E恢复正常目标上限；实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
+                   '%s。%s起A/C/E恢复正常目标上限；实际新仓另受联开、连亏、总仓位及现金约束。' % (
                        decision['reason'], next_date), level='timeSensitive')
+        elif new_shadow:
+            notify('⏸ 方案甲停手：%s起ACE按20%%小仓执行' % next_date,
+                   '%s。已有持仓照常到期卖出。'
+                   '影子净值回到均线或以上且近三笔已平仓复利为正，才恢复正常目标。'
+                   '实际新仓另受联开、连亏、总仓位及现金约束。' % decision['reason'], level='timeSensitive')
         else:
             notify('⏸ 方案甲停手：%s起ACE按20%%小仓执行' % next_date,
                    '影子净值%s=%.4f，低于其60日均线%.4f。2026-11-12起停手期A/C/E按20%%目标仓位照常开仓，'
@@ -300,7 +340,7 @@ def main():
                    '实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
                        decision.get('lag_date', ''), float(decision.get('lag_nav') or 0), float(decision.get('lag_ma') or 0)),
                    level='timeSensitive')
-    advisory_pushes(config, settings, nav, decision, calendar_path, signal_date, sentiment_history)
+    advisory_pushes(config, settings, nav, decision, calendar_path, signal_date, sentiment_history, confirmed_detail)
     return 0
 
 
@@ -320,7 +360,7 @@ def update_sentiment_history(window_sentiment, eq):
     return path
 
 
-def advisory_pushes(config, settings, nav, decision, calendar_path, signal_date, sentiment_path):
+def advisory_pushes(config, settings, nav, decision, calendar_path, signal_date, sentiment_path, detail=None):
     """Production's weekly report and daily review-trigger check (they never affect the gate)."""
     import traceback
     try:
@@ -331,11 +371,11 @@ def advisory_pushes(config, settings, nav, decision, calendar_path, signal_date,
     print('QMT原生模式：因子健康（15个月研究池）与实盘逐笔对账（2019起全量重放）不在QMT内计算；'
           '周报与其余临时复核检查照常。', flush=True)
     prod.push_weekly_report(config, settings, nav, decision, calendar_path, signal_date,
-                            sentiment_path=sentiment_path, factor_health={})
+                            sentiment_path=sentiment_path, factor_health={}, detail=detail)
     review_config = copy.deepcopy(config)
     review_config.setdefault('review_triggers', {})['alignment_start_date'] = ''
     try:
-        prod.run_review_trigger_check(review_config, settings, {'nav': nav}, calendar_path, signal_date,
+        prod.run_review_trigger_check(review_config, settings, {'nav': nav, 'detail': detail}, calendar_path, signal_date,
                                       sentiment_path, {}, '')
     except Exception as exc:
         traceback.print_exc()

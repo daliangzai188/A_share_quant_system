@@ -90,7 +90,7 @@ def _pct(number):
 def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     """Show the applicable ratio and, with enough information, the close-based order budget."""
     from src import portfolio_ace_m as portfolio
-    from src.equity_curve_stop import METHOD_ID, load_settings
+    from src.equity_curve_stop import decision_matches_method, load_settings
     from src.portfolio_ace_m import (
         FRAMEWORK_ACE_M_L, GATE_FULL, GATE_REDUCED, ace_limits, l_budget, l_target_pct,
         portfolio_framework,
@@ -107,7 +107,7 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
         decision = json.loads(files[DECISION])
         allowed = decision.get('allowed')
         if (decision.get('signal_date') != signal_date or decision.get('action_date') != buy_date
-                or decision.get('method_id') != METHOD_ID or decision.get('ma_window') != settings.ma_window
+                or not decision_matches_method(config, decision) or decision.get('ma_window') != settings.ma_window
                 or decision.get('lag_trading_days') != settings.lag_trading_days
                 or decision.get('diagnostic_dataset_reused') is True or not isinstance(allowed, bool)):
             return '预计开仓比例和金额待盘前核定（方案甲状态未核实）。'

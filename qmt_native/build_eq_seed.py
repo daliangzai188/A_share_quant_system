@@ -14,6 +14,8 @@ from pathlib import Path
 
 import pandas as pd
 
+from inqmt.eq_confirm_history import checkpoint, combined_executions
+
 ws, dataset, nav_csv, d0, out = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(sys.argv[5])
 sys.path.insert(0, str(ws))
 from src.fill_model import FillRateTableBuilder  # noqa: E402
@@ -74,7 +76,6 @@ flat = detail[(detail['status'].astype(str) == 'NO_PLAN') & (detail['action_date
 row = flat.iloc[-1]
 state = dict(seed_until=d0, replay_start=str(row['action_date']), replay_cash=float(row['cash_before']),
              initial_cash=float(full['execution']['initial_cash']))
-(eq / 'state.json').write_text(json.dumps(state, sort_keys=True, indent=1))
 nav = full['nav']
 prod = pd.read_csv(nav_csv, dtype={'action_date': str})
 prod = pd.Series(prod['shadow_nav'].values, index=prod['action_date'].values)
@@ -85,10 +86,21 @@ print('seed state', state, 'replay NAV vs provided NAV mismatches', len(mism), m
 if new_framework:
     if mism or list(nav.index) != list(prod.index):
         raise RuntimeError('ACE+M+L方案甲种子与全量复算净值不一致')
+    from src.equity_curve_stop import shadow_executions
+    # The activation seed must contain the executed ACE history, including
+    # breakeven trades. The compact NAV series has no exit timestamps.
+    events = shadow_executions(detail)
+    state = checkpoint(state, events)
+    suffix = [(a, e) for a, e in events if a >= state['replay_start']]
+    combined_executions(state, list(nav.index), nav.values, suffix)
     fixture = out / 'fixtures' / 'daily'
     fixture.mkdir(parents=True, exist_ok=True)
+    # Unpackaged, full-replay fixture for the native cross-check.
+    (fixture.parent / 'executions.json').write_text(json.dumps(events), encoding='utf-8')
     for day in days[days.index(state['replay_start']):]:
         copyfile(ws / 'data' / 'raw' / 'daily' / (day + '.csv'), fixture / (day + '.csv'))
+(eq / 'state.json').write_text(json.dumps(state, sort_keys=True, separators=(',', ':'),
+                                          allow_nan=False), encoding='utf-8')
 (out / 'reports' / 'equity_curve_stop').mkdir(parents=True, exist_ok=True)
 pd.DataFrame({'action_date': list(nav.index), 'shadow_nav': nav.values}).to_csv(
     out / 'reports' / 'equity_curve_stop' / 'shadow_nav_latest.csv', index=False, encoding='utf-8-sig')

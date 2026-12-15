@@ -30,9 +30,9 @@ def _trades(plans, picks, *, normal=True, l_ok=True, l_outcome=None, m_candidate
 
 @pytest.mark.parametrize("normal,l_ok,weights", [
     (True, True, [0.398, 0.597]),
-    (True, False, [0.398, 0.145]),
+    (True, False, [0.398, 0.25]),
     (False, True, [0.20, 0.60]),
-    (False, False, [0.20, 0.145]),
+    (False, False, [0.20, 0.25]),
 ])
 def test_split_four_gate_states(normal, l_ok, weights):
     t = _trades({D1: [_plan(), _plan("C", OTHER)]}, {D1: [L]}, normal=normal, l_ok=l_ok)
@@ -120,3 +120,11 @@ def test_streak_scales_each_budget_once_after_both_losses_are_settled():
                 l_outcome=lambda c, d: (D2, 10.0, -0.1) if d == D1 else (D4, 10.0, 0.0))
     assert t.leg.tolist() == ["A", "L", "A", "L"]
     assert t.weight.tolist() == pytest.approx([0.398, 0.597, 107_000 / 900_500, 161_000 / 900_500])
+
+
+def test_l_self_stop_then_streak_scales_base_once_to_seven_and_a_half_percent():
+    # 首日 A 39.8%、L 25% 各亏 10%，第三日成本权益 935200 元，L 预算 70140 元。
+    t = _trades({D1: [_plan(ret=-0.1)], D3: [_plan(exit_date=D4)]}, {D1: [L], D3: [L]},
+                l_ok=False, l_outcome=lambda c, d: (D2, 10.0, -0.1) if d == D1 else (D4, 10.0, 0.0))
+    assert t.leg.tolist() == ["A", "L", "A", "L"]
+    assert t.weight.tolist() == pytest.approx([0.398, 0.25, 111_000 / 935_200, 70_000 / 935_200])

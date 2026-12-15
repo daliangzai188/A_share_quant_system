@@ -174,7 +174,7 @@ def main() -> int:
 def compute(args, root: Path, tmp: Path) -> dict:
     import scripts.update_equity_curve_stop as prod
     from src.ace_m_replay import RawPrices, ace_plans_by_day, make_m_outcome, replay_ace_m, replay_ace_m_l
-    from src.equity_curve_stop import allowed_flags, load_settings
+    from src.equity_curve_stop import ace_confirmed_flags, load_settings
     from src.strategy_m import m_sort_for_config
     from src.strategy_m_reference import MReference
     from src.strategy_warnings import _cached_m_inputs, _l_replay_inputs, leg_trades, load_warning_settings, m_solo_trades
@@ -188,7 +188,8 @@ def compute(args, root: Path, tmp: Path) -> dict:
                                       sentiment_path=ds / "market_sentiment.csv", calendar_path=raw / "trade_calendar.csv",
                                       start=settings.history_start, end=args.end, work_dir=tmp / "work")
     nav = shadow["nav"]
-    flags = allowed_flags(nav.to_numpy(), ma_window=settings.ma_window, lag=settings.lag_trading_days)
+    flags = ace_confirmed_flags(list(nav.index), nav.to_numpy(), shadow["detail"],
+                                ma_window=settings.ma_window, lag=settings.lag_trading_days)
     ace_allowed = {str(d): bool(ok) for d, ok in zip(nav.index, flags)}
     days = [str(d) for d in shadow["action_dates"] if START <= str(d) <= args.end]
     reference = MReference(raw, sort_by=m_sort_for_config(config))

@@ -428,9 +428,9 @@ def _notice_for_al(env, *, own=True, streak=1.0, leg="A", m_pct=0.0):
 
 @pytest.mark.parametrize("own,streak,m_pct,a_rule,a_amount,l_rule,l_amount", [
     (True, 1, 0, "39.8%", "7.16万（目标39.8%", "59.7%", "10.75万"),
-    (False, 1, 0, "39.8%", "7.16万（目标39.8%", "14.55%", "2.62万"),
+    (False, 1, 0, "39.8%", "7.16万（目标39.8%", "25%", "4.50万"),
     (True, .3, 0, "11.94%", "2.15万（目标11.94%", "17.91%", "3.22万"),
-    (False, .3, 0, "11.94%", "2.15万（目标11.94%", "4.36%", "0.79万"),
+    (False, .3, 0, "11.94%", "2.15万（目标11.94%", "7.5%", "1.35万"),
     (True, 1, .10, "39.8%", "5.36万（目标29.8%", "59.7%", "10.75万"),
 ])
 def test_joint_plan_notification_uses_same_reserve_as_execution(notice, own, streak, m_pct,
@@ -441,7 +441,7 @@ def test_joint_plan_notification_uses_same_reserve_as_execution(notice, own, str
     assert "A规则目标" + a_rule in body and "计划实际开仓" + a_amount in body
     assert "规则仓位上限为总资产" + l_rule in body and "预估开仓约" + l_amount in body
     assert "82.5%" not in body and "方案甲正常期25%" not in body
-    assert ("L自身停手" in body) == (not own)
+    assert ("L自身停手基础目标25%" in body) == (not own)
 
 
 @pytest.mark.parametrize("leg", ["C", "E"])

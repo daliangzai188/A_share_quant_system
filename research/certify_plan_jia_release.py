@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""认证方案甲（稳妥版+60日影子净值停手）正式规则与回测逐笔对齐。
+"""分别认证方案甲 v1 历史回放和现行 ACE 三笔确认判定。
 
 方案甲 = 当前A>C>E + 三处改动（2026-09-19用户批准）：
 1. A主池封单比例加0.1%-0.3%档（等价研究变体A_FD_LOWER_ADJACENT）；
@@ -8,6 +8,8 @@
    A/C/E在该历史基准中当天不开新仓（唯一定义见src/equity_curve_stop.py）。
 
 
+现行判定单独使用含修复过滤的 E 影子账。验证全历史每日收盘可见数据、
+批量判定与独立现金账本算法一致。v1 收益仍只属于历史基准。
 任一检查失败即抛错，不写PASS证书。
 """
 from __future__ import annotations
@@ -44,8 +46,8 @@ from src.acde_rolling_framework import (  # noqa: E402
     build_monthly_research_window,
     replay_action_date_cash_portfolio,
 )
+from src import equity_curve_stop as stop_rule  # noqa: E402
 from src.equity_curve_stop import (  # noqa: E402
-    METHOD_ID,
     allowed_action_dates,
     build_shadow_replay,
     decision_for_next_action_date,
@@ -58,7 +60,16 @@ from research.live_certification import (  # noqa: E402
     certification_files_sha256,
 )
 from src.utils.config import load_json_config  # noqa: E402
-from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, portfolio_framework  # noqa: E402
+from src.portfolio_ace_m import (  # noqa: E402
+    FRAMEWORK_ACE_M_L,
+    GATE_FULL,
+    GATE_REDUCED,
+    L_SELF_STOP_TARGET_PCT,
+    ace_limits,
+    l_target_pct,
+    loss_streak_multiplier,
+    portfolio_framework,
+)
 
 
 CUTOFF = "20260831"
@@ -91,6 +102,17 @@ EXPECTED_GATED_COMBO: dict[str, Any] | None = {
 }
 EXPECTED_STOP_DAYS_IN_WINDOW: int | None = 7
 
+# 现行版单独锁定全部判定（含预热和窗口之前的停手、恢复），不得替换上述历史锚点。
+EXPECTED_CURRENT_GATE = {
+    "method_id": "shadow_nav_lag6_ma60_closed3_v2",
+    "confirmation_trades": 3,
+    "history_days": 1858,
+    "executed_trades": 347,
+    "stop_days": 397,
+    "stop_days_in_window": 0,
+    "daily_decisions_sha256": "d1db37b2fb53b496fbafee76bc0bb04afb36f9df8f321a48acf8eef94450fa72",
+}
+
 CONFIG_FILES = [
     "config/acde_rolling_optimization.json",
     "config/config.json",
@@ -106,7 +128,7 @@ CODE_ROOTS = ("research.certify_plan_jia_release", "scripts.trading_daemon", "qm
 # 证书不覆盖的内容（如实写进证书，不能把这张PASS当成ACE+M的完整上线认证）
 NOT_COVERED = [
     "策略M（规则、候选、预挂与补单执行）",
-    "ACE+M+L新框架（E修复环境过滤、M新排序、L选股和执行、组合资金、连亏降仓及三级警报）",
+    "ACE+M+L完整组合回放（M新排序、L选股和执行、组合资金、连亏降仓及三级警报）。另验现行三笔判定和A/L双计划目标比例，不认证组合收益",
     "停手期ACE按20%目标仓位照常开仓（2026-11-12起的现行口径；本认证按方案甲v1停手日不开新仓回放）",
     "ACE+M资金分配（M只用闲置资金、合计不超过99.5%、单票硬顶）",
     "独立样本外（2023-09~2026-08是同窗研究）",
@@ -171,6 +193,23 @@ def json_safe(value: Any) -> Any:
     return value
 
 
+def joint_targets_match() -> bool:
+    """空账户、A 与 L 双计划的目标比例；不推断成交或完整组合资金。"""
+    for mode, l_normal, a_target, l_target in (
+        (GATE_FULL, True, 0.398, 0.597),
+        (GATE_FULL, False, 0.398, 0.25),
+        (GATE_REDUCED, True, 0.20, 0.60),
+        (GATE_REDUCED, False, 0.20, 0.25),
+    ):
+        for history, expected_mult in (([], 1.0), ([-0.01, -0.02], 0.30)):
+            kwargs = dict(al_joint=True, l_self_allowed=l_normal, streak_mult=loss_streak_multiplier(history))
+            a = ace_limits(mode, 100_000, 0.0, **kwargs)["target_pct"]
+            l = l_target_pct(ace_mode=mode, **kwargs)
+            if not (close_enough(a, a_target * expected_mult) and close_enough(l, l_target * expected_mult)):
+                return False
+    return True
+
+
 def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec: Mapping[str, Any]) -> dict[str, bool]:
     profiles = strategy["candidate_filters"]["condition_profiles"]
     fd_values = sorted(
@@ -197,6 +236,10 @@ def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec:
         "stop_enabled": stop.get("enabled") is True,
         "stop_ma60_lag6": int(stop.get("ma_window", -1)) == 60 and int(stop.get("lag_trading_days", -1)) == 6,
         "stop_history_start_20190101": str(stop.get("history_start")) == "20190101",
+        "legacy_stop_method": stop_rule.LEGACY_METHOD_ID == "shadow_nav_lag6_below_ma60_blocks_new_entries_v1",
+        "ace_m_l_framework": portfolio_framework(runtime) == FRAMEWORK_ACE_M_L,
+        "l_self_stop_target_25pct": L_SELF_STOP_TARGET_PCT == 0.25,
+        "joint_a_l_targets_and_streak": joint_targets_match(),
         "certification_release_id": certification.get("release_id") == RELEASE_ID,
         "certification_expected_scenario": certification.get("certification_expected_scenario") == SCENARIO,
         "priority_a_c_e": list(certification.get("strategy_priority_order", [])) == ["A", "C", "E"],
@@ -211,6 +254,72 @@ def formal_context(monthly, paths, window):
         calendar_path=paths["trade_calendar"],
         minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]),
     )
+
+
+def current_gate_alignment(shadow, window_dates, *, ma_window: int, lag: int) -> dict[str, Any]:
+    """认证现行 ACE。独立用已平仓 account_return、每日当时可见的净值对照生产判定。"""
+    dates = list(map(str, shadow["nav"].index))
+    nav = shadow["nav"].to_numpy(dtype=float)
+    detail = shadow["detail"]
+    fills = detail.loc[detail["status"].eq("EXECUTED")]
+    entries = fills["action_date"].astype(str).tolist()
+    exits = fills["exit_date"].astype(str).tolist()
+    returns = fills["account_return"].to_numpy(dtype=float)
+    positions = {date: i for i, date in enumerate(dates)}
+    if (dates != sorted(set(dates)) or not set(window_dates).issubset(positions)
+            or not np.isfinite(nav).all() or not np.isfinite(returns).all()
+            or any(buy not in positions or sell not in positions or buy >= sell for buy, sell in zip(entries, exits))
+            or any(sell >= buy for sell, buy in zip(exits, entries[1:]))):
+        raise RuntimeError("现行 ACE 影子账缺少交易日、数值异常或成交日期重叠")
+
+    batch = stop_rule.ace_confirmed_flags(dates, nav, detail, ma_window=ma_window, lag=lag)
+    if len(batch) != len(dates):
+        raise RuntimeError("现行 ACE 停手判定未覆盖完整历史")
+    confirmed = True
+    closed = 0
+    stopped = set()
+    digest = hashlib.sha256()
+    for i, date in enumerate(dates):
+        while closed < len(exits) and exits[closed] < date:
+            closed += 1
+        # ACE 互斥单仓。行动日开盘前尚未平仓的那一笔，既不能计入三笔，也不能污染滞后均线。
+        visible = nav[:i].copy()
+        if closed < len(entries) and entries[closed] < date:
+            start = positions[entries[closed]]
+            visible[start:] = nav[start - 1] if start else 1.0
+        j = i - lag
+        above = j < ma_window or visible[j] >= visible[j - ma_window + 1:j + 1].mean()
+        recent = np.prod(1.0 + returns[closed - 3:closed]) - 1.0 if closed >= 3 else 0.0
+        positive = recent > 0
+        if above == positive:
+            confirmed = bool(above)
+
+        # 首日没有上一个收盘，按规则从正常状态起步。
+        live_allowed = True
+        if i:
+            live = stop_rule.confirmed_decision_for_next_action_date(
+                dates[:i], visible, date, fills.iloc[:closed], ma_window=ma_window, lag=lag,
+            )
+            if (live["recent_exit_dates"] != exits[max(0, closed - 3):closed]
+                    or not close_enough(live["recent_compound_return"], recent)):
+                raise RuntimeError(f"{date} 三笔确认所用已平仓记录或复利与现金账本不一致")
+            live_allowed = live["allowed"]
+        if live_allowed != confirmed or batch[i] != confirmed:
+            raise RuntimeError(f"{date} 三笔确认不一致，现金账本={confirmed}，"
+                               f"实盘前缀={live_allowed}，全量判定={batch[i]}")
+        if not confirmed:
+            stopped.add(date)
+        digest.update(f"{date}:{int(confirmed)}\n".encode("ascii"))
+
+    return {
+        "method_id": stop_rule.METHOD_ID,
+        "confirmation_trades": stop_rule.ACE_CONFIRM_TRADES,
+        "history_days": len(dates),
+        "executed_trades": len(fills),
+        "stop_days": len(stopped),
+        "stop_days_in_window": len(stopped.intersection(window_dates)),
+        "daily_decisions_sha256": digest.hexdigest(),
+    }
 
 
 def run(measure_only: bool) -> dict[str, Any]:
@@ -264,6 +373,11 @@ def run(measure_only: bool) -> dict[str, Any]:
         raise RuntimeError(f"实盘判定与认证逐日判定不一致：{live_mismatch[:5]}")
     stop_dates = [d for d in window_dates if d not in allowed_all]
 
+    # 现行判定必须使用当前 E 影子账，不能误用上面的历史基准。
+    current_gate = current_gate_alignment(
+        shadow, window_dates, ma_window=settings.ma_window, lag=settings.lag_trading_days,
+    )
+
     # ③ 正式计划（A/C/E来自方案甲正式配置），两次独立构建。
     baselines, _candidates = _variant_sets()
 
@@ -310,7 +424,8 @@ def run(measure_only: bool) -> dict[str, Any]:
         "scenario": SCENARIO,
         "release_id": RELEASE_ID,
         "window": {"start": window.start, "end": window.end, "trade_days": len(window_dates)},
-        "method_id": METHOD_ID,
+        "method_id": stop_rule.LEGACY_METHOD_ID,
+        "current_ace_gate": current_gate,
         "stop_parameters": {"ma_window": settings.ma_window, "lag_trading_days": settings.lag_trading_days,
                             "history_start": settings.history_start},
         "stop_days_in_window": len(stop_dates),
@@ -333,6 +448,8 @@ def run(measure_only: bool) -> dict[str, Any]:
     metrics_match = close_enough(gated, EXPECTED_GATED_COMBO) and len(stop_dates) == EXPECTED_STOP_DAYS_IN_WINDOW
     if not metrics_match:
         raise RuntimeError("方案甲组合指标与锁定值不一致，拒绝写出PASS证书")
+    if current_gate != EXPECTED_CURRENT_GATE:
+        raise RuntimeError("现行 ACE 三笔确认判定与全历史锁定值不一致，拒绝写出PASS证书")
 
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
     for leg in ("A", "C", "E"):
@@ -358,7 +475,8 @@ def run(measure_only: bool) -> dict[str, Any]:
         "release_id": RELEASE_ID,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
-        "covers": "方案甲A/C/E正式规则、60日影子净值停手判定（停手日不开新仓），回测逐笔对齐与两次独立构建一致",
+        "covers": "方案甲v1历史回放逐笔对齐（停手日不开新仓）和两次独立构建。另验现行ACE三笔确认逐日判定及A/L双计划目标比例",
+        "current_ace_gate": current_gate,
         "not_covered": NOT_COVERED,
         "current_executable": True,
         "release_eligible": False,
@@ -381,7 +499,7 @@ def run(measure_only: bool) -> dict[str, Any]:
         "input_sha256": certification_files_sha256(ROOT, input_files),
         "source_summary_sha256": certification_file_sha256(OUTPUT_ROOT / "release_summary.json"),
         "risk_note": (
-            "认证只证明方案甲正式规则、停手门禁与回测逻辑逐笔对齐；2023-09~2026-08属于同窗研究，"
+            "收益指标只对应方案甲v1历史基准。现行ACE三笔判定另行核对。2023-09~2026-08属于同窗研究，"
             "2018-04~2026-09连续样本外研究见docs/equity_curve_stop.md，均不承诺未来收益。"
         ),
     }
@@ -392,11 +510,21 @@ def run(measure_only: bool) -> dict[str, Any]:
             "",
             "- 状态：PASS",
             f"- 场景：{SCENARIO}",
+            "",
+            "## 方案甲 v1 历史基准",
+            "",
             f"- 窗口：{window.start}～{window.end}（{len(window_dates)}个交易日，其中停手{len(stop_dates)}天）",
             f"- 组合（含停手）：{gated['trade_count']}笔，胜率{gated['win_rate']:.2%}，复利{gated['equity_multiple']:.6f}倍，最大回撤{gated['max_drawdown']:.2%}",
             f"- 同规则不停手：{ungated['trade_count']}笔，复利{ungated['equity_multiple']:.6f}倍，最大回撤{ungated['max_drawdown']:.2%}",
             f"- 分腿：{gated.get('leg_counts')}",
-            "- 实盘逐日预判与认证逐日判定：一致；停手日无新开仓；两次确定性构建与回放：一致",
+            "- v1 逐日预判与批量判定一致，停手日无新开仓，两次独立构建与回放一致。",
+            "",
+            "## 现行 ACE 三笔确认与 A/L 分仓",
+            "",
+            f"- 全历史 {current_gate['history_days']} 个行动日，影子账 {current_gate['executed_trades']} 笔，"
+            f"停手 {current_gate['stop_days']} 天，其中上述三年窗口内 {current_gate['stop_days_in_window']} 天。",
+            "- 每日只用已平仓记录的实盘预判、全量回放和现金账本独立计算一致。",
+            "- 空账户 A/L 双计划的四种状态及两连亏后目标比例核对通过。未认证现行组合收益。",
             "",
             "风险说明：该窗口属于同窗研究，不是独立样本外或资金容量认证，也不承诺未来收益。",
             "",

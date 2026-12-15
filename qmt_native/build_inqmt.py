@@ -39,6 +39,7 @@ FULL_ROOTS = ['scripts/trading_daemon.py', 'qmt_inner/engine.py', 'qmt_inner/pro
               'scripts/run_strategy_m_signal.py']
 # Modules that are not in the repo, embedded the same way (name -> local file).
 EXTRA_MODULES = {'qn.native': HERE / 'inqmt' / 'qn_native.py',
+                 'qn.eq_confirm_history': HERE / 'inqmt' / 'eq_confirm_history.py',
                  'qn.prod_equity_curve_stop': REPO / 'scripts' / 'update_equity_curve_stop.py',
                  'qn.limit_reconstruct': HERE / 'native_limit_reconstruct.py'}
 # Repo modules replaced by a QMT-native implementation (name -> local file).

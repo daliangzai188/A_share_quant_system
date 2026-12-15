@@ -690,7 +690,7 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
 
 def _equity_curve_stop_decision_fresh(target_str: str) -> tuple[bool, str]:
     """⑬是否已写出紧接着的下一个行动日的判定；未启用门禁时视为正常。"""
-    from src.equity_curve_stop import load_decision, load_settings, next_open_date
+    from src.equity_curve_stop import decision_matches_method, load_decision, load_settings, next_open_date
 
     from src.post_market_freshness import decision_producer_fresh
 
@@ -700,7 +700,8 @@ def _equity_curve_stop_decision_fresh(target_str: str) -> tuple[bool, str]:
         return True, ""
     expected = next_open_date(PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv", target_str)
     payload = load_decision(settings)
-    fresh = (bool(payload) and str(payload.get("signal_date", "")) == target_str
+    fresh = (bool(payload) and decision_matches_method(config, payload)
+             and str(payload.get("signal_date", "")) == target_str
              and str(payload.get("action_date", "")) == expected
              and decision_producer_fresh(PROJECT_ROOT, target_str, config, payload))
     return fresh, expected

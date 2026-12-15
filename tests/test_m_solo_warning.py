@@ -158,7 +158,8 @@ def test_run_strategy_warnings_reports_solo_m_and_caches_its_outcomes(monkeypatc
     monkeypatch.setattr(warnings_module, "_l_replay_inputs", lambda *_a, **_k: ({}, lambda *_x: None, {}))
     config = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
     config = dict(deepcopy(config), portfolio_framework="ace_m_l")
-    shadow = {"nav": pd.Series([1.0] * len(DAYS), index=DAYS), "action_dates": list(DAYS),
+    shadow = {"detail": pd.DataFrame(columns=["action_date", "exit_date", "status"]),
+              "nav": pd.Series([1.0] * len(DAYS), index=DAYS), "action_dates": list(DAYS),
               "legs": {leg: pd.DataFrame() for leg in ("A", "C", "E")}}
     triggers, metrics = warnings_module.run_strategy_warnings(
         shadow, None, config, raw_dir=tmp_path, cache_path=tmp_path / "warn.json", today=DAYS[-1],

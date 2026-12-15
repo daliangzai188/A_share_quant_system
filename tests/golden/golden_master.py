@@ -363,7 +363,7 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
     import pandas as pd
     import scripts.update_equity_curve_stop as prod
     from src.daily_report import build_daily_report, value_lines
-    from src.equity_curve_stop import allowed_flags, load_settings, load_weekly_report_settings
+    from src.equity_curve_stop import ace_confirmed_flags, allowed_flags, load_settings, load_weekly_report_settings
     from src.review_triggers import FINAL_STANDARD, active_acknowledgements
     from src.strategy_m_reference import MReference
     from src.strategy_m import M_SORT_RET5, m_sort_for_config
@@ -413,7 +413,11 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
     out["shadow_nav.csv"] = table([{"date": str(d), "nav": float(v)} for d, v in nav.items()], ["date", "nav"])
     for leg in ("A", "C", "E"):
         out["plans_%s.csv" % leg] = frame_text(shadow["legs"].get(leg), PLAN_COLUMNS, sort=["action_date", "ts_code"])
-    flags = allowed_flags(nav.to_numpy(), ma_window=settings.ma_window, lag=settings.lag_trading_days)
+    if framework == "ace_m_l":
+        flags = ace_confirmed_flags(list(nav.index), nav.to_numpy(), shadow["detail"],
+                                ma_window=settings.ma_window, lag=settings.lag_trading_days)
+    else:
+        flags = allowed_flags(nav.to_numpy(), ma_window=settings.ma_window, lag=settings.lag_trading_days)
     out["stop_decisions.csv"] = table([{"date": str(d), "allowed": bool(f)} for d, f in zip(nav.index, flags)], ["date", "allowed"])
     log("影子账与停手判定 %.0fs" % (time.time() - t0))
 

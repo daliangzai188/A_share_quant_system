@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 os.environ['A_SYSTEM_DISABLE_NOTIFICATIONS'] = '1'
 from src.offline_data_maintenance import MaintenanceSettings, run_maintenance
 from src.post_market_freshness import producer_identity, decision_producer_fresh
-from src.equity_curve_stop import METHOD_ID, load_settings, write_decision, live_gate
+from src.equity_curve_stop import LEGACY_METHOD_ID, load_settings, write_decision, live_gate
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('offline_test_daemon', ROOT / 'scripts/trading_daemon.py')
@@ -101,7 +101,7 @@ class ProvenanceTests(unittest.TestCase):
         self.raw.write_text('trade_date,ts_code,close\n20261009,000001.SZ,1\n')
         self.config = {'equity_curve_stop': {'enabled': True, 'require_producer_identity': True,
                          'decision_path': 'decision.json', 'ma_window': 60, 'lag_trading_days': 6}}
-        self.payload = dict(method_id=METHOD_ID, signal_date='20261009', action_date='20261012',
+        self.payload = dict(method_id=LEGACY_METHOD_ID, signal_date='20261009', action_date='20261012',
                             ma_window=60, lag_trading_days=6, allowed=True,
                             producer_identity=producer_identity(self.root, '20261009', self.config))
 

@@ -10,6 +10,7 @@ from src.portfolio_ace_m import (
     FRAMEWORK_ACE_M_L,
     GATE_FULL,
     GATE_REDUCED,
+    L_SELF_STOP_TARGET_PCT,
     ace_limits,
     al_joint_plan,
     fund_family,
@@ -290,7 +291,7 @@ def l_plan_details(signal, *, occasion, action_date, gate_mode, has_l_position, 
     if joint and gate_mode == GATE_FULL:
         reasons.append("A、L同日分仓")
     if not allowed:
-        reasons.append("L自身停手")
+        reasons.append(f"L自身停手基础目标{L_SELF_STOP_TARGET_PCT:.0%}")
     if float(streak_mult) < 1.0:
         reasons.append("连亏降仓×%.1f" % float(streak_mult))
     pct_text = f"{pct * 100:.2f}".rstrip("0").rstrip(".")

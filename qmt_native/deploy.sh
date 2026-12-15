@@ -37,7 +37,7 @@ echo "主仓库 $(git -C "$REPO" rev-parse --short HEAD)，工作仓库 $(git re
 # Other seed inputs retain their existing takeover/daily-update policy.
 NEW_FRAMEWORK=$(venv/bin/python -c 'import json; print(int(str(json.load(open("/Users/eass/Desktop/A_System/config/config.json")).get("portfolio_framework") or "ace_m").strip().lower() == "ace_m_l"))')
 if [ "$NEW_FRAMEWORK" = "1" ] || [ -n "$QN_EQ_SEED_ACE_M_L" ]; then
-  QN_EQ_SEED_ACE_M_L=${QN_EQ_SEED_ACE_M_L:-$PWD/eqseed_prod_ace_m_l}
+  QN_EQ_SEED_ACE_M_L=${QN_EQ_SEED_ACE_M_L:-$PWD/eqseed_prod_ace_m_l_confirm3}
   export QN_EQ_SEED_ACE_M_L
 fi
 
@@ -72,6 +72,8 @@ missing=$(awk '/^== /{ if (need && !ok) printf "%s；", name; name = substr($0, 
               /^RESULT PASS/ { ok = 1 } END { if (need && !ok) printf "%s；", name }' "$LOG")
 [ -z "$missing" ] || { echo "回归里这些节没有 RESULT PASS：$missing"; cleanup; exit 1; }
 if [ "$NEW_FRAMEWORK" = "1" ]; then
+  awk '/^== / { l = ($0 == "== step 13 pushes") } l && /^ACE\+M\+L seed NAV dates equal: True .*decision equal: True .*legacy state unchanged: True/ { checked = 1 } l && /^RESULT PASS$/ && checked { ok = 1 } END { exit !ok }' "$LOG" ||
+    { echo "回归缺少三笔确认、旧状态隔离与全量对照通过记录"; cleanup; exit 1; }
   awk '/^== / { l = ($0 == "== L plan feed") } l && /^RESULT PASS$/ { ok = 1 } END { exit !ok }' "$LOG" ||
     { echo "回归缺少L计划接收测试通过记录"; cleanup; exit 1; }
 fi

@@ -21,6 +21,8 @@ import sys
 import zlib
 from pathlib import Path
 
+from inqmt.eq_confirm_history import combined_executions
+
 HERE = Path(__file__).resolve().parent
 INQMT = HERE / 'inqmt'
 REPO = Path('/Users/eass/Desktop/A_System')
@@ -31,7 +33,7 @@ def pack(data):
 
 
 EQ_SEED = Path(os.environ['QN_EQ_SEED']) if os.environ.get('QN_EQ_SEED') else None
-ACE_M_L_EQ_REL = 'qn_state/equity_stop_ace_m_l'
+ACE_M_L_EQ_REL = 'qn_state/equity_stop_ace_m_l_confirm3'
 ACE_M_L_EQ_FILES = ('asof_base.csv', 'asof_dtypes.json', 'seed_limit_up_merged.csv',
                      'seed_compact_daily.csv', 'seed_market_sentiment.csv',
                      'seed_market_emotion.csv', 'sentiment_history.csv', 'state.json')
@@ -50,7 +52,7 @@ def ace_m_l_seed_files():
     selected = os.environ.get('QN_EQ_SEED_ACE_M_L')
     if not selected and str(config.get('portfolio_framework') or 'ace_m').strip().lower() != 'ace_m_l':
         return {}
-    root = Path(selected) if selected else HERE / 'eqseed_prod_ace_m_l'
+    root = Path(selected) if selected else HERE / 'eqseed_prod_ace_m_l_confirm3'
     versioned = root / ACE_M_L_EQ_REL
     source = versioned if versioned.exists() else root / 'qn_state/equity_stop'
     nav = source / 'shadow_nav.csv' if source == versioned else root / 'reports/equity_curve_stop/shadow_nav_latest.csv'
@@ -82,6 +84,10 @@ def ace_m_l_seed_files():
         value = float(row['shadow_nav'])
         if not math.isfinite(value) or value <= 0:
             raise RuntimeError('ACE+M+L equity seed NAV contains an invalid value')
+    # Validate the immutable prefix only. The short window is recalculated
+    # by the strategy, so later rows of the fixture NAV are not input here.
+    n = dates.index(state['replay_start']) + 1
+    combined_executions(state, dates[:n], [float(r['shadow_nav']) for r in rows[:n]], [])
     return {ACE_M_L_EQ_REL + '/' + name: body for name, body in data.items()}
 
 

@@ -23,7 +23,7 @@ from scripts import trading_daemon
 from tests.daemon_testing import patch_daemon
 from src.combined_live_engine import CombinedLiveEngine
 from src.equity_curve_stop import (
-    METHOD_ID,
+    LEGACY_METHOD_ID,
     allowed_flags,
     completed_month_returns,
     current_stop_episode,
@@ -131,7 +131,7 @@ class LiveGateFailClosedTests(unittest.TestCase):
 
     def write(self, **overrides: object) -> None:
         payload = {
-            "method_id": METHOD_ID,
+            "method_id": LEGACY_METHOD_ID,
             "action_date": "20260921",
             "ma_window": 60,
             "lag_trading_days": 6,

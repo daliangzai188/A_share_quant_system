@@ -160,15 +160,17 @@ def _shadow_and_stall_checks(
     if shadow is not None:
         try:
             from src.equity_curve_stop import current_stop_episode, load_weekly_report_settings
+            from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, portfolio_framework
             from src.review_triggers import shadow_triggers
             weekly = load_weekly_report_settings(config)
             nav = shadow['nav']
             navs = nav.to_numpy()
+            episode_args = {"detail": shadow["detail"]} if portfolio_framework(config) == FRAMEWORK_ACE_M_L else {}
             triggers.extend(shadow_triggers(
                 navs, window_3m=weekly.window_3m, window_6m=weekly.window_6m, fail_3m=weekly.shadow_3m_fail,
                 fail_6m=weekly.shadow_6m_fail,
                 stop_episode=current_stop_episode([str(d) for d in nav.index], navs, ma_window=settings.ma_window,
-                                                  lag=settings.lag_trading_days),
+                                                  lag=settings.lag_trading_days, **episode_args),
                 worst_missed_gain=weekly.worst_stop_missed_gain))
 
             def change(n):

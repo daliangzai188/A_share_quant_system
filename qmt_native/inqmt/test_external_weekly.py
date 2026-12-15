@@ -164,7 +164,7 @@ def load_settings(config, root): return S(work_dir=root / "w")
 def build_dataset(settings, day): return settings.work_dir
 def build_shadow_replay(**kwargs):
     json.dump(kwargs, open(ROOT / "shadow_build_call.json", "w"), default=str)
-    return {"nav": Nav(), "tag": "SHADOW"}
+    return {"nav": Nav(), "tag": "SHADOW", "detail": "ACE-closed"}
 def compute_factor_health_checked(config, dataset, calendar):
     return json.load(open(ROOT / "health.json")), ""
 def pool_coverage_inputs(dataset, day):
@@ -440,7 +440,9 @@ def main():
         warning = load(os.path.join(root, 'warnings_call.json'))
         slip = load(os.path.join(root, 'l_slippage_call.json'))
         values = load(os.path.join(root, 'values_call.json'))
+        episode = load(os.path.join(root, 'episode_call.json'))
         c9 = (code == 0 and shadow_call['include_legacy_alignment'] is True
+              and episode['kwargs'] == {'ma_window': 60, 'lag': 6, 'detail': 'ACE-closed'}
               and shadow_call['project_root'] == root and shadow_call['end'] == '20261112'
               and alignment['m_sort_by'] == 'ret5' and alignment['ace_m_l_start'] == '20261111'
               and alignment['project_root'] == root and warning['project_root'] == root

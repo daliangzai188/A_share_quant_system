@@ -161,7 +161,7 @@ def _reconciliation_fixture(monkeypatch, tmp_path, official):
     S._save_picks({buy_day: [public_code], "20261124": ["300006.SZ"]})
     plan = {"signal_date": day, "planned_buy_date": buy_day, "strategy_leg": "L", "l_version": S.L_VERSION,
             "status": S.SIGNAL_READY, "ts_code": public_code, "name": public_code, "branch": 1,
-            "l_allowed": False, "l_scale": S.L_SELF_STOP_SCALE, "generated_at": "2026-11-26 16:50:00"}
+            "l_allowed": False, "l_scale": 20 / 82.5, "generated_at": "2026-11-26 16:50:00"}
     S._publish_plan(plan, [{"ts_code": public_code, "name": public_code}], {"branch": 1}, "eastmoney", registry=False)
     registry = []
     monkeypatch.setattr(S, "write_registry", registry.append)
@@ -194,6 +194,7 @@ def test_reconciliation_corrects_to_tushare_once_and_preserves_stop(monkeypatch,
     row = S.signal_by_signal_date(S.ROLLING_SIGNAL_PATH, day)
     assert row["ts_code"] == "300002.SZ" and row["lhb_source"] == "tushare" and row["lhb_initial_source"] == "eastmoney"
     assert not row["l_allowed"] and row["l_scale"] == S.L_SELF_STOP_SCALE
+    assert abs(row["l_scale"] * 0.60 - 0.25) < 1e-12  # 旧计划更正时也按新规则导出
     assert S._load_picks() == {buy_day: ["300002.SZ"], "20261124": ["300006.SZ"]}
     assert json.loads(registry[0].split("|")[3])["ts_code"] == "300002.SZ"
     audit = json.loads(S._audit_path(day).read_text())

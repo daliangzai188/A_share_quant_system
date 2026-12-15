@@ -90,7 +90,10 @@ def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, 
     folder = root / 'state' / 'live'
     folder.mkdir(parents=True)
     decision = dict(signal_date=decision_date, action_date='20261130', allowed=allowed, method_id=METHOD_ID,
-                    ma_window=60, lag_trading_days=6)
+                    ma_window=60, lag_trading_days=6, shadow_last_date=decision_date,
+                    recent_exit_dates=['20261119','20261123','20261126'], recent_closed_count=3,
+                    ma_allowed=allowed, previous_allowed=allowed, signals_agree=True,
+                    recent_compound_return=0.02 if allowed else -0.02)
     pnl = '9000' if losing else '11000'
     l_exit = '' if missing_fill else pnl
     files = {
@@ -123,7 +126,8 @@ def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, 
     (False, True, False, 179039.40, '明日A/C/E均无开仓计划', ('60%', '10.74万元', '占收盘总资产60%')),
     (True, True, False, 179039.40, '开仓计划：策略A 300324.SZ 旋极信息', ('25%', '3.03万元', '占收盘总资产16.94%')),
     (False, True, False, 41000, '明日A/C/E均无开仓计划', ('60%', '4.00万元', '占收盘总资产22.34%')),
-    (True, False, True, 179039.40, '明日A/C/E均无开仓计划', ('4.36%', '0.78万元', '连亏降仓×0.3', '自身停手')),
+    (True, False, True, 179039.40, '明日A/C/E均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
+    (False, False, True, 179039.40, '明日A/C/E均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
     (False, True, False, 179039.40, '开仓计划：策略A 301313.SZ 凡拓数创', ('与ACE同票', '预计开仓0元')),
     (True, True, False, 179039.40, None, ('25%', '3.03–4.48万元', '取决于ACE资金预留')),
     (False, True, False, 1000, '明日A/C/E均无开仓计划', ('60%', '预估可用预算0元')),
@@ -233,7 +237,8 @@ def _terminal_plan(monkeypatch, leg, *, code="300324.SZ"):
 
 @pytest.mark.parametrize("leg,own,losing,expected", [
     ("A", True, False, ("A、L同日分仓", "目标仓位59.7%", "10.68万元", "占收盘总资产59.64%")),
-    ("A", False, False, ("A、L同日分仓", "目标仓位14.55%", "2.60万元", "自身停手")),
+    ("A", False, False, ("A、L同日分仓", "目标仓位25%", "4.48万元", "自身停手")),
+    ("A", False, True, ("A、L同日分仓", "目标仓位7.5%", "1.34万元", "自身停手", "连亏降仓×0.3")),
     ("A", True, True, ("A、L同日分仓", "目标仓位17.91%", "3.21万元", "连亏降仓×0.3")),
     ("C", True, False, ("目标仓位25%", "3.03万元", "占收盘总资产16.94%")),
     ("E", True, False, ("目标仓位25%", "3.03万元", "占收盘总资产16.94%")),

@@ -99,8 +99,8 @@ def session(tmp_path):
 
 
 @pytest.mark.parametrize("mode,allowed,a_pct,l_pct", [
-    ("FULL", True, .398, .597), ("FULL", False, .398, .60 * .20 / .825),
-    ("REDUCED", True, .20, .60), ("REDUCED", False, .20, .60 * .20 / .825),
+    ("FULL", True, .398, .597), ("FULL", False, .398, .25),
+    ("REDUCED", True, .20, .60), ("REDUCED", False, .20, .25),
 ])
 @pytest.mark.parametrize("mult", [1.0, .3])
 def test_a_resize_l_auction_and_opening_agree(session, mode, allowed, a_pct, l_pct, mult):

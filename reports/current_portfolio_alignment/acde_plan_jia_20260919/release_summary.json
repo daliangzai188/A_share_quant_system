@@ -7,6 +7,15 @@
     "trade_days": 725
   },
   "method_id": "shadow_nav_lag6_below_ma60_blocks_new_entries_v1",
+  "current_ace_gate": {
+    "method_id": "shadow_nav_lag6_ma60_closed3_v2",
+    "confirmation_trades": 3,
+    "history_days": 1858,
+    "executed_trades": 347,
+    "stop_days": 397,
+    "stop_days_in_window": 0,
+    "daily_decisions_sha256": "d1db37b2fb53b496fbafee76bc0bb04afb36f9df8f321a48acf8eef94450fa72"
+  },
   "stop_parameters": {
     "ma_window": 60,
     "lag_trading_days": 6,
@@ -89,6 +98,10 @@
     "stop_enabled": true,
     "stop_ma60_lag6": true,
     "stop_history_start_20190101": true,
+    "legacy_stop_method": true,
+    "ace_m_l_framework": true,
+    "l_self_stop_target_25pct": true,
+    "joint_a_l_targets_and_streak": true,
     "certification_release_id": true,
     "certification_expected_scenario": true,
     "priority_a_c_e": true

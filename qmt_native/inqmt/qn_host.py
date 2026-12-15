@@ -39,6 +39,9 @@ QN_PERSIST_INCLUDE = (
     _hre.compile(r'^runtime/qmt_inner/spool/journal\.sqlite3$'),
     _hre.compile(r'^qn_state/equity_stop/(state\.json|asof_delta_[0-9]{8}\.csv|sentiment_history\.csv)$'),
     _hre.compile(r'^qn_state/equity_stop_ace_m_l/(state\.json|asof_delta_[0-9]{8}\.csv|sentiment_history\.csv|shadow_nav\.csv)$'),
+    # Three-trade confirmation has its own state so pre-upgrade restores
+    # cannot overwrite the verified execution prefix or the matching NAV.
+    _hre.compile(r'^qn_state/equity_stop_ace_m_l_confirm3/(state\.json|asof_delta_[0-9]{8}\.csv|sentiment_history\.csv|shadow_nav\.csv)$'),
     _hre.compile(r'^data/raw/limit_list/[0-9]{8}\.csv$'),
     # accumulated trade records and the day's cached combined plan (09:00 plan, 09:20 orders)
     _hre.compile(r'^reports/execution_tracking/[^/]+\.(csv|json)$'),
