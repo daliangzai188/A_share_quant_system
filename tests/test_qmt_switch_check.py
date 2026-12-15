@@ -223,6 +223,168 @@ class SwitchCheckTests(unittest.TestCase):
         self.assertEqual(code, 4)  # 日志里没有启动行
         self.assertIn("没有找到", buf.getvalue())
 
+    @staticmethod
+    def _factor_first_run(*, normal: bool, before: bool = False) -> list[str]:
+        """新版布局，因子检查和信号审计之间可能有候选推送、计划框和其他线程输出。"""
+        day, start = ("2026-11-25", "15:10") if before else ("2026-11-26", "03:48")
+        t = day + (" 15:12:30" if before else " 03:50:30")
+        lines = run(day, start, "20261125", normal=normal)
+        block = next(i for i, line in enumerate(lines) if "收盘流水线候选产物统计" in line)
+        audit = next(i for i, line in enumerate(lines) if "----- 信号就绪审计：" in line)
+        audit_end = next(i for i, line in enumerate(lines) if "----- 信号就绪审计结束" in line)
+        factors = [log(t, "----- 明日开盘因子就绪检查：signal_date=20261125 next_trade_date=20261126 -----"),
+                   log(t, "  ✅ raw日线: rows=5573 file=20261125.csv"),
+                   log(t, "  ✅ A/C计划或空计划文件已生成"),
+                   log(t, "----- 明日开盘因子就绪检查结束 -----")]
+        broadcast = lines[block + 1:audit]
+        if normal:
+            broadcast += box(t, "20261125", "20261126")
+        if not before:
+            factors.insert(2, log(t, "✅ [账户] 账户心跳"))
+            broadcast.append(log(t, "启动检查完成"))
+        return lines[:block + 1] + factors + broadcast + lines[audit:audit_end + 1] + lines[-2:]
+
+    def _factor_first_check(self, rerun: list[str], first_box: list[str] | None = None) -> qsc.Report:
+        old = self._factor_first_run(normal=True, before=True)
+        new = switch("2026-11-26", "03:47:41") + rerun
+        if first_box is not None:
+            new += first_box
+        new += box("2026-11-26 04:17:44", "20261125", "20261126")
+        return self.check(old, new)
+
+    def test_factor_first_checks_both_sections_without_broadcast_or_heartbeat(self) -> None:
+        for normal in (False, True):
+            with self.subTest(normal=normal):
+                report = self._factor_first_check(self._factor_first_run(normal=normal))
+                text = "\n".join(report.lines)
+                self.assertEqual(report.code, 0, text)
+                self.assertIn("✅ 计划框一致", text)
+                self.assertIn("✅ ⑬停手判定 一致", text)
+
+    def test_factor_first_incomplete_sections_or_missing_success_fail(self) -> None:
+        for normal in (False, True):
+            success = "===== 收盘流水线完成 =====" if normal else "离线数据维护完成："
+            for marker in ("----- 明日开盘因子就绪检查：", "----- 明日开盘因子就绪检查结束",
+                           "----- 信号就绪审计：", "----- 信号就绪审计结束", success):
+                with self.subTest(normal=normal, missing=marker):
+                    lines = self._factor_first_run(normal=normal)
+                    truncated = [line for line in lines if marker not in line]
+                    self.assertEqual(len(truncated), len(lines) - 1)
+                    report = self._factor_first_check(truncated)
+                    self.assertEqual(report.code, 1, "\n".join(report.lines))
+
+    def test_factor_first_waits_for_thread_end_even_if_success_was_logged(self) -> None:
+        lines = self._factor_first_run(normal=False)
+        self.assertIn("收盘/采集流水线线程结束", lines[-1])
+        report = self._factor_first_check(lines[:-1])
+        self.assertEqual(report.code, 3, "\n".join(report.lines))
+
+    def test_factor_first_duplicate_step_index_does_not_count_as_fourteen_steps(self) -> None:
+        # 名称及行数全都相同，唯独序号 13 缺失而 14 重复。
+        lines = self._factor_first_run(normal=False)
+        duplicate = [line.replace("进度：13/14 ", "进度：14/14 ") for line in lines]
+        self.assertNotEqual(lines, duplicate)
+        report = self._factor_first_check(duplicate)
+        self.assertEqual(report.code, 1, "\n".join(report.lines))
+
+    def test_factor_first_changed_factor_or_audit_is_a_difference(self) -> None:
+        for original, changed in (("raw日线: rows=5573", "raw日线: rows=5572"),
+                                  ("当日 44 -> 44", "当日 44 -> 43")):
+            with self.subTest(changed=changed):
+                lines = self._factor_first_run(normal=False)
+                edited = [line.replace(original, changed) for line in lines]
+                self.assertNotEqual(lines, edited)
+                report = self._factor_first_check(edited)
+                self.assertEqual(report.code, 1, "\n".join(report.lines))
+                self.assertIn(changed, "\n".join(report.lines))
+
+    def test_first_box_date_mismatch_cannot_be_hidden_by_later_box(self) -> None:
+        for signal, action in (("20261124", "20261126"), ("20261125", "20261127")):
+            with self.subTest(signal=signal, action=action):
+                wrong = box("2026-11-26 03:52:44", signal, action)
+                report = self._factor_first_check(self._factor_first_run(normal=False), first_box=wrong)
+                self.assertEqual(report.code, 1, "\n".join(report.lines))
+
+
+    def _migration(self, replacements=(), *, reference_updates=None, use_reference=True,
+                   state_after=None, state_recovers=False):
+        held = "A策略 300001.SZ 合成样本 300股（计划20261126平仓）"
+        env = "  环境结论：B已删除。"
+        before = self._factor_first_run(normal=False, before=True)
+        after = self._factor_first_run(normal=False)
+        ts = "2026-11-25 15:12:30"
+        legacy = "影子净值20261118=95.0000，低于其60日均线100.0000，方案甲停手：A/C/E/D今日都不开新仓"
+        reason = "滞后6日净值95.0000低于60日均线100.0000，影子账近三笔已平仓复利-4.50%，两项一致，停手小仓"
+        ref = dict(method_id="shadow_nav_lag6_ma60_closed3_v2", shadow_last_date="20261125",
+                   action_date="20261126", lag_trading_days=6, ma_window=60, lag_date="20261118",
+                   lag_nav=95., lag_ma=100., ma_allowed=False, signals_agree=True, allowed=False,
+                   recent_closed_count=3, recent_exit_dates=["20261116", "20261119", "20261123"],
+                   recent_compound_return=-.045, reason=reason)
+        ref.update(reference_updates or {})
+        for lines, text in ((before, legacy), (after, reason)):
+            lines[:] = [s.replace("影子净值低于60日均线", text) for s in lines]
+            i = next(i for i, s in enumerate(lines) if "信号就绪审计结束" in s)
+            if lines is before:
+                lines[i:i] = [log(ts, env + "D 盘中策略还会在交易时段单独看实时首板/炸板/情绪。"),
+                              log(ts, f"  D策略停止点：已有策略持仓。当前持仓={held}；串行单仓规则优先于其他策略候选判断，不启动新的D盘中监控。")]
+            else:
+                lines.insert(i, log("2026-11-26 03:50:30", env))
+        old_plan = box("2026-11-25 21:00:00", "20261125", "20261126")
+        new_plan = box("2026-11-26 04:18:00", "20261125", "20261126")
+        old_plan[2:3] = [
+            "┃ 当前互斥顺序：①持仓 > ②非D候选/计划(A>C>E) > ③D盘中",
+            "┃ 【0】券商仍有本系统策略仓？",
+            "┃   ├─ 是 → 不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径",
+            "┃   ├─ 是 → 按A>C>E取首个计划执行；D全日不扫描、不记录、不下单",
+            "┃   └─ 否", "┃        ↓",
+            "┃ 【2】D今日能启动吗？（方案甲停手期、M有持仓或开仓计划时不启动）",
+            "┃   ├─ 否 → D全日不扫描、不记录、不下单",
+            "┃   └─ 能 → 09:30起盘中扫描/记录，满足正式条件才允许开仓",
+            "┃        ├─ D已成交 → 写入持仓并回到【0】", "┃        └─ D未成交/未触发 → 空仓",
+        ]
+        new_plan[3:3] = ["┃ 【0】券商仍有ACE策略仓？",
+                         "┃   ├─ 是 → ACE不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径",
+                         "┃   ├─ 是 → 按A>C>E取首个计划执行", "┃   └─ 否 → ACE不开新仓"]
+        old_plan.append("┃ ④ D盘中兜底：不启动｜券商仍有本系统策略仓")
+        for plan in (old_plan, new_plan):
+            plan.append("┃ ★ 不开新仓：券商仍有策略持仓｜" + held)
+        pre = switch("2026-11-25", "12:00:00", release="old") + before + old_plan
+        post = switch("2026-11-26", "03:47:41", release="new") + after + new_plan
+        for a, b in replacements:
+            self.assertTrue(any(a in s for s in post))
+            post = [s.replace(a, b) for s in post]
+        for status in ([state_after] if state_after else []) + (["登录成功"] if state_recovers else []):
+            post.append(head("2026-11-26 04:20:00", "[A_SYSTEM] 04:20:00 trade account status: m_strStatus=" + status))
+        entries = qsc.read_entries([self.write("migration.log", pre + post)])
+        return qsc.check(entries, "new", confirm3_reference=ref if use_reference else None)
+
+    def test_migration_requires_explicit_reference_and_still_checks_trade_status(self):
+        self.assertEqual(self._migration(use_reference=False).code, 1)
+        self.assertEqual(self._migration(state_after="登录失败").code, 1)
+        report = self._migration(state_after="登录失败", state_recovers=True)
+        self.assertEqual(report.code, 0, report.lines)
+        self.assertIn("期间出现交易登录失败", "\n".join(report.lines))
+
+    def test_migration_rejects_wrong_reference_and_unapproved_differences(self):
+        for fields in (dict(action_date="20261127"), dict(recent_compound_return=-.05),
+                       dict(lag_nav=96.), dict(allowed=True), dict(method_id="old"),
+                       dict(recent_exit_dates=["20261131"] * 3), dict(recent_exit_dates=["20261119"] * 3),
+                       dict(recent_exit_dates=["20261032", "20261109", "20261118"])):
+            with self.subTest(fields=fields):
+                self.assertEqual(self._migration(reference_updates=fields).code, 1)
+        for a, b in (("300股", "200股"), ("20261126平仓", "20261127平仓"), ("-4.50%", "-4.51%"),
+                     ("停手小仓", "正常仓位"), ("A>C>E", "E>C>A"), ("候选 0 只", "候选 1 只"),
+                     ("③ E策略：无候选", "③ E策略：有候选"), ("300001.SZ", "300002.SZ"),
+                     ("rows=5573", "rows=5572"), ("当日 44 -> 44", "当日 44 -> 43")):
+            with self.subTest(change=a):
+                self.assertEqual(self._migration([(a, b)]).code, 1)
+
+    def test_missing_night_baseline_box_is_not_a_pass(self):
+        before = run("2026-11-25", "15:10", "20261125", normal=True)
+        after = switch("2026-11-26", "03:47:41") + run("2026-11-26", "03:47", "20261125", normal=False)
+        after += box("2026-11-26 04:17:44", "20261125", "20261127")
+        self.assertEqual(self.check(before, after).code, 4)
+
 
 if __name__ == "__main__":
     unittest.main()

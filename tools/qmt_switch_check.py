@@ -10,11 +10,14 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
   python3 tools/qmt_switch_check.py --watch 60             还没出结果时每 60 秒重读一次，最多等 60 分钟
   python3 tools/qmt_switch_check.py --logs 文件 [文件 …]     指定日志文件（默认 reports/qmt_native/ 下全部）
 
+  python3 tools/qmt_switch_check.py --release 发布号 --confirm3-reference 独立回放判定.json
+     仅用于含 D 的旧版迁移到三笔确认，两版均已持仓、同为停手。默认仍逐字比较。
+
 核对项（全部满足才算通过）：
   1. 新版本以实盘模式启动；交易恢复门禁通过；推送了“✅ 程序与账户已恢复正常”；启动后的日志里没有 Traceback。
   2. 启动后补跑的收盘流水线 14 步全部完成（目标日就是启动后第一次流水线的目标日）。
   3. 和换版前同一目标日最后一次完成的流水线逐项相同：14 步名单、各步结果行（采集、涨停数据、清洗、动态特征、成交概率、
-     增强因子、A/C、M 信号）、⑬停手判定、候选产物统计里从“信号就绪审计”到“明日开盘因子就绪检查结束”的每一行
+     增强因子、A/C、M 信号）、⑬停手判定、信号就绪审计与明日开盘因子检查两个完整段落的每一行
      （市场环境、数据口径、A/C 逐层漏斗、停止点、漏斗统计、明日因子检查）。
   4. 换版前最后一个和补跑完成后第一个“决策优先级流程图/开仓决策链”计划框（信号日、操作日相同）逐行相同；框里有
      A/C/E 每条腿的结论和最终开仓计划。盘中（09:15–15:00）启动的，框会随成交变化，只列出、不比对。
@@ -30,11 +33,14 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import re
 import sys
 import time
 import urllib.parse
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -49,6 +55,7 @@ RUN_STEP_DONE = re.compile(r"^收盘流水线进度：(\d+)/(\d+) (.*) 完成$")
 RUN_THREAD_END = "收盘/采集流水线线程结束"
 RUN_STOPPED = "本次收盘流水线停止"
 BLOCK_START = "收盘流水线候选产物统计"
+FACTOR_START = "----- 明日开盘因子就绪检查："
 BLOCK_END = "明日开盘因子就绪检查结束"
 BOX_START = "决策优先级流程图"
 BOX_DATES = re.compile(r"^┃ 信号日：(\d{8})；操作日：(\d{8})")
@@ -56,7 +63,8 @@ RESULT_LINE = re.compile(
     r"^(采集结果：|涨停数据状态：|清洗结果：|动态特征：|成交概率：|增强因子：|A/C策略状态：|A/C候选分布：|\s*E策略：|"
     r"\s*\[run_strategy_m_signal\.py\] (M 信号 |\{)|\s*\[update_equity_curve_stop\.py\] EQUITY_CURVE_STOP )")
 STOP_DECISION = re.compile(r"EQUITY_CURVE_STOP (\d{8}) .*")
-AUDIT_START = "----- 信号就绪审计"
+AUDIT_START = "----- 信号就绪审计："
+AUDIT_END = "----- 信号就绪审计结束 -----"
 # 只提示、不判失败的行（见文件开头说明）
 ACCOUNT_RELATED = re.compile(r"^\s*E策略：|E信号脚本")
 FEATURE_ROWS = re.compile(r"特征已加载: .*, 行数: \d+$")
@@ -89,16 +97,19 @@ class Run:
     end_time: str = ""
     steps_done: list[str] = field(default_factory=list)
     steps_total: int = 0
+    step_numbers: list[tuple[int, int]] = field(default_factory=list)
     results: list[str] = field(default_factory=list)
     block: list[str] = field(default_factory=list)
     broadcast: list[str] = field(default_factory=list)  # 候选产物统计里审计之前的部分（正常收盘的明日候选播报）
     stopped: bool = False
     thread_ended: bool = False
+    completion_seen: bool = False
+    sections_ok: bool = False
 
     @property
     def complete(self) -> bool:
-        return (not self.stopped and self.steps_total > 0 and len(self.steps_done) == self.steps_total
-                and bool(self.block) and BLOCK_END in self.block[-1])
+        return (not self.stopped and self.thread_ended and self.completion_seen and self.sections_ok
+                and self.step_numbers == [(n, 14) for n in range(1, 15)])
 
     @property
     def stop_decision(self) -> str:
@@ -141,14 +152,44 @@ def log_msg(payload: str) -> tuple[str, str] | None:
     return (m.group(1), m.group(2)) if m else None
 
 
+def _split_sections(run: Run, rows: list[str]) -> None:
+    """保留两个段落的完整内容，统一按审计、因子顺序比较。中间的候选播报另列。"""
+    audit = [j for j, s in enumerate(rows) if s.startswith(AUDIT_START)]
+    audit_end = [j for j, s in enumerate(rows) if s == AUDIT_END]
+    factors = [j for j, s in enumerate(rows) if s.startswith(FACTOR_START)]
+    factor_end = [j for j, s in enumerate(rows) if s == "----- " + BLOCK_END + " -----"]
+    if not (len(audit) == len(audit_end) == len(factor_end) == 1 and len(factors) <= 1):
+        return
+    a, z, end = audit[0], audit_end[0], factor_end[0]
+    if z <= a + 1 or rows[a] != f"{AUDIT_START}{run.target} -----":
+        return
+    # 旧日志先打印审计，紧接着因子明细（可能没有起始标题）。新流程先校验因子再发布计划。
+    if z < end:
+        if factors and factors[0] != z + 1:
+            return
+        f = z + 1
+        run.broadcast = rows[:a]
+    elif end < a and factors:
+        f = factors[0]
+        run.broadcast = rows[:f] + rows[end + 1:a]
+    else:
+        return
+    if end <= f + int(bool(factors)):
+        return
+    if factors and not rows[f].startswith(f"{FACTOR_START}signal_date={run.target} "):
+        return
+    run.block = rows[a:z + 1] + rows[f:end + 1]
+    run.sections_ok = True
+
+
 def find_runs(entries: list[Entry]) -> list[Run]:
     runs: list[Run] = []
     cur: Run | None = None
-    in_block = False
+    rows: list[str] | None = None
     for e in entries:
         if STARTED.match(e.payload) and cur is not None:  # 重启打断了正在跑的流水线
             cur.end_seq, cur.end_time, cur = e.seq, e.qmt_time, None
-            in_block = False
+            rows = None
             continue
         parsed = log_msg(e.payload)
         if not parsed:
@@ -160,14 +201,14 @@ def find_runs(entries: list[Entry]) -> list[Run]:
                 cur.end_seq, cur.end_time = e.seq, ts
             cur = Run(m.group(1), e.seq, ts)
             runs.append(cur)
-            in_block = False
+            rows = None
             continue
         if cur is None:
             continue
         if RUN_THREAD_END in msg:
             cur.thread_ended = True
             cur.end_seq, cur.end_time, cur = e.seq, ts, None
-            in_block = False
+            rows = None
             continue
         if RUN_STOPPED in msg:
             cur.stopped = True
@@ -175,18 +216,21 @@ def find_runs(entries: list[Entry]) -> list[Run]:
         if step:
             cur.steps_done.append(step.group(3))
             cur.steps_total = int(step.group(2))
+            cur.step_numbers.append((int(step.group(1)), cur.steps_total))
         if BLOCK_START in msg:
-            in_block = True
+            if rows is not None or cur.completion_seen:
+                cur.stopped = True
+            rows = []
             continue
-        if in_block:
-            if NOISE.search(msg):
-                continue
-            if not cur.block and AUDIT_START not in msg:
-                cur.broadcast.append(norm(msg))
-                continue
-            cur.block.append(norm(msg))
-            if BLOCK_END in msg:
-                in_block = False
+        if msg == "===== 收盘流水线完成 =====" or msg.startswith(f"离线数据维护完成：{cur.target} "):
+            if rows is not None and len(cur.steps_done) == 14:
+                _split_sections(cur, rows)
+                cur.completion_seen = True
+            rows = None
+            continue
+        if rows is not None:
+            if not NOISE.search(msg):
+                rows.append(norm(msg))
             continue
         if RESULT_LINE.match(msg) and not NOISE.search(msg):
             cur.results.append(norm(msg))
@@ -235,7 +279,73 @@ class Report:
     lines: list[str]
 
 
-def check(entries: list[Entry], release: str | None = None) -> Report:
+def _confirm3_expected(
+    old: Run, results: list[str], audit: list[str], box: Box, ref: dict,
+) -> tuple[str, list[str], list[str], list[str]]:
+    """只用旧日志与换版前的独立回放构造期望值，不从新版实际输出反推预期。"""
+    signal, action = box.dates or ("", "")
+    nav, ma, pnl = ref["lag_nav"], ref["lag_ma"], ref["recent_compound_return"]
+    exits = ref["recent_exit_dates"]
+    for day in [signal, action, ref["lag_date"], *exits]:
+        if not re.fullmatch(r"\d{8}", day):
+            raise ValueError("判定日期格式错误")
+        datetime.strptime(day, "%Y%m%d")  # 同时拒绝不存在的日期。
+    if not (ref["method_id"] == "shadow_nav_lag6_ma60_closed3_v2"
+            and ref["shadow_last_date"] == signal == old.target < action == ref["action_date"]
+            and ref["lag_trading_days"] == 6 and ref["ma_window"] == 60
+            and ref["recent_closed_count"] == len(exits) == 3 and ref["lag_date"] < signal
+            and exits[0] < exits[1] < exits[2] <= signal
+            and all(math.isfinite(v) for v in (nav, ma, pnl)) and 0 < nav < ma and -1 <= pnl <= 0
+            and ref["signals_agree"] is True and ref["ma_allowed"] is False and ref["allowed"] is False):
+        raise ValueError("回放方法、日期、样本或判定不符合本次迁移条件")
+    prefix = f"EQUITY_CURVE_STOP {action} 停手："
+    legacy = (f"{prefix}影子净值{ref['lag_date']}={nav:.4f}，低于其60日均线{ma:.4f}，"
+              "方案甲停手：A/C/E/D今日都不开新仓")
+    reason = (f"滞后6日净值{nav:.4f}低于60日均线{ma:.4f}，影子账近三笔已平仓复利{pnl:+.2%}，"
+              "两项一致，停手小仓")
+    if (old.stop_decision != legacy or ref["reason"] != reason
+            or sum("EQUITY_CURVE_STOP " in s for s in results) != 1):
+        raise ValueError("旧判定、滞后净值、均线或三笔复利与独立回放不符")
+    expected = prefix + reason
+    results = [s.replace(legacy, expected) for s in results]
+
+    # 只转换已有 ACE 持仓、D 未启动的旧版说明。逐字保留候选、路径、持仓与最终计划。
+    plan = box.lines.copy()
+    held_prefix = "┃ ★ 不开新仓：券商仍有策略持仓｜"
+    held, = [line[len(held_prefix):] for line in plan if line.startswith(held_prefix)]
+    if not re.search(r"[ACE]策略 \d{6}\.", held) or "D策略" in held:
+        raise ValueError("没有可比的 ACE 持仓")
+    dormant = f"  D策略停止点：已有策略持仓。当前持仓={held}；串行单仓规则优先于其他策略候选判断，不启动新的D盘中监控。"
+    suffix = "D 盘中策略还会在交易时段单独看实时首板/炸板/情绪。"
+    if audit.count(dormant) != 1 or sum(s.endswith(suffix) for s in audit) != 1:
+        raise ValueError("旧版 D 停止点与持仓或审计不符")
+    audit = [s.removesuffix(suffix) for s in audit if s != dormant]
+    for before, after in (
+        ("┃ 当前互斥顺序：①持仓 > ②非D候选/计划(A>C>E) > ③D盘中", "┃ ACE互斥顺序：①已有持仓 > ②候选/计划(A>C>E)"),
+        ("┃ 【0】券商仍有本系统策略仓？", "┃ 【0】券商仍有ACE策略仓？"),
+        ("┃   ├─ 是 → 不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径",
+         "┃   ├─ 是 → ACE不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径"),
+    ):
+        plan[plan.index(before)] = after
+    retired = [
+        "┃   ├─ 是 → 按A>C>E取首个计划执行；D全日不扫描、不记录、不下单",
+        "┃   └─ 否", "┃        ↓",
+        "┃ 【2】D今日能启动吗？（方案甲停手期、M有持仓或开仓计划时不启动）",
+        "┃   ├─ 否 → D全日不扫描、不记录、不下单",
+        "┃   └─ 能 → 09:30起盘中扫描/记录，满足正式条件才允许开仓",
+        "┃        ├─ D已成交 → 写入持仓并回到【0】",
+        "┃        └─ D未成交/未触发 → 空仓",
+    ]
+    i = plan.index(retired[0])
+    if plan[i:i + len(retired)] != retired:
+        raise ValueError("旧版 D 流程与预期不符")
+    plan[i:i + len(retired)] = ["┃   ├─ 是 → 按A>C>E取首个计划执行", "┃   └─ 否 → ACE不开新仓"]
+    plan.remove("┃ ④ D盘中兜底：不启动｜券商仍有本系统策略仓")
+    return expected, results, audit, plan
+
+
+def check(entries: list[Entry], release: str | None = None, *,
+          confirm3_reference: dict | None = None) -> Report:
     out: list[str] = []
     starts = [(e, STARTED.match(e.payload)) for e in entries if STARTED.match(e.payload)]
     if release:
@@ -274,6 +384,14 @@ def check(entries: list[Entry], release: str | None = None) -> Report:
         out.append("  ❌ 启动后有 %d 处 Traceback（第一处 %s）" % (len(tracebacks), tracebacks[0].qmt_time))
     else:
         out.append("  ✅ 启动后没有 Traceback")
+
+    states = [(e.qmt_time, m.group(1)) for e in after
+              if (m := re.match(r"^\[A_SYSTEM\] \S+ trade account status: m_strStatus=(\S+)", e.payload))]
+    if states and states[-1][1] != "登录成功":
+        out.append("  ❌ 最新交易账户状态：%s %s" % states[-1])
+        fails.append("交易账户未恢复")
+    elif any(state == "登录失败" for _, state in states):
+        out.append("  ⚠️ 期间出现交易登录失败，最近一次登录成功 %s" % states[-1][0])
 
     runs = find_runs(entries)
     new_runs = [r for r in runs if r.start_seq > start.seq and (next_start is None or r.start_seq < next_start.seq)]
@@ -321,8 +439,28 @@ def check(entries: list[Entry], release: str | None = None) -> Report:
     new_res, new_res_acct, _ = split(new.results)
     old_blk, old_blk_acct, old_rows = split(old.block)
     new_blk, new_blk_acct, new_rows = split(new.block)
+    boxes = find_boxes(entries)
+    dates = None
+    old_box = next((b for b in reversed(boxes) if b.seq < start.seq and b.dates and b.dates[0] == target), None)
+    if old_box:
+        dates = old_box.dates
+    new_box = next((b for b in boxes if new.end_seq is not None and b.seq > new.end_seq
+                    and (next_start is None or b.seq < next_start.seq)), None)
+    intraday = "09:15:00" <= start.qmt_time[11:19] < "15:00:00"
+    expected_box = old_box.lines if old_box else []
+    expected_stop = old.stop_decision
+    if confirm3_reference is not None:
+        if not release or not old_rel or old_rel == rel or intraday or not old_box:
+            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框"], pending)
+        try:
+            expected_stop, old_res, old_blk, expected_box = _confirm3_expected(
+                old, old_res, old_blk, old_box, confirm3_reference)
+        except (KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+            return _finish(out, fails + ["三笔确认迁移基准校验失败：%s" % exc], pending)
+        out.append("  按已批准的迁移核对：新增三笔确认、移除未启动的 D，其他结果逐行比较。")
+        out.append("  原判定：" + old.stop_decision)
     for label, a, b in (("14 步名单", old.steps_done, new.steps_done),
-                        ("⑬停手判定", [old.stop_decision], [new.stop_decision]),
+                        ("⑬停手判定", [expected_stop], [new.stop_decision]),
                         ("各步结果行", old_res, new_res),
                         ("候选产物统计（信号就绪审计到明日因子检查）", old_blk, new_blk)):
         if not a or a == [""]:
@@ -349,28 +487,25 @@ def check(entries: list[Entry], release: str | None = None) -> Report:
         notes.append("  ⚠️ 明日候选播报不同：")
         notes.extend("      " + d for d in diff_lines(old.broadcast, new.broadcast)[:20])
 
-    boxes = find_boxes(entries)
-    dates = None
-    old_box = next((b for b in reversed(boxes) if b.seq < start.seq and b.dates and b.dates[0] == target), None)
-    if old_box:
-        dates = old_box.dates
-    new_box = next((b for b in boxes if new.end_seq is not None and b.seq > new.end_seq
-                    and (next_start is None or b.seq < next_start.seq) and b.dates == dates), None) if dates else None
-    intraday = "09:15:00" <= start.qmt_time[11:19] < "15:00:00"
     if old_box is None:
-        out.append("  ⚠️ 换版前没有信号日 %s 的计划框，计划框不比对" % target)
+        if not intraday:
+            out.append("  ❌ 换版前缺信号日 %s 的计划框，无法核实最终计划" % target)
+            if not fails:
+                return Report(4, out + ["结论：没有可比的计划框，无法比对"])
+        else:
+            out.append("  ⚠️ 盘中换版前没有信号日 %s 的计划框，计划框不比对" % target)
     elif new_box is None:
         out.append("  … 补跑后的第一个计划框还没打印（每 30 分钟一次）")
         pending.append("补跑后的计划框")
     elif intraday:
         out.append("  ⚠️ 盘中换版，计划框随成交变化，只列出不比对（换版前 %s / 换版后 %s）" % (old_box.time, new_box.time))
-    elif old_box.lines[1:] == new_box.lines[1:]:
+    elif new_box.dates == dates and expected_box == new_box.lines:
         out.append("  ✅ 计划框一致（信号日 %s，操作日 %s；换版前 %s / 换版后 %s，%d 行）" % (
             dates[0], dates[1], old_box.time[11:], new_box.time[11:], len(new_box.lines)))
     else:
         fails.append("计划框不一致")
         out.append("  ❌ 计划框不一致（换版前 %s / 换版后 %s）：" % (old_box.time, new_box.time))
-        out.extend("      " + d for d in diff_lines(old_box.lines[1:], new_box.lines[1:])[:40])
+        out.extend("      " + d for d in diff_lines(expected_box, new_box.lines)[:40])
 
     out.extend(notes)
     until = new_box.seq if new_box is not None else None
@@ -379,7 +514,10 @@ def check(entries: list[Entry], release: str | None = None) -> Report:
     if errors:
         out.append("启动到补跑后第一个计划框之间的 ERROR 行（%d 行，看一眼是否和换版有关）：" % len(errors))
         out.extend("  %s %s" % (ts[11:], msg[:160]) for ts, msg in errors[:20])
-    return _finish(out, fails, pending)
+    report = _finish(out, fails, pending)
+    if confirm3_reference is not None and report.code == 0:
+        report.lines[-1] = "结论：✅ 通过，三笔确认与独立回放一致，D 已移除，其余核对项一致"
+    return report
 
 
 def _finish(out: list[str], fails: list[str], pending: list[str]) -> Report:
@@ -399,14 +537,25 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--logs", nargs="+", type=Path, help="QMT 日志文件（默认 reports/qmt_native/ 下全部）")
     ap.add_argument("--release", help="核对这个发布号的那次启动（默认最近一次）")
     ap.add_argument("--watch", type=int, default=0, metavar="分钟", help="还没出结果时每 60 秒重读，最多等这么多分钟")
+    ap.add_argument("--confirm3-reference", type=Path, help="含 D 旧版迁移时，提供换版前独立重算的三笔确认判定 JSON")
     args = ap.parse_args(argv)
+    reference = None
+    if args.confirm3_reference:
+        if not args.release:
+            ap.error("--confirm3-reference 必须同时指定 --release")
+        try:
+            reference = json.loads(args.confirm3_reference.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            ap.error("无法读取独立回放判定：%s" % exc)
+        if not isinstance(reference, dict):
+            ap.error("独立回放判定应为 JSON 对象")
     deadline = time.time() + args.watch * 60
     while True:
         paths = args.logs or default_logs(DEFAULT_LOG_DIR)
         if not paths:
             print("没有日志文件：先按切换上线手册附录把 QMT 日志复制到 reports/qmt_native/")
             return 4
-        report = check(read_entries(list(paths)), args.release)
+        report = check(read_entries(list(paths)), args.release, confirm3_reference=reference)
         if report.code != 3 or time.time() >= deadline:
             print("\n".join(report.lines))
             return report.code
