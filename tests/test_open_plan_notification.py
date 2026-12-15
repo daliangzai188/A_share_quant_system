@@ -400,3 +400,101 @@ def test_recovery_does_not_claim_matching_contents_from_legacy_marker(tmp_path, 
     )
     assert "无新开仓" in notify.call_args.args[2]
     assert "已推送的计划一致" not in notify.call_args.args[2]
+
+
+def _notice_for_al(env, *, own=True, streak=1.0, leg="A", m_pct=0.0):
+    from src.portfolio_ace_m import ace_limits
+
+    env.mode = "FULL"
+    env.config.update(portfolio_framework="ace_m_l", strategy_l={"enabled": True})
+    env.config["live_trade"]["cash_buffer_amount"] = 0
+    env.streak = streak
+    env.signal["m_version"] = M_VERSION_RET5
+    env.plan["final_buy"].update(strategy=leg, ts_code="300324.SZ", name="旋极信息")
+    env.l_signal = dict(l_version=L_VERSION, planned_buy_date="20261118", signal_date="20261117",
+                        ts_code="300469.SZ", name="信息发展", status="SIGNAL_READY", l_allowed=own)
+    if m_pct:
+        env.positions = [dict(strategy_leg="M", ts_code="300100.SZ", status="open", buy_date="20261117")]
+    limits = ace_limits(env.mode, 180000, 180000 * m_pct, streak_mult=streak,
+                        al_joint=leg == "A", l_self_allowed=own)
+    env.plan["live_sizing"].update(
+        ace_gate_mode=env.mode, total_asset=180000, available_cash=180000 * (1 - m_pct),
+        ace_market_value=0, m_market_value=180000 * m_pct,
+        target_amount=limits["target_amount"], min_acceptable_amount=limits["min_amount"],
+        hard_cap_amount=limits["hard_amount"], al_joint=leg == "A", l_self_allowed=own,
+    )
+
+
+@pytest.mark.parametrize("own,streak,m_pct,a_rule,a_amount,l_rule,l_amount", [
+    (True, 1, 0, "39.8%", "7.16万（目标39.8%", "59.7%", "10.75万"),
+    (False, 1, 0, "39.8%", "7.16万（目标39.8%", "14.55%", "2.62万"),
+    (True, .3, 0, "11.94%", "2.15万（目标11.94%", "17.91%", "3.22万"),
+    (False, .3, 0, "11.94%", "2.15万（目标11.94%", "4.36%", "0.79万"),
+    (True, 1, .10, "39.8%", "5.36万（目标29.8%", "59.7%", "10.75万"),
+])
+def test_joint_plan_notification_uses_same_reserve_as_execution(notice, own, streak, m_pct,
+                                                                a_rule, a_amount, l_rule, l_amount):
+    _notice_for_al(notice, own=own, streak=streak, m_pct=m_pct)
+    title, body = notice.push("早盘")
+    assert "预计2只" in title and "A 旋极信息＋L 信息发展" in title and "＋M" not in title
+    assert "A规则目标" + a_rule in body and "计划实际开仓" + a_amount in body
+    assert "规则仓位上限为总资产" + l_rule in body and "预估开仓约" + l_amount in body
+    assert "82.5%" not in body and "方案甲正常期25%" not in body
+    assert ("L自身停手" in body) == (not own)
+
+
+@pytest.mark.parametrize("leg", ["C", "E"])
+def test_l_with_c_or_e_keeps_existing_allocation(notice, leg):
+    _notice_for_al(notice, leg=leg)
+    title, body = notice.push("早盘")
+    assert "预计2只" in title and "ACE规则目标82.5%" in body
+    assert "规则仓位上限为总资产25%" in body and "预估开仓约3.06万" in body
+    assert "同日分仓" not in body
+
+
+@pytest.mark.parametrize("issue", ["candidate", "same", "held_l", "held_m", "m_holds_a", "version", "date", "disabled"])
+def test_l_unavailable_or_only_candidate_cannot_trigger_split(notice, issue):
+    _notice_for_al(notice)
+    if issue == "candidate":
+        notice.plan.update(broadcast_candidates={"A": notice.plan.pop("final_buy")}, live_sizing=None)
+    elif issue == "same":
+        notice.l_signal.update(ts_code="300324")
+    elif issue == "m_holds_a":
+        notice.positions = [dict(strategy_leg="M", ts_code="300324", status="open", buy_date="20261117")]
+    elif issue.startswith("held"):
+        notice.positions = [dict(strategy_leg=issue[-1].upper(), ts_code="300469.SZ", status="open",
+                                 buy_date="20261117", planned_exit_date="20261118")]
+    elif issue == "version":
+        notice.l_signal.update(l_version="OLD")
+    elif issue == "date":
+        notice.l_signal.update(planned_buy_date="20261119")
+    elif issue == "disabled":
+        notice.config["strategy_l"]["enabled"] = False
+    title, body = notice.push("早盘")
+    assert "同日分仓" not in body and "目标39.8%" not in body and "59.7%" not in body
+    if issue not in {"candidate", "m_holds_a"}:
+        assert "＋L" not in title
+
+
+def test_l_late_signal_does_not_reuse_stale_a_only_amount(notice):
+    _notice_for_al(notice)
+    notice.plan["live_sizing"].update(al_joint=False, l_self_allowed=False, target_amount=148500)
+    _, body = notice.push("早盘")
+    assert "A规则目标39.8%" in body and "预估开仓约10.75万" in body
+    assert "原定仓预估已失效" in body and "14.85万" not in body and "82.5%" not in body
+
+
+def test_a_sizing_cache_expires_when_l_signal_changes(monkeypatch):
+    sizing = Mock(side_effect=[{"shares": 5000}, {"shares": 2000}, {"shares": 1900}])
+    signal = {}
+    monkeypatch.setattr(reports, "_LIVE_SIZING_CACHE", {})
+    monkeypatch.setattr(reports, "_live_plan_sizing_uncached", sizing)
+    monkeypatch.setattr("src.rolling_signal_store.latest_signal_for_buy_date", lambda *_: dict(signal))
+    args = ({"strategy": "A", "ts_code": "300324.SZ"}, "20261118", "20261117")
+    assert reports._live_plan_sizing(*args)["shares"] == 5000
+    signal.update(ts_code="300469.SZ", l_allowed=True, status="SIGNAL_READY")
+    assert reports._live_plan_sizing(*args)["shares"] == 2000
+    assert reports._live_plan_sizing(*args)["shares"] == 2000
+    signal.update(l_allowed=False)
+    assert reports._live_plan_sizing(*args)["shares"] == 1900
+    assert sizing.call_count == 3

@@ -11,6 +11,7 @@ from src.portfolio_ace_m import (
     GATE_FULL,
     GATE_REDUCED,
     ace_limits,
+    al_joint_plan,
     fund_family,
     l_budget,
     l_target_pct,
@@ -171,7 +172,8 @@ def m_plan_notice(signal, *, action_date, ace_active, plan, positions, config, g
             "（≤开盘+2%），买入后下一个交易日收盘卖出。", str(cands[0].get("name") or cands[0]["ts_code"]))
 
 
-def _l_budget_preview(plan, gate_mode, positions, config, *, target_pct, streak_mult):
+def _l_budget_preview(plan, gate_mode, positions, config, *, target_pct, streak_mult,
+                      al_joint=False, l_self_allowed=False):
     """L 预估金额（2026-11-27，用户要求像 A 一样显示金额）：只用已有的账户定仓快照，先给 ACE 规则目标留够，
     没有可靠快照就返回 None（显示“待执行前定仓”），绝不查券商。"""
     live = (plan or {}).get("live_sizing") or {}
@@ -187,7 +189,8 @@ def _l_budget_preview(plan, gate_mode, positions, config, *, target_pct, streak_
         return None
     ace_value = float(live.get("ace_market_value", 0.0) or 0.0)
     other_value = float(live.get("m_market_value", 0.0) or 0.0)
-    target = (ace_limits(gate_mode, equity, other_value, streak_mult=streak_mult)["target_amount"]
+    target = (ace_limits(gate_mode, equity, other_value, streak_mult=streak_mult,
+                         al_joint=al_joint, l_self_allowed=l_self_allowed)["target_amount"]
               if ace_notice_has_plan(plan, gate_mode) else 0.0)
     bought = sum(float(p.get("shares", 0) or 0) * float(p.get("buy_price", 0) or 0)
                  for p in held_ace if str(p.get("buy_date", "")) == str((plan or {}).get("action_date", "")))
@@ -226,48 +229,80 @@ def _l_holding_line(positions, action_date: str, signal) -> str:
     return f"L：仍有L持仓{what}，{when}；L同一时间最多1只，{_mmdd(action_date)}不开新L{pick}。"
 
 
-def l_plan_notice(signal, *, occasion, action_date, gate_mode, has_l_position, streak_mult, ace_codes,
-                  l_version, window_closed=False, plan=None, positions=(), config=None):
-    """ACE+M+L新框架的L计划摘要（推送用），返回(正文, 首选名称)；只读，不调用交易接口。
+def l_plan_notice(signal, **kwargs):
+    """保留仅需展示文案和首选名称的调用接口。"""
+    return l_plan_details(signal, **kwargs)[:2]
+
+
+def l_plan_details(signal, *, occasion, action_date, gate_mode, has_l_position, streak_mult, ace_codes,
+                   l_version, window_closed=False, plan=None, positions=(), config=None, al_eligible=True):
+    """ACE+M+L新框架的L计划摘要（推送用），返回(正文, 首选名称, L预留比例, 是否A/L双计划)；只读，不调用交易接口。
 
     收盘推送时L计划通常还没算出（龙虎榜约17~18点才出全），晚上L计划算好后由虚拟机另推一条。
     2026-11-27：先看执行日 L 是否仍有持仓（和回测同一逻辑），有就直接写不开新L，不再写“等晚上推送”。
     """
     if has_l_position:
-        return _l_holding_line(positions, action_date, signal), ""
+        return _l_holding_line(positions, action_date, signal), "", 0.0, False
     if not signal:
         if occasion == "收盘":
-            return "L：明日L计划等晚上龙虎榜数据出全后算好单独推送。", ""
-        return "L：没有收到今日L计划，今日L不开仓。", ""
+            return "L：明日L计划等晚上龙虎榜数据出全后算好单独推送。", "", 0.0, False
+        return "L：没有收到今日L计划，今日L不开仓。", "", 0.0, False
     if signal.get("planned_buy_date") and str(signal["planned_buy_date"]) != str(action_date):
-        return "L：计划执行日期不符，不开L。", ""
+        return "L：计划执行日期不符，不开L。", "", 0.0, False
+    if signal.get("signal_date") and (plan or {}).get("signal_date") and (
+            str(signal["signal_date"]) != str(plan["signal_date"])):
+        return "L：信号日与开仓计划不符，不开L。", "", 0.0, False
+    if not isinstance(signal.get("l_allowed", False), bool):
+        return "L：自身停手状态无效，不开L。", "", 0.0, False
+    if not ((config or {}).get("strategy_l") or {}).get("enabled", True):
+        return "L：策略已停用，不开新L。", "", 0.0, False
     if str(signal.get("l_version", "")) != str(l_version):
-        return "L：计划版本不符，不开L。", ""
+        return "L：计划版本不符，不开L。", "", 0.0, False
     if str(signal.get("status", "")) != "SIGNAL_READY" or not signal.get("ts_code"):
-        return "L：龙虎榜没有符合L规则的股票，不开L。", ""
+        return "L：龙虎榜没有符合L规则的股票，不开L。", "", 0.0, False
     if window_closed:
-        return "L：原计划开仓窗口已结束，不新增L持仓。", ""
+        return "L：原计划开仓窗口已结束，不新增L持仓。", "", 0.0, False
     code, name = str(signal["ts_code"]), str(signal.get("name") or signal["ts_code"])
     if is_st_name(name):
-        return f"L：首选{name}({code})名称带ST，不开L（不递补）。", ""
-    if normalize_ts_code(code) in {normalize_ts_code(c) for c in ace_codes}:
-        return f"L：首选{name}({code})与ACE同票，不开L（不递补）。", ""
+        return f"L：首选{name}({code})名称带ST，不开L（不递补）。", "", 0.0, False
+    held = [p for p in positions or () if str(p.get("status", "")).lower() in {"open", "sell_pending"}]
+    ace_buy = (plan or {}).get("final_buy") if ace_notice_has_plan(plan or {}, gate_mode) else None
+    ace_codes = set(ace_codes)
+    if ace_buy:
+        ace_codes.add(ace_buy.get("ts_code"))
+    if normalize_ts_code(code).split(".")[0] in {normalize_ts_code(c).split(".")[0] for c in ace_codes}:
+        return f"L：首选{name}({code})与ACE同票，不开L（不递补）。", "", 0.0, False
+    if any(position_in_family(p, "M") and normalize_ts_code(p.get("ts_code")).split(".")[0]
+           == normalize_ts_code(code).split(".")[0] for p in held):
+        return f"L：首选{name}({code})与M持仓同票，不开L（不递补）。", "", 0.0, False
+    # 按执行日的两份正式计划判断，不使用只读候选或竞价预计成交股数。
+    joint = bool(ace_buy and al_eligible and not is_st_name(ace_buy.get("name")) and not plan.get("execution_expired")
+                 and not (plan.get("live_sizing") or {}).get("blocked_by_existing_position")
+                 and str(plan.get("action_date")) == str(action_date) == str(signal.get("planned_buy_date"))
+                 and (not plan.get("signal_date") or str(plan["signal_date"]) == str(signal.get("signal_date")))
+                 and not any(position_in_family(p, "ACE") and str(p.get("buy_date")) != str(action_date)
+                             for p in held)
+                 and al_joint_plan(ace_leg=ace_buy.get("strategy"), ace_code=ace_buy.get("ts_code"), l_code=code))
     allowed = bool(signal.get("l_allowed", False))
-    pct = l_target_pct(ace_mode=gate_mode, l_self_allowed=allowed, streak_mult=streak_mult)
-    reasons = ["方案甲停手期60%" if gate_mode == GATE_REDUCED else "方案甲正常期25%"]
+    pct = l_target_pct(ace_mode=gate_mode, l_self_allowed=allowed, streak_mult=streak_mult, al_joint=joint)
+    phase = {GATE_REDUCED: "方案甲停手期", GATE_FULL: "方案甲正常期"}.get(gate_mode, "方案甲判定无效")
+    reasons = [phase]
+    if joint and gate_mode == GATE_FULL:
+        reasons.append("A、L同日分仓")
     if not allowed:
-        reasons.append("L自身停手×20/82.5")
+        reasons.append("L自身停手")
     if float(streak_mult) < 1.0:
         reasons.append("连亏降仓×%.1f" % float(streak_mult))
     pct_text = f"{pct * 100:.2f}".rstrip("0").rstrip(".")
     amount = "预估金额待执行前定仓（尚无可用的账户定仓快照）"
-    budget = (_l_budget_preview(plan, gate_mode, list(positions or []), config, target_pct=pct, streak_mult=streak_mult)
+    budget = (_l_budget_preview(plan, gate_mode, held, config, target_pct=pct, streak_mult=streak_mult,
+                                al_joint=joint, l_self_allowed=allowed)
               if config is not None and plan is not None else None)
     if budget is not None:
         if budget["amount"] <= 0:
-            return "L：按现有账户快照扣除ACE预留及现金缓冲后，预估可用预算0元，不开新L。", ""
+            return "L：按现有账户快照扣除ACE预留及现金缓冲后，预估可用预算0元，不开新L。", "", 0.0, joint
         share = f"{budget['amount'] / budget['total_asset'] * 100:.2f}".rstrip("0").rstrip(".")
         amount = f"预估开仓约{budget['amount'] / 10000:.2f}万（占总资产{share}%，执行前重算）"
     return (f"L计划：{name}({code})｜{amount}；规则仓位上限为总资产{pct_text}%（{'，'.join(reasons)}；预算受可用现金、"
             "ACE预留及账户总仓位99.5%约束）。09:20按涨停价-0.01预挂，开盘涨停不买、不递补，余量POV补足"
-            "（≤开盘+2%），买入后下一个交易日收盘卖出。", name)
+            "（≤开盘+2%），买入后下一个交易日收盘卖出。", name, pct, joint)

@@ -16,7 +16,8 @@ M（20cm 强势涨停接力）
 - ACE + M 合计不超过 99.5%；M 不设停手；同一时间最多 1 只；不买 ACE 持有/计划买入的股票。
 
 ACE + M + L 新框架（2026-11-26 用户确认落地，配置 portfolio_framework="ace_m_l" 时生效；默认 "ace_m" 即上面的现行规则）
-- ACE 不变（82.5%，停手期 20%），不超过 99.5% − M − L 当前持仓；
+- A 与 L 同日不同票且均有有效计划，方案甲正常时 A 39.8%、L 59.7%（L 自停时保留 14.55%），先给 L 留额度；
+- 其余 ACE 82.5%，停手期 20%，不超过 99.5% − M − L 当前持仓；
 - L：ACE 停手期 60%，ACE 正常期 25%；L 自身停手时 ×20/82.5；不超过 99.5% − ACE − M；
 - M：只在 ACE 当日无计划且无持仓时开仓，min(82.5%, 99.5% − L 持仓)；ACE 持仓或当日开仓时不开；
 - 同日顺序 ACE → L → M；
@@ -54,7 +55,9 @@ FRAMEWORK_ACE_M = "ace_m"
 FRAMEWORK_ACE_M_L = "ace_m_l"
 FRAMEWORKS = (FRAMEWORK_ACE_M, FRAMEWORK_ACE_M_L)
 L_PCT_WHEN_ACE_HALTED = 0.60          # 方案甲停手期（ACE 只用 20%）L 用 60%
-L_PCT_WHEN_ACE_NORMAL = 0.25          # ACE 正常期 L 最多 25%
+L_PCT_WHEN_ACE_NORMAL = 0.25          # 未触发 A/L 同日分仓的正常期
+AL_A_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.40
+AL_L_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.60
 L_SELF_STOP_SCALE = ACE_REDUCED_TARGET_PCT / ACE_FULL_TARGET_PCT   # L 自身停手时仓位 ×20/82.5（同 ACE 停手比例）
 M_PCT_BESIDE_ACE_L_FRAMEWORK = 0.0    # 新框架：ACE 持仓或当日开仓时 M 不开
 LOSS_STREAK_TRIGGER = 2               # 连亏降仓：最近连续 2 笔已平仓交易都亏损
@@ -142,12 +145,23 @@ def loss_streak_multiplier(closed_returns_oldest_first: Any) -> float:
     return LOSS_STREAK_MULTIPLIER if all(v <= 0 for v in values[-LOSS_STREAK_TRIGGER:]) else 1.0
 
 
-def l_target_pct(*, ace_mode: str, l_self_allowed: bool, streak_mult: float = 1.0) -> float:
+def al_joint_plan(*, ace_leg: str, ace_code: str, l_code: str) -> bool:
+    """只对同日两份可执行计划判定。调用方先排除旧仓、失效信号，不能用是否成交决定分仓。"""
+    a = normalize_leg(ace_code).split(".")[0]
+    l = normalize_leg(l_code).split(".")[0]
+    return (normalize_leg(ace_leg) == "A" and a != l
+            and all(len(code) == 6 and code.isdigit() for code in (a, l)))
+
+
+def l_target_pct(*, ace_mode: str, l_self_allowed: bool, streak_mult: float = 1.0,
+                 al_joint: bool = False) -> float:
     """L 的目标仓位（相对总资产，未扣其它腿占用）：ACE 停手期 60%，ACE 正常期 25%；L 自身停手 ×20/82.5；再乘连亏降仓倍数。
 
     ACE 判定 fail-closed（BLOCKED）时按正常期 25% 处理（和研究一致：只有方案甲明确停手才算停手期）。
     """
 
+    if al_joint and ace_mode == GATE_FULL and l_self_allowed:
+        return AL_L_TARGET_PCT * float(streak_mult)
     scale = 1.0 if l_self_allowed else L_SELF_STOP_SCALE
     if ace_mode == GATE_REDUCED:
         base = L_PCT_WHEN_ACE_HALTED * scale
@@ -198,19 +212,32 @@ def ace_base_target_pct(mode: str) -> float:
 
 
 def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float = 0.0,
-               streak_mult: float = 1.0) -> dict[str, float]:
+               streak_mult: float = 1.0, al_joint: bool = False,
+               l_self_allowed: bool = False) -> dict[str, float]:
     """返回 ACE 本次开仓的目标/硬顶/验收比例（相对总资产）与对应金额。
 
     m_value：M 当前持仓（本系统 M 仓）的市值；ACE 不得挤占 M 已用资金。
     l_value / streak_mult：新框架下 L 当前持仓市值与连亏降仓倍数；现行框架恒为 0 / 1.0（结果与原来逐位相同）。
     """
 
-    base = ace_base_target_pct(mode) * float(streak_mult)
+    # 仅甲正常时改分配。L 自停也不能把空出的额度重新给 A。旧 M 已占用时先留 L。
+    split = al_joint and mode == GATE_FULL
+    base = (AL_A_TARGET_PCT if split else ace_base_target_pct(mode)) * float(streak_mult)
     ta = max(float(total_asset or 0.0), 0.0)
     m_pct = (max(float(m_value or 0.0), 0.0) + max(float(l_value or 0.0), 0.0)) / ta if ta > 0 else 0.0
     room = max(0.0, TOTAL_POSITION_CAP_PCT - m_pct)
+    hard_room = room
+    if al_joint and ta > 0:
+        # 当日 L 已成交部分与预留取大，避免开盘补仓恢复时重复扣款。
+        reserve = l_target_pct(ace_mode=mode, l_self_allowed=l_self_allowed,
+                               streak_mult=streak_mult, al_joint=True)
+        hard_room = max(0.0, TOTAL_POSITION_CAP_PCT - max(0.0, float(m_value or 0.0)) / ta
+                        - max(reserve, float(l_value or 0.0) / ta))
+        if split:
+            room = hard_room
     target_pct = min(base, room)
-    hard_pct = min(base + ACE_HARD_MARGIN_PCT, room) if base > 0 else 0.0
+    # 甲停手时仍先留 A 的 20% 目标，只收紧可能挤占 L 预算的浮动额度。
+    hard_pct = min(base + ACE_HARD_MARGIN_PCT, max(target_pct, hard_room)) if base > 0 else 0.0
     min_pct = target_pct * ACE_MIN_ACCEPT_RATIO
     return {
         "mode_target_pct": base,

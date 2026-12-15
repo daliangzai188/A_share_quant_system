@@ -10,13 +10,15 @@ from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing
-from src.open_plan_notification import ace_notice_has_plan, l_plan_notice
-from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, l_target_pct, position_in_family
+from src.open_plan_notification import ace_notice_has_plan, l_plan_details
+from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, position_in_family
 from src.rolling_signal_store import SIGNAL_READY
 from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, logger
 from src.daemon.state import _position_manual_exit_only, load_positions
-from src.daemon.plans import framework_from_config, has_open_local_position, loss_streak_multiplier_for
-from src.daemon.buy_l import L_POV_END_TIME, L_SIGNAL_RECENT_PATH
+from src.daemon.plans import (
+    L_SIGNAL_RECENT_PATH, _al_split_eligible, framework_from_config, has_open_local_position, loss_streak_multiplier_for,
+)
+from src.daemon.buy_l import L_POV_END_TIME
 
 
 def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) -> tuple[str, str, dict]:
@@ -33,18 +35,18 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         positions = load_positions()
         ace_codes = {str(p.get("ts_code", "")) for p in positions
                      if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, "ACE")}
-        if ace_notice_has_plan(plan, gate_mode):
-            ace_codes.add(str(plan["final_buy"].get("ts_code", "")))
+        buy = plan["final_buy"] if ace_notice_has_plan(plan, gate_mode) else {}
+        eligible = (buy.get("strategy") == "A" and _al_split_eligible(
+            str(action_date), str(buy.get("ts_code", "")), signal, positions))
         now = now_beijing()
-        text, first = l_plan_notice(
+        text, first, reserve, joint = l_plan_details(
             signal, occasion=occasion, action_date=action_date, gate_mode=gate_mode,
             has_l_position=has_open_local_position(L_LEG), streak_mult=streak, ace_codes=ace_codes,
-            l_version=L_VERSION, plan=plan, positions=positions, config=config,
+            l_version=L_VERSION, plan=plan, positions=positions, config=config, al_eligible=eligible,
             window_closed=(str(action_date) < now.strftime("%Y%m%d")
                            or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= L_POV_END_TIME)))
-        reserve = (l_target_pct(ace_mode=gate_mode, l_self_allowed=bool((signal or {}).get("l_allowed", False)),
-                                streak_mult=streak) if first else 0.0)
         return text, first, {"framework": FRAMEWORK_ACE_M_L, "l_reserve_pct": reserve, "streak_mult": streak,
+                             "al_joint": joint, "l_self_allowed": bool((signal or {}).get("l_allowed", False)),
                              "l_codes": [str((signal or {}).get("ts_code", ""))] if first else []}
     except Exception as exc:
         logger().warning("L计划摘要生成失败（不影响交易）：%s", exc)

@@ -27,6 +27,7 @@ from src.market_rules import (
     fixed_open_buy_executable,
     listing_day_number,
     market_segment,
+    normalize_code,
     orderable_buy_quantity,
     price_limit_pct,
 )
@@ -35,13 +36,15 @@ from src.portfolio_ace_m import (  # 仓位只在这一处定义
     ACE_STATIC_LEGS,
     ACE_FULL_TARGET_PCT,
     ACE_REDUCED_TARGET_PCT,
-    L_PCT_WHEN_ACE_HALTED,
-    L_PCT_WHEN_ACE_NORMAL,
-    L_SELF_STOP_SCALE,
+    GATE_FULL,
+    GATE_REDUCED,
     M_PCT_BESIDE_ACE,
     M_PCT_BESIDE_ACE_L_FRAMEWORK,
     M_PCT_WHEN_ACE_IDLE,
     TOTAL_POSITION_CAP_PCT,
+    ace_limits,
+    al_joint_plan,
+    l_target_pct,
     loss_streak_multiplier,
 )
 
@@ -431,6 +434,10 @@ def replay_ace_m_l(
 ) -> tuple[pd.Series, pd.DataFrame]:
     """ACE + M + L 新框架逐日回放（按成本记账），返回（权益序列，逐笔交易）。l_picks：{买入日: 当日L按规则排好序的代码}。"""
 
+    def ticker(code: str) -> str:
+        # 与 al_joint_plan 使用相同的股票标识，避免 920222 和 920222.BJ 被当作两只。
+        return normalize_code(code).partition(".")[0]
+
     def commission(gross: float) -> float:
         return max(minimum_commission, gross * commission_rate)
 
@@ -486,39 +493,46 @@ def replay_ace_m_l(
                            "ts_code": code, "ret": proceeds / cost - 1, "weight": cost / base})
             return True
 
-        ace_today = False
         plans = list(ace_plans.get(day, []) or [])
-        # 只有ACE家族空闲时首选才成为当天可执行计划；未成交也不能由L同票接替。
-        # 旧ACE仓尚未退出时，新信号已被组合状态机阻断，不把它误当成L的回避计划。
-        ace_planned_codes = {str(plans[0].get("ts_code", ""))} if plans and not holds("ACE") else set()
-        if plans:
-            weight = (ACE_FULL_WEIGHT if ace_allowed.get(day, True) else ACE_HALTED_WEIGHT) * mult
-            ace_today = True
-            first = plans[0]
-            if not holds("ACE") and _truthy(first.get("position_opened")):
+        ace_today = bool(plans)
+        first = plans[0] if ace_today and not holds("ACE") else None
+        ace_code = str(first.get("ts_code") or "") if first else ""
+        ace_leg = str(first.get("strategy_leg", "")) if first else ""
+        picks = l_picks.get(day, [])
+        l_code = str(picks[0] or "") if picks and not holds("L") else ""
+        held_codes = {ticker(p["code"]) for p in positions}
+        # 先按开仓前已知的首选与旧仓锁定分仓，再观察两腿是否成交，不用开盘结果回填预算。
+        # ACE 当天首选未成交也不由 L 同票接替。旧 ACE 占仓时，新信号不算当日计划。
+        if ticker(l_code) == ticker(ace_code) or ticker(l_code) in held_codes:
+            l_code = ""
+        if ace_leg == "A" and ticker(ace_code) in held_codes:
+            ace_code = ""
+        joint = al_joint_plan(ace_leg=ace_leg, ace_code=ace_code, l_code=l_code)
+        mode = GATE_FULL if ace_allowed.get(day, True) else GATE_REDUCED
+        l_ok = l_allowed.get(day, True)
+        ace_weight = 0.0
+        if first and ace_code:
+            # 以开仓前账户成本权益为 1，旧仓占比、连亏缩放和 L 预留与实盘共用一份资金规则。
+            ace_weight = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult,
+                                    al_joint=joint, l_self_allowed=l_ok)["target_pct"]
+            if _truthy(first.get("position_opened")):
                 if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
-                    buy("ACE", str(first.get("strategy_leg", "")), str(first["ts_code"]), float(first["entry_price"]),
-                        float(first["stock_return_before_fees"]), str(first["exit_date"]),
-                        min(weight, TOTAL_WEIGHT_CAP - used("M", "L")))
+                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]),
+                        float(first["stock_return_before_fees"]), str(first["exit_date"]), ace_weight)
                 else:
                     until = str(first.get("position_open_until") or "") or last_day
                     positions.append({"family": "ACE", "code": "", "until": until, "cost": 0.0, "proceeds": 0.0})
-        picks = list(l_picks.get(day, []) or [])
-        if not holds("L") and picks:
-            code = str(picks[0])
-            if code not in ({p["code"] for p in positions} | ace_planned_codes):
-                result = replay_outcome_as_of(l_outcome(code, day), day, last_day)
-                if result is not None and not (
-                    isinstance(result, UnsettledReplayOutcome) and result.entry_price is None
-                ):
-                    scale = 1.0 if l_allowed.get(day, True) else L_SELF_STOP_SCALE
-                    if ace_allowed.get(day, True):
-                        target = min(L_PCT_WHEN_ACE_NORMAL, L_PCT_WHEN_ACE_HALTED * scale)
-                    else:
-                        target = L_PCT_WHEN_ACE_HALTED * scale
-                    weight = min(target * mult, TOTAL_WEIGHT_CAP - used("ACE", "M"))
-                    if weight > 0.001:
-                        buy("L", "L", code, *_buy_terms(result), weight)
+        if l_code:
+            result = replay_outcome_as_of(l_outcome(l_code, day), day, last_day)
+            if result is not None and not (
+                isinstance(result, UnsettledReplayOutcome) and result.entry_price is None
+            ):
+                target = l_target_pct(ace_mode=mode, l_self_allowed=l_ok, streak_mult=mult, al_joint=joint)
+                # 双计划的 A 未成交目标仍需留给补仓，不能因 A 暂未成交而转给 L。
+                reserve = max(0.0, ace_weight - used("ACE")) if joint else 0.0
+                weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - reserve)
+                if weight > 0.001:
+                    buy("L", "L", l_code, *_buy_terms(result), weight)
         if not holds("M") and m_candidates.get(day):
             held = {p["code"] for p in positions if p["family"] in ("ACE", "L")}
             if not ace_today and not holds("ACE"):

@@ -33,6 +33,7 @@ from src.daemon.state import (
     load_pending_buys,
 )
 from src.daemon.plans import (
+    _a_allocation,
     _combined_open_action_for_current_mode,
     _d_blocking_buy_actions,
     _select_unique_buy_order_for_action,
@@ -261,41 +262,43 @@ def _premarket_submit_auction_order(
     cash_before = row.get("live_available_cash_snapshot")
     if cash_before is not None:
         cash_before = float(cash_before)
-    with _reserve_ace_auction_for_l(request, cash_before):
+    allocation = _a_allocation(row, today_str)
+    with _reserve_ace_auction_for_l(request, cash_before, allocation):
         result = adapter.place_order(request)
 
-    if result.accepted:
-        # 09:20集合竞价预挂单09:25开始撮合，此处不立即记录持仓，落盘待确认，09:30按实盘成交确认
-        raw_exit_n = row.get("exit_n_days", None)
-        exit_n = int(float(raw_exit_n)) if raw_exit_n is not None and str(raw_exit_n) not in {"", "nan"} else 2
-        pending_order = {
-            "order_id": str(result.order_id or f"premarket-{today_str}-{ts_code}"),
-            "ts_code": ts_code,
-            "name": name_s,
-            "signal_date": signal_date_s,
-            "strategy_leg": str(row.get("strategy_leg", "")),
-            "qty": qty,
-            "ref_price": price,
-            "exit_n": exit_n,
-            "planned_exit_date": str(row.get("planned_exit_date", "")).split(".")[0],
-            "strategy_branch_id": str(row.get("matched_strategy_branch_ids", "")),
-            "condition_profile_ids": str(row.get("matched_condition_profile_ids", "")),
-            "exit_rule": str(row.get("exit_rule", "")),
-            "entry_target_qty": total_target_qty,
-            "entry_target_amount": total_target_amount,
-            "entry_min_acceptable_amount": min_acceptable_amount,
-            "entry_hard_cap_amount": hard_cap_amount,
-            "entry_equity_snapshot": equity_snapshot,
-            "available_cash_snapshot": cash_before,
-        }
-        # 券商受理一笔就原子追加一笔。若落盘失败，统一进程恢复会在
-        # 新进程启动交易线程前按SQLite意图和QMT真实状态接管。
-        _append_pending_buys([pending_order])
-        pending_buys.append(pending_order)
-        logger().info("✅ [盘前买入] %s %s %d股 @%.2f 委托已受理（09:20预挂，待09:30确认成交）",
-                      ts_code, name_s, qty, price)
-    else:
-        logger().error("❌ [盘前买入] %s %s 提交失败：%s", ts_code, name_s, result.message)
+        if result.accepted:
+            # 09:20集合竞价预挂单09:25开始撮合，此处不立即记录持仓，落盘待确认，09:30按实盘成交确认
+            raw_exit_n = row.get("exit_n_days", None)
+            exit_n = int(float(raw_exit_n)) if raw_exit_n is not None and str(raw_exit_n) not in {"", "nan"} else 2
+            pending_order = {
+                "order_id": str(result.order_id or f"premarket-{today_str}-{ts_code}"),
+                "ts_code": ts_code,
+                "name": name_s,
+                "signal_date": signal_date_s,
+                "strategy_leg": str(row.get("strategy_leg", "")),
+                "qty": qty,
+                "ref_price": price,
+                "exit_n": exit_n,
+                "planned_exit_date": str(row.get("planned_exit_date", "")).split(".")[0],
+                "strategy_branch_id": str(row.get("matched_strategy_branch_ids", "")),
+                "condition_profile_ids": str(row.get("matched_condition_profile_ids", "")),
+                "exit_rule": str(row.get("exit_rule", "")),
+                "entry_target_qty": total_target_qty,
+                "entry_target_amount": total_target_amount,
+                "al_allocation": allocation,
+                "entry_min_acceptable_amount": min_acceptable_amount,
+                "entry_hard_cap_amount": hard_cap_amount,
+                "entry_equity_snapshot": equity_snapshot,
+                "available_cash_snapshot": cash_before,
+            }
+            # 券商受理一笔就原子追加一笔。若落盘失败，统一进程恢复会在
+            # 新进程启动交易线程前按SQLite意图和QMT真实状态接管。
+            _append_pending_buys([pending_order])
+            pending_buys.append(pending_order)
+            logger().info("✅ [盘前买入] %s %s %d股 @%.2f 委托已受理（09:20预挂，待09:30确认成交）",
+                          ts_code, name_s, qty, price)
+        else:
+            logger().error("❌ [盘前买入] %s %s 提交失败：%s", ts_code, name_s, result.message)
 
 
 def _premarket_buy_one_order(
@@ -431,6 +434,7 @@ def _premarket_buy_one_order(
                 "exit_rule": str(row.get("exit_rule", "")),
                 "target_amt": total_target_amount, "remain_amt": total_target_amount,
                 "target_actual_amount": total_target_amount,
+                "al_allocation": _a_allocation(row, today_str),
                 "min_acceptable_amount": min_acceptable_amount,
                 "hard_cap_amount": hard_cap_amount,
                 "equity_snapshot": equity_snapshot,
@@ -609,6 +613,7 @@ def job_premarket_buy() -> None:
         ),
         transition_full_cash=False,
         m_market_value=_non_ace_market_value(positions_live),
+        broker_positions=positions_live,
     )
 
     lt_cfg = config.get("live_trade", {})

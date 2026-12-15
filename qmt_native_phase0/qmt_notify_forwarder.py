@@ -448,7 +448,7 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     allowed = plan.get('l_allowed')
     own = '待核实'
     if isinstance(allowed, bool):
-        own = '正常' if allowed else '自身停手（仓位×20/82.5）'
+        own = '正常' if allowed else '自身停手'
     try:
         from qn_l_notice_budget import l_budget_text
 

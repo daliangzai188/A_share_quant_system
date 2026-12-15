@@ -2,12 +2,12 @@
  "combo_drawdown": {
   "as_of": "20261110",
   "peak": "20261016",
-  "value": "-0.068965633015933059"
+  "value": "-0.068965632335322047"
  },
  "combo_relative": {
   "as_of": "20261110",
   "days_behind": 0,
-  "value": "0.21004754823477034"
+  "value": "0.14952115529716048"
  },
  "factor_health": {
   "A": {
@@ -33,9 +33,9 @@
   "replay": "ACE+M+L",
   "streak": 3,
   "streak_from": "20261102",
-  "trades": 717,
+  "trades": 719,
   "window_from": "20261013",
-  "window_return": "-0.11323366431787785",
+  "window_return": "-0.11323366431787696",
   "window_trades": 10,
   "worst_window_return": "-0.58499999999999996"
  },
@@ -57,13 +57,13 @@
   },
   "L": {
    "as_of": "20261106",
-   "trades": 115,
-   "value": "7.79545180372636"
+   "trades": 116,
+   "value": "7.362218402544416"
   },
   "M": {
    "as_of": "20260819",
-   "trades": 10,
-   "value": "-0.18335226415915162"
+   "trades": 11,
+   "value": "-0.20180604330705776"
   }
  },
  "m_recent": {
@@ -72,9 +72,9 @@
   "replay": "ACE+M+L",
   "streak": 0,
   "streak_from": "",
-  "trades": 83,
-  "window_from": "20250923",
-  "window_return": "-0.18335226415915162",
+  "trades": 86,
+  "window_from": "20250930",
+  "window_return": "-0.23456199854993542",
   "window_trades": 10,
   "worst_window_return": "-0.21199999999999999"
  },
@@ -91,13 +91,13 @@
   "worst_window_return": "-0.42199999999999999"
  },
  "replay": {
-  "ace_m_multiple": "2221357.5351018049",
+  "ace_m_multiple": "3845640.3407712355",
   "ace_only_multiple": "17313.435546904602",
   "end": "20261110",
-  "l_trades": 717,
+  "l_trades": 719,
   "m_reference_error_days": 0,
   "m_reference_errors_recent": [],
-  "m_trades": 83,
+  "m_trades": 86,
   "start": "20191202"
  },
  "shadow_drawdown": {

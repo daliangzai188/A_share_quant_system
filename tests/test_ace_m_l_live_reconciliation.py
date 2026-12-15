@@ -253,8 +253,8 @@ def test_replay_obeys_ace_then_l_and_blocks_m_beside_ace():
     equity, trades = _simulate(ace_plans={START: [_ace_plan()]}, l_picks={START: [L_CODE]},
                                m_candidates={START: [OTHER]})
     assert list(zip(trades["leg"], trades["ts_code"])) == [("A", ACE_CODE), ("L", L_CODE)]
-    # 10元、100股整手：ACE 82,500元只能买82,000元；L剩余额度17,500元只能买17,000元。
-    assert trades["weight"].tolist() == pytest.approx([0.82, 0.17])
+    # 10元、100股整手，A 39,800元买39,000元，L 59,700元买59,000元。
+    assert trades["weight"].tolist() == pytest.approx([0.39, 0.59])
     assert equity.tolist() == pytest.approx([100_000.0] * 3)
 
 

@@ -15,12 +15,12 @@ ACCOUNT = 'reports/execution_tracking/account_daily.csv'
 TRADES = 'reports/execution_tracking/trade_completion_summary.csv'
 POSITIONS = 'data/processed/positions.json'
 DATE_LINE = re.compile(r'^┃ 信号日：(\d{8})；操作日：(\d{8})$')
-ACE_BUY = re.compile(r'^┃ ★ 开仓计划：策略[ACE] (\d{6}\.[A-Z]{2}) ')
+ACE_BUY = re.compile(r'^┃ ★ 开仓计划：策略([ACE]) (\d{6}\.[A-Z]{2}) ')
 
 
 def close_ace_plan(path, signal_date, buy_date):
-    """Return the close decision's ACE code, '' for no plan, or None for an unreadable plan."""
-    code = None
+    """识别当日正式计划与分仓版本。旧 QMT 没有本段的分仓标记，仍按原版预留。"""
+    code, split = None, False
     matching = final = False
     try:
         with path.open(encoding='utf-8', errors='replace') as handle:
@@ -30,20 +30,22 @@ def close_ace_plan(path, signal_date, buy_date):
                 if match:
                     matching = match.groups() == (signal_date, buy_date)
                     if matching:
-                        code = None
+                        code, split = None, False
                     final = False
                 elif matching and line.startswith('┃━━━━━━━━━━━━━━ 最终开仓计划 '):
                     final = True
+                elif final and line.startswith('┃ 分仓规则：方案甲正常期，A、L同日异票开仓按L六A四'):
+                    split = True
                 elif final and line.startswith('┃ ★ '):
                     match = ACE_BUY.match(line)
                     if match:
-                        code = match[1]
+                        code, split = match[2], split and match[1] == 'A'
                     elif line.startswith(('┃ ★ 明日A/C/E均无开仓计划', '┃ ★ 不开新仓：')):
                         code = ''
                     matching = final = False
     except OSError:
-        return None
-    return code
+        return None, False
+    return code, bool(code and split)
 
 
 def _streak(files, buy_date, config):
@@ -87,8 +89,12 @@ def _pct(number):
 
 def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     """Show the applicable ratio and, with enough information, the close-based order budget."""
+    from src import portfolio_ace_m as portfolio
     from src.equity_curve_stop import METHOD_ID, load_settings
-    from src.portfolio_ace_m import GATE_FULL, GATE_REDUCED, ace_limits, l_budget, l_target_pct
+    from src.portfolio_ace_m import (
+        FRAMEWORK_ACE_M_L, GATE_FULL, GATE_REDUCED, ace_limits, l_budget, l_target_pct,
+        portfolio_framework,
+    )
 
     buy_date = str(plan['planned_buy_date'])
     saved_at, files = read_committed_snapshot(state_dir / 'live', (DECISION, ACCOUNT, TRADES, POSITIONS))
@@ -116,10 +122,27 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     if not isinstance(own, bool):
         return '预计开仓比例和金额待盘前核定（L自身状态未核实）。'
     streak = _streak(files, buy_date, config)
-    target = l_target_pct(ace_mode=gate, l_self_allowed=own, streak_mult=streak)
+    ace_code, split = close_ace_plan(log_dir / f'XtClient_FormulaOutput_{signal_date}.log', signal_date, buy_date)
+    legs = {p['leg'] for p in held or ()}
+    # 转发程序可能已加载旧资金模块，但刚从磁盘首次加载本文件。旧版只调用原参数。
+    split_args = {}
+    m_codes = {str(p['code']).split('.')[0] for p in held or () if p['leg'] == 'M'}
+    if (split and allowed and portfolio_framework(config) == FRAMEWORK_ACE_M_L
+            and (config.get('strategy_l') or {}).get('enabled', True)
+            and held is not None and not legs.intersection({'A', 'C', 'E', 'D', 'L'})
+            and ace_code.split('.')[0] not in m_codes):
+        joint_plan = getattr(portfolio, 'al_joint_plan', None)
+        if joint_plan is None:
+            return '预计开仓比例和金额待盘前核定（A、L分仓版本未同步）。'
+        if joint_plan(ace_leg='A', ace_code=ace_code, l_code=plan['ts_code']):
+            split_args = {'al_joint': True}
+    target = l_target_pct(ace_mode=gate, l_self_allowed=own, streak_mult=streak, **split_args)
     phase = '方案甲正常期' if allowed else '方案甲停手期'
     shrink = '，连亏降仓×%.1f' % streak if streak < 1 else ''
-    head = f'本次目标仓位{_pct(target)}（{phase}{shrink}）'
+    split_note = '，A、L同日分仓' if split_args else ''
+    head = f'本次目标仓位{_pct(target)}（{phase}{split_note}{shrink}）'
+    if allowed and own and (ace_code is None or (split and held is None)):
+        head = 'A计划或持仓未核实，以下按未分仓估算，以盘前核定为准。' + head
     rows = list(csv.DictReader(io.StringIO(files.get(ACCOUNT, b'').decode('utf-8-sig'))))
     daily = [row for row in rows if row['date'] == signal_date]
     if held is None or len(daily) != 1:
@@ -130,17 +153,17 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     total, cash, ace, m, l_value = (float(row[key]) for key in (
         'total_asset', 'available_cash', 'ace_market_value', 'm_market_value', 'l_market_value'))
     buffer = float(config.get('live_trade', {}).get('cash_buffer_amount', 1000))
-    legs = {p['leg'] for p in held}
     if (total <= 0 or cash > total or not all(math.isfinite(x) and x >= 0 for x in (total, cash, ace, m, l_value, buffer))
             or l_value or bool(m) != ('M' in legs) or bool(ace) != bool(legs & {'A', 'C', 'E', 'D'})):
         return f'{head}。预估开仓金额待盘前核定（收盘账户与持仓需核对）。'
 
-    ace_code = close_ace_plan(log_dir / f'XtClient_FormulaOutput_{signal_date}.log', signal_date, buy_date)
-    if ace_code == plan['ts_code']:
+    if ace_code and ace_code.split('.')[0] == str(plan['ts_code']).split('.')[0]:
         return f'{head}。按收盘计划与ACE同票，预计开仓0元，盘前复核。'
     args = dict(total_asset=total, available_cash=cash, target_pct=target, ace_value=ace, m_value=m,
                 cash_buffer=buffer)
-    reserve = ace_limits(gate, total, m, streak_mult=streak)['target_amount']
+    if split_args:
+        split_args['l_self_allowed'] = own
+    reserve = ace_limits(gate, total, m, streak_mult=streak, **split_args)['target_amount']
     amount = l_budget(**args, ace_unfilled_target=reserve if ace_code else 0.0)['amount']
     if ace_code is None:
         after_reserve = l_budget(**args, ace_unfilled_target=reserve)['amount']

@@ -138,9 +138,10 @@ def test_close_budget_notice(monkeypatch, tmp_path, allowed, own, losing, cash, 
 
 def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=False, cash=179039.40,
                     ace_line=None, decision_date='20261127', account_date='20261127', corrupt=False,
-                    require_producer=False, missing_fill=False):
+                    require_producer=False, missing_fill=False, terminal_log=None):
     (tmp_path / 'config').mkdir()
-    config = {'equity_curve_stop': {'enabled': True, 'require_producer_identity': require_producer}}
+    config = {'portfolio_framework': 'ace_m_l',
+              'equity_curve_stop': {'enabled': True, 'require_producer_identity': require_producer}}
     (tmp_path / 'config/config.json').write_text(json.dumps(config), encoding='utf-8')
     _write_budget_snapshot(tmp_path, allowed=allowed, decision_date=decision_date,
                            account_date=account_date, cash=cash, losing=losing, missing_fill=missing_fill)
@@ -153,6 +154,8 @@ def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=Fal
             '┃ ★ 开仓计划：策略A 301313.SZ 凡拓数创\n'
             '┃ 信号日：20261127；操作日：20261130\n┃━━━━━━━━━━━━━━ 最终开仓计划 ━━━━━━━━━━━━━━\n'
             f'┃ ★ {ace_line}\n', encoding='utf-8')
+    if terminal_log is not None:
+        (tmp_path / 'XtClient_FormulaOutput_20261127.log').write_text(terminal_log, encoding='utf-8')
     monkeypatch.setattr(F, 'ROOT', tmp_path)
     monkeypatch.setattr(F, 'STATE_DIR', tmp_path / 'state')
     monkeypatch.setattr(F, 'LOG_MIRROR_DIR', tmp_path)
@@ -210,3 +213,68 @@ def test_replay_does_not_buy_new_l_on_the_old_ones_exit_day():
     l_trades = trades[trades["family"] == "L"]
     assert list(zip(l_trades["action_date"], l_trades["ts_code"])) == [("20261127", "300469.SZ"),
                                                                         ("20261201", "300100.SZ")]   # 11-30 没有 L 买入
+
+
+def _terminal_plan(monkeypatch, leg, *, code="300324.SZ"):
+    from unittest.mock import Mock
+    from src.daemon import reports
+
+    logger = Mock()
+    monkeypatch.setattr(reports, "logger", lambda: logger)
+    buy = dict(strategy=leg, ts_code=code, name="旋极信息", shares=1000)
+    live = dict(shares=1000, order_price=10, total_asset=179039.4, available_cash=179039.4,
+                target_amount=147707.5, min_acceptable_amount=143231.52, hard_cap_amount=152183.49)
+    reports._log_decision_chain_lines(
+        "20261127", False, False, buy, buy, "", "20261130", "", False,
+        {k: "" for k in "ACE"}, "", "", buy, leg, "明日", live,
+    )
+    return logger.info.call_args.args[0]
+
+
+@pytest.mark.parametrize("leg,own,losing,expected", [
+    ("A", True, False, ("A、L同日分仓", "目标仓位59.7%", "10.68万元", "占收盘总资产59.64%")),
+    ("A", False, False, ("A、L同日分仓", "目标仓位14.55%", "2.60万元", "自身停手")),
+    ("A", True, True, ("A、L同日分仓", "目标仓位17.91%", "3.21万元", "连亏降仓×0.3")),
+    ("C", True, False, ("目标仓位25%", "3.03万元", "占收盘总资产16.94%")),
+    ("E", True, False, ("目标仓位25%", "3.03万元", "占收盘总资产16.94%")),
+])
+def test_evening_uses_current_qmt_terminal_allocation(monkeypatch, tmp_path, leg, own, losing, expected):
+    """真实终端计划交给外部转发，现金缓冲会略微压低相对总资产的比例。"""
+    _, body = _budget_message(monkeypatch, tmp_path, own=own, losing=losing,
+                              terminal_log=_terminal_plan(monkeypatch, leg))
+    for text in expected:
+        assert text in body
+
+
+def test_evening_marker_cannot_leak_between_plans_or_same_stock(monkeypatch, tmp_path):
+    line = _terminal_plan(monkeypatch, "A")
+    # 旧程序重新生成同日计划，以最后一次完整计划为准。
+    old = "\n".join(x for x in line.splitlines() if "分仓规则" not in x)
+    _, body = _budget_message(monkeypatch, tmp_path, terminal_log=line + "\n" + old)
+    assert "目标仓位25%" in body and "3.03万元" in body and "59.7%" not in body
+    (tmp_path / "same").mkdir()
+    _, same = _budget_message(monkeypatch, tmp_path / "same", terminal_log=_terminal_plan(
+        monkeypatch, "A", code=PLAN["ts_code"]))
+    assert "预计开仓0元" in same and "59.7%" not in same
+
+
+def test_evening_new_budget_on_already_loaded_old_portfolio_module(monkeypatch, tmp_path):
+    # 外部程序未重启时已经导入旧资金模块，连新关键字参数也不能传。
+    old_target, old_limits = PM.l_target_pct, PM.ace_limits
+    monkeypatch.delattr(PM, "al_joint_plan")
+    monkeypatch.setattr(PM, "l_target_pct", lambda *, ace_mode, l_self_allowed, streak_mult:
+                        old_target(ace_mode=ace_mode, l_self_allowed=l_self_allowed, streak_mult=streak_mult))
+    monkeypatch.setattr(PM, "ace_limits", lambda gate, total, m, *, streak_mult:
+                        old_limits(gate, total, m, streak_mult=streak_mult))
+    _, old = _budget_message(monkeypatch, tmp_path, ace_line="开仓计划：策略A 300324.SZ 旋极信息")
+    assert "目标仓位25%" in old and "3.03万元" in old
+    (tmp_path / "new").mkdir()
+    _, new = _budget_message(monkeypatch, tmp_path / "new", terminal_log=_terminal_plan(monkeypatch, "A"))
+    assert "分仓版本未同步" in new and "万元" not in new
+
+
+def test_evening_cannot_split_when_m_holds_a_stock(monkeypatch, tmp_path):
+    monkeypatch.setattr(F, "open_positions_at_close", lambda _: [
+        {"leg": "M", "code": "300324", "name": "旋极信息", "exit": "20261130"}])
+    _, body = _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "A"))
+    assert "59.7%" not in body and "目标仓位25%" in body
