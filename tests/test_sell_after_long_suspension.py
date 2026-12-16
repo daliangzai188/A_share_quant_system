@@ -191,7 +191,8 @@ def test_unsettled_l_holds_slot_and_avoids_same_stock_in_m():
     _equity, trades = replay_ace_m_l(
         days, {}, {}, {days[0]: [CODE, "300002.SZ"]}, m_outcome,
         {days[0]: [CODE], days[1]: ["300003.SZ"]},
-        lambda code, day: UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0), {})
+        # 首日 L 自停按 25% 占用，不触发正常期 M+L 联开限额。
+        lambda code, day: UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0), {days[0]: False})
     assert asked == ["300002.SZ"]
     assert list(trades["family"]) == ["M"]
     assert 0.74 < trades.iloc[0]["weight"] < 0.75                 # L 25% 真正占用总仓位。

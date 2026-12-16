@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import math
 from collections import OrderedDict
+from functools import lru_cache
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -33,6 +34,7 @@ from src.market_rules import (
 )
 from src.trading_fees import stamp_tax_rate_for_date
 from src.portfolio_ace_m import (  # 仓位只在这一处定义
+    CL_LEGS,
     ACE_STATIC_LEGS,
     ACE_FULL_TARGET_PCT,
     ACE_REDUCED_TARGET_PCT,
@@ -44,6 +46,13 @@ from src.portfolio_ace_m import (  # 仓位只在这一处定义
     TOTAL_POSITION_CAP_PCT,
     ace_limits,
     al_joint_plan,
+    CL_HISTORY,
+    CL_REFERENCE_VERSION,
+    ML_M_TARGET_PCT,
+    cl_joint_plan,
+    cl_preference,
+    cl_preference_from_plan,
+    ml_joint_plan,
     l_target_pct,
     loss_streak_multiplier,
 )
@@ -428,6 +437,19 @@ def make_l_outcome(prices: "RawPrices", days: Sequence[str], *, name_on: Callabl
     return outcome
 
 
+def cl_reference_payload(book: Mapping[str, list[dict[str, Any]]], signal_date: str,
+                         planned_buy_date: str) -> dict[str, Any]:
+    """从冻结的旧组合账本取截至信号日已结算的两组样本，按原始精度传递净收益率。"""
+    ref = {"version": CL_REFERENCE_VERSION, "signal_date": signal_date, "planned_buy_date": planned_buy_date}
+    for leg in CL_LEGS:
+        closed = [r for r in book[leg] if r["exit_date"] <= signal_date]
+        ref[leg + "_count"] = len(closed)
+        ref[leg] = closed[-CL_HISTORY:]
+    ref["preference"] = cl_preference(*([r["ret"] for r in ref[k]] for k in CL_LEGS))
+    cl_preference_from_plan(dict(ref, cl_reference=ref), signal_date, planned_buy_date)
+    return ref
+
+
 def replay_ace_m_l(
     days: Sequence[str],
     ace_plans: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -438,6 +460,7 @@ def replay_ace_m_l(
     l_outcome: Callable[[str, str], Any],
     l_allowed: Mapping[str, bool],
     *,
+    reference_out: dict | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -446,6 +469,39 @@ def replay_ace_m_l(
 ) -> tuple[pd.Series, pd.DataFrame]:
     """ACE + M + L 新框架逐日回放（按成本记账），返回（权益序列，逐笔交易）。l_picks：{买入日: 当日L按规则排好序的代码}。"""
 
+    # 先按原分仓回放。两遍共用行情与成交判断，第二遍只读第一遍严格早于开仓日的已结算记录。
+    args = (days, ace_plans, ace_allowed, m_candidates, lru_cache(None)(m_outcome),
+            l_picks, lru_cache(None)(l_outcome), l_allowed)
+    fees = dict(cash0=cash0, commission_rate=commission_rate, minimum_commission=minimum_commission,
+                transfer_rate=transfer_rate, stamp_schedule=stamp_schedule)
+    _, prior = _replay_ace_m_l(*args, book=None, **fees)
+    book = {"C": [], "L": []}
+    for row in prior.itertuples(index=False):
+        if row.leg in book:
+            book[row.leg].append(dict(action_date=row.action_date, exit_date=row.exit_date, ret=float(row.ret)))
+    result = _replay_ace_m_l(*args, book=book, **fees)
+    if reference_out is not None:
+        reference_out.update(book)
+    return result
+
+
+def _replay_ace_m_l(
+    days: Sequence[str],
+    ace_plans: Mapping[str, Sequence[Mapping[str, Any]]],
+    ace_allowed: Mapping[str, bool],
+    m_candidates: Mapping[str, Sequence[str]],
+    m_outcome: Callable[[str, str], Any],
+    l_picks: Mapping[str, Sequence[str]],
+    l_outcome: Callable[[str, str], Any],
+    l_allowed: Mapping[str, bool],
+    *,
+    book: dict | None,
+    cash0: float = 500000.0,
+    commission_rate: float = 0.0003,
+    minimum_commission: float = 5.0,
+    transfer_rate: float = 0.00001,
+    stamp_schedule: Sequence[Mapping[str, Any]] | None = None,
+) -> tuple[pd.Series, pd.DataFrame]:
     def ticker(code: str) -> str:
         # 与 al_joint_plan 使用相同的股票标识，避免 920222 和 920222.BJ 被当作两只。
         return normalize_code(code).partition(".")[0]
@@ -517,20 +573,32 @@ def replay_ace_m_l(
         # ACE 当天首选未成交也不由 L 同票接替。旧 ACE 占仓时，新信号不算当日计划。
         if ticker(l_code) == ticker(ace_code) or ticker(l_code) in held_codes:
             l_code = ""
-        if ace_leg == "A" and ticker(ace_code) in held_codes:
+        if ticker(ace_code) in held_codes:
             ace_code = ""
         joint = al_joint_plan(ace_leg=ace_leg, ace_code=ace_code, l_code=l_code)
         mode = GATE_FULL if ace_allowed.get(day, True) else GATE_REDUCED
-        l_ok = l_allowed.get(day, True)
+        l_ok = bool(l_allowed.get(day, True))
+        preference = ""
+        if (book is not None and not positions and mode == GATE_FULL and l_ok
+                and cl_joint_plan(ace_leg=ace_leg, ace_code=ace_code, l_code=l_code)):
+            preference = cl_preference(*([r["ret"] for r in book[k] if r["exit_date"] < day][-CL_HISTORY:]
+                                         for k in CL_LEGS))
+        # 两组候选均已由同一交易日历映射至行动日。先锁定计划，再取开盘结果。
+        ml = book is not None and not ace_today and ml_joint_plan(
+            ace_mode=mode, l_self_allowed=l_ok, m_signal_date=day, l_signal_date=day,
+            l_code=l_code, m_codes=m_candidates.get(day, ()), has_old_position=bool(positions))
+        target = l_target_pct(ace_mode=mode, l_self_allowed=l_ok, streak_mult=mult,
+                              al_joint=joint, cl_preference=preference) if l_code else 0.0
         ace_weight = 0.0
         if first and ace_code:
             # 以开仓前账户成本权益为 1，旧仓占比、连亏缩放和 L 预留与实盘共用一份资金规则。
             ace_weight = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult,
-                                    al_joint=joint, l_self_allowed=l_ok)["target_pct"]
+                                    al_joint=joint, l_self_allowed=l_ok, cl_preference=preference)["target_pct"]
             if _truthy(first.get("position_opened")):
                 if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
-                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]),
-                        float(first["stock_return_before_fees"]), str(first["exit_date"]), ace_weight)
+                    exit_day = str(first["exit_date"])
+                    net = float(first["stock_return_before_fees"]) if exit_day <= last_day else None
+                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]), net, exit_day, ace_weight)
                 else:
                     until = str(first.get("position_open_until") or "") or last_day
                     positions.append({"family": "ACE", "code": "", "until": until, "cost": 0.0, "proceeds": 0.0})
@@ -539,22 +607,24 @@ def replay_ace_m_l(
             if result is not None and not (
                 isinstance(result, UnsettledReplayOutcome) and result.entry_price is None
             ):
-                target = l_target_pct(ace_mode=mode, l_self_allowed=l_ok, streak_mult=mult, al_joint=joint)
-                # 双计划的 A 未成交目标仍需留给补仓，不能因 A 暂未成交而转给 L。
-                reserve = max(0.0, ace_weight - used("ACE")) if joint else 0.0
+                # 预留当日 ACE 计划未成交部分。旧仓已在 used 内扣除，不得再扣一次。
+                reserve = max(0.0, ace_weight - used("ACE"))
                 weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - reserve)
                 if weight > 0.001:
                     buy("L", "L", l_code, *_buy_terms(result), weight)
         if not holds("M") and m_candidates.get(day):
-            held = {p["code"] for p in positions if p["family"] in ("ACE", "L")}
+            held = {ticker(p["code"]) for p in positions if p["family"] in ("ACE", "L")}
+            if l_code:
+                held.add(ticker(l_code))
             if not ace_today and not holds("ACE"):
-                weight = min(M_IDLE_WEIGHT, TOTAL_WEIGHT_CAP - used("L"))
+                weight = min(ML_M_TARGET_PCT if ml else M_IDLE_WEIGHT,
+                             TOTAL_WEIGHT_CAP - max(target, used("L")))
             else:
                 weight = min(M_PCT_BESIDE_ACE_L_FRAMEWORK, TOTAL_WEIGHT_CAP - used("ACE", "L"))
             weight *= mult
             if weight > 0.001:
                 for code in m_candidates[day]:
-                    if code in held:
+                    if ticker(code) in held:
                         continue
                     outcome = replay_outcome_as_of(m_outcome(code, day), day, last_day)
                     if outcome is None:

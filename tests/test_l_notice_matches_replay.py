@@ -142,7 +142,8 @@ def test_close_budget_notice(monkeypatch, tmp_path, allowed, own, losing, cash, 
 
 def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=False, cash=179039.40,
                     ace_line=None, decision_date='20261127', account_date='20261127', corrupt=False,
-                    require_producer=False, missing_fill=False, terminal_log=None, ace_value=0, held_rows=()):
+                    require_producer=False, missing_fill=False, terminal_log=None, ace_value=0, held_rows=(),
+                    cl_reference=None):
     (tmp_path / 'config').mkdir()
     config = {'portfolio_framework': 'ace_m_l',
               'equity_curve_stop': {'enabled': True, 'require_producer_identity': require_producer}}
@@ -165,7 +166,10 @@ def _budget_message(monkeypatch, tmp_path, *, allowed=True, own=True, losing=Fal
     monkeypatch.setattr(F, 'STATE_DIR', tmp_path / 'state')
     monkeypatch.setattr(F, 'LOG_MIRROR_DIR', tmp_path)
     monkeypatch.setattr(F, 'log', lambda _message: None)
-    return _forwarder_message(monkeypatch, tmp_path, [C_DONE, *held_rows], plan=dict(PLAN, l_allowed=own))
+    plan = dict(PLAN, l_allowed=own, l_version=SL.L_VERSION)
+    if cl_reference is not None:
+        plan["cl_reference"] = cl_reference
+    return _forwarder_message(monkeypatch, tmp_path, [C_DONE, *held_rows], plan=plan)
 
 
 @pytest.mark.parametrize("ace_line", ["开仓计划：策略E 002652.SZ 扬子新材", None])
@@ -264,7 +268,8 @@ def _terminal_plan(monkeypatch, leg, *, code="300324.SZ"):
 def test_evening_uses_current_qmt_terminal_allocation(monkeypatch, tmp_path, leg, own, losing, expected):
     """真实终端计划交给外部转发，现金缓冲会略微压低相对总资产的比例。"""
     _, body = _budget_message(monkeypatch, tmp_path, own=own, losing=losing,
-                              terminal_log=_terminal_plan(monkeypatch, leg))
+                              terminal_log=_terminal_plan(monkeypatch, leg),
+                              cl_reference=_cl_reference("") if leg == "C" else None)
     for text in expected:
         assert text in body
 
@@ -301,3 +306,130 @@ def test_evening_cannot_split_when_m_holds_a_stock(monkeypatch, tmp_path):
         {"leg": "M", "code": "300324", "name": "旋极信息", "exit": "20261130"}])
     _, body = _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "A"))
     assert "59.7%" not in body and "目标仓位25%" in body
+
+
+def _cl_reference(preference):
+    ref = dict(version=PM.CL_REFERENCE_VERSION, signal_date="20261127", planned_buy_date="20261130",
+               preference=preference, C_count=3, L_count=3)
+    for leg in ("C", "L"):
+        ref[leg] = [dict(action_date=f"202611{d}", exit_date=f"202611{d + 1}",
+                         ret=.02 if leg == preference else -.02) for d in (11, 16, 18)]
+    return ref
+
+
+@pytest.mark.parametrize("side,losing,rule,amount", [
+    ("L", False, "59.7%", "10.68万元"), ("C", False, "39.8%", "7.12万元"),
+    ("C", True, "11.94%", "2.14万元"),
+])
+def test_evening_c_l_split_matches_current_terminal(monkeypatch, tmp_path, side, losing, rule, amount):
+    _, body = _budget_message(monkeypatch, tmp_path, losing=losing,
+                              terminal_log=_terminal_plan(monkeypatch, "C"), cl_reference=_cl_reference(side))
+    assert "C、L同日分仓" in body and "目标仓位" + rule in body
+    assert "预估开仓约" + amount in body
+
+
+@pytest.mark.parametrize("issue", ["missing", "old", "damaged"])
+def test_evening_c_l_unverified_has_no_amount(monkeypatch, tmp_path, issue):
+    ref = _cl_reference("L")
+    if issue == "missing":
+        ref = None
+    elif issue == "old":
+        ref["signal_date"] = "20261126"
+    else:
+        ref["preference"] = "C"
+    title, body = _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "C"),
+                                  cl_reference=ref)
+    assert "待核验" in title and "C、L分仓待核验" in body
+    assert "万元" not in body and "%" not in body and "09:20" not in body
+
+
+def test_evening_c_l_old_terminal_marker_keeps_old_budget(monkeypatch, tmp_path):
+    _, body = _budget_message(monkeypatch, tmp_path, ace_line="开仓计划：策略C 300324.SZ 旋极信息",
+                              cl_reference=_cl_reference("L"))
+    assert "目标仓位25%" in body and "3.03万元" in body and "同日分仓" not in body
+
+
+@pytest.mark.parametrize("late", ["C", "L", "tie", "after_cutoff", "old_terminal", "correction"])
+def test_late_cl_reference_updates_only_pending_changed_budget(monkeypatch, tmp_path, late):
+    import datetime as dt
+
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    code = "C" if late == "C" else "L"
+    title, body = _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "C"))
+    F.remember_cl_notice("20261127", title, body)
+    if late == "old_terminal":
+        (tmp_path / "XtClient_FormulaOutput_20261127.log").write_text("", encoding="utf-8")
+    if late == "correction":
+        monkeypatch.setattr(F, "l_reconciliation_result",
+                            lambda _: {"status": "MISMATCH", "changed_candidates": True})
+    plan = dict(PLAN, l_version=SL.L_VERSION, cl_reference=_cl_reference("" if late == "tie" else code))
+    F.L_PLAN_PATH.write_text(json.dumps({"signals": [plan]}), encoding="utf-8")
+    pushed = []
+
+    def push(title, body, alert):
+        pushed.append((title, body, alert))
+        return True
+
+    now = dt.datetime(2026, 11, 30, 8, 50 if late == "after_cutoff" else 20)
+    for _ in range(2):  # 转发器重启后不重复补发
+        F.maybe_push_cl_update("20261127", plan, now, {}, push)
+    if late not in ("C", "L"):
+        assert not pushed
+    else:
+        assert len(pushed) == 1 and "L计划更新" in pushed[0][0] and not pushed[0][2]
+        assert ("39.8%" if late == "C" else "59.7%") in pushed[0][1]
+
+
+def test_late_cl_update_waits_for_retry_after_failed_push(monkeypatch, tmp_path):
+    import datetime as dt
+
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    title, body = _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "C"))
+    F.remember_cl_notice("20261127", title, body)
+    plan = dict(PLAN, l_version=SL.L_VERSION, cl_reference=_cl_reference("C"))
+    F.L_PLAN_PATH.write_text(json.dumps({"signals": [plan]}), encoding="utf-8")
+    now, runner, calls = dt.datetime(2026, 11, 27, 19), {}, []
+
+    def push(*args):
+        calls.append(args)
+        return len(calls) == 2
+
+    F.maybe_push_cl_update("20261127", plan, now, runner, push)
+    F.maybe_push_cl_update("20261127", plan, now, runner, push)
+    assert len(calls) == 1
+    key, tried = runner["cl_notice_last"]
+    runner["cl_notice_last"] = (key, tried - F.L_PUSH_RETRY_SECONDS - 1)
+    F.maybe_push_cl_update("20261127", plan, now, runner, push)
+    F.maybe_push_cl_update("20261127", plan, now, {}, push)
+    assert len(calls) == 2
+
+
+def test_forwarder_publishes_cl_budget_only_once_after_late_attachment(monkeypatch, tmp_path):
+    import datetime as dt
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    monkeypatch.setattr(F, "l_framework_on", lambda: True)
+    monkeypatch.setattr(F, "L_SIGNAL", PATH)
+    _budget_message(monkeypatch, tmp_path, terminal_log=_terminal_plan(monkeypatch, "C"))
+    plan = dict(PLAN, l_version=SL.L_VERSION, lhb_source="tushare")
+    F.L_PLAN_PATH.write_text(json.dumps({"signals": [plan]}), encoding="utf-8")
+    now = dt.datetime(2026, 11, 27, 18, 0)
+    notices = []
+
+    def push(title, body, alert):
+        notices.append((title, body))
+        return True
+
+    def poll(runner):
+        F.maybe_run_l_signal("live", runner, now=now, days=["20261127", "20261130"],
+                             popen=lambda *a, **kw: pytest.fail("不应重复生成计划"), push=push)
+
+    done = SimpleNamespace(poll=lambda: 0, returncode=0)
+    poll(dict(l_proc=done, l_proc_kind="signal", l_proc_date="20261127"))
+    assert len(notices) == 1 and "待核验" in notices[0][0]
+    plan["cl_reference"] = _cl_reference("L")
+    F.L_PLAN_PATH.write_text(json.dumps({"signals": [plan]}), encoding="utf-8")
+    poll(dict(l_proc=done, l_proc_kind="cl_reference", l_proc_date="20261127"))
+    poll({})
+    assert len(notices) == 2 and "L计划更新" in notices[1][0] and "59.7%" in notices[1][1]

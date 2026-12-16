@@ -640,12 +640,15 @@ def run_strategy_warnings(
     ma_window: int,
     lag: int,
     project_root: Path | str | None = None,
+    cl_reference_out: dict | None = None,
 ) -> tuple[list[ReviewTrigger], dict[str, Any]]:
     """ACE+M（新框架ACE+M+L）按现行规则和仓位回放、只用ACE回放、各腿单独，算出指标并判出中级/终极警告。
 
     project_root：新框架读L历史首选缓存和名称变更记录用，缺省按raw_dir的上两级目录。
     """
 
+    if cl_reference_out is not None:
+        cl_reference_out.clear()
     settings = load_warning_settings(config)
     if not settings.enabled:
         return [], {}
@@ -684,8 +687,9 @@ def run_strategy_warnings(
 
         root = Path(project_root) if project_root is not None else Path(raw_dir).resolve().parent.parent
         l_picks, l_outcome, l_allowed = _l_replay_inputs(root, Path(raw_dir), open_days, str(today))
+        book = {} if cl_reference_out is not None else None
         live_equity, live_trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome,
-                                                  l_picks, l_outcome, l_allowed, **fees)
+                                                  l_picks, l_outcome, l_allowed, reference_out=book, **fees)
     else:
         live_equity, live_trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_equity, _ace_trades = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False,
@@ -715,6 +719,20 @@ def run_strategy_warnings(
         m_solo_early_triggers(metrics.get("m_solo_recent")))
     if l_picks is not None:
         triggers += l_early_triggers(metrics.get("l_recent"))
+        if cl_reference_out is not None:
+            from src.ace_m_replay import cl_reference_payload
+
+            expected = [d for d in replay_days if d >= "20191202"]
+            next_day = next((str(d) for d in open_days if str(d) > str(today)), "")
+            # 不允许把截短或缺候选的回放当作两边同分。单独记录问题，保留其他预警。
+            if (not expected or expected[-1] != str(today) or days != expected or errors or not next_day
+                    or any(d not in l_picks or d not in ace_allowed for d in days)):
+                cl_reference_out["error"] = "回放日期、下一交易日或历史候选不完整"
+            else:
+                try:
+                    cl_reference_out.update(cl_reference_payload(book, str(today), next_day))
+                except (KeyError, TypeError, ValueError) as exc:
+                    cl_reference_out["error"] = str(exc)
     return triggers, metrics
 
 

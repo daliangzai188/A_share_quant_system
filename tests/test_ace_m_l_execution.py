@@ -276,6 +276,7 @@ class LExecutionTests(unittest.TestCase):
         self.assertEqual(len(adapter.orders), 1)                     # 只有那张被撤的竞价单
 
     def test_l_commitment_and_m_yields_to_l(self) -> None:
+        self.signal["l_allowed"] = False  # L自身停手时仍按旧规则释放预留，正常双计划见 test_ml_execution。
         adapter = self._adapter()
         self._premarket(adapter)
         cm = self._run(lambda: td.l_commitment_for_m("20260921", []), adapter,

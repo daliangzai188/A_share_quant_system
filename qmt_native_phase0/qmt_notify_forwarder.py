@@ -457,6 +457,9 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, zlib.error) as exc:
         log('L close budget unavailable for %s: %s' % (signal_date, exc))
         budget_text = '预计开仓比例和金额待盘前核定（收盘定仓数据未核实）。'
+    if budget_text.startswith('C、L分仓待核验'):
+        return ('⚠️ %sL计划待核验：%s' % (label, name),
+                '%s，计划买入日%s。%s%s' % (head, when, budget_text, source_note))
     tail = ('如果ACE当天计划买同一只，L不买、不递补（08:50开仓计划推送会写明）。' if held is not None else
             '持仓数据还没更新到信号日收盘，%s买不买以开盘前持仓为准（08:50开仓计划推送会写明）。' % when)
     return ('📋 %sL计划：%s' % (label, name),
@@ -559,6 +562,45 @@ def l_reconciliation_result(signal_date: str) -> dict:
     return result if result.get('status') in ('MATCHED', 'MISMATCH') else {}
 
 
+def remember_cl_notice(signal_date: str, title: str, body: str) -> None:
+    """仅在确实发过待核验通知时保留补发依据。旧版或已推送正式预算无需补发。"""
+    marker = CHECKS_DIR / ('l_cl_pending_%s.json' % signal_date)
+    try:
+        if 'L计划待核验' in title and 'C、L分仓待核验' in body:
+            marker.write_text(json.dumps({'signal_date': signal_date}), encoding='utf-8')
+        else:
+            marker.unlink(missing_ok=True)
+    except OSError as exc:
+        log('L budget notice marker unavailable for %s: %s' % (signal_date, exc))
+
+
+def maybe_push_cl_update(signal_date: str, plan: dict, now: dt.datetime, runner: dict, push) -> None:
+    """当天 C、L 基准补齐且确实改变比例时更新一次。复用计划进程和重试间隔，不另做轮询。"""
+    ref = plan.get('cl_reference')
+    buy = str(plan.get('planned_buy_date', ''))
+    if (not isinstance(ref, dict) or not ref.get('preference')
+            or plan.get('l_allowed') is not True or plan.get('status') != 'SIGNAL_READY'
+            or now.strftime('%Y%m%d%H%M') >= buy + '0850'):
+        return
+    key = (signal_date, ref['preference'], plan.get('ts_code'))
+    last = runner.get('cl_notice_last')
+    if last and last[0] == key and time.time() - last[1] < L_PUSH_RETRY_SECONDS:
+        return
+    runner['cl_notice_last'] = (key, time.time())
+    marker = CHECKS_DIR / ('l_cl_pending_%s.json' % signal_date)
+    if not marker.is_file():
+        return
+    # Tushare 更正优先，若更正通知失败，等原通道补发，避免同一预算重复通知。
+    correction = l_reconciliation_result(signal_date)
+    if (correction.get('status') == 'MISMATCH' and correction.get('changed_candidates')
+            and not (CHECKS_DIR / ('l_reconciliation_notice_%s.json' % signal_date)).is_file()):
+        return
+    title, body = l_plan_message(signal_date, morning=now.strftime('%Y%m%d') == buy)
+    if 'C、L同日分仓' in body and push('📋 C、L分仓已核验｜L计划更新', body, False):
+        remember_cl_notice(signal_date, title, body)
+        log('C/L budget update pushed for %s' % signal_date)
+
+
 def maybe_push_l_correction(signal_date: str, buy_date: str, today: str, result: dict, runner: dict, push) -> None:
     marker = CHECKS_DIR / ('l_reconciliation_notice_%s.json' % signal_date)
     if marker.is_file():
@@ -588,24 +630,47 @@ def maybe_push_l_correction(signal_date: str, buy_date: str, today: str, result:
     else:
         body = detail + lineup + '已过%s开仓计划更新截止时间，本次执行依据已发布的计划。' % _mmdd(buy_date)
     if push('📋 L计划更新｜以Tushare为准', body, False):
+        if result.get('plan_replaced'):
+            remember_cl_notice(signal_date, plan_title, plan_body)
         marker.write_text(json.dumps({'signal_date': signal_date, 'at': now}), encoding='utf-8')
         log('L correction pushed for %s (plan_replaced=%s): %s' %
             (signal_date, bool(result.get('plan_replaced')), lineup))
 
 
-def start_l_task(runner: dict, signal_date: str, popen, *, reconcile: bool, write_registry: bool, log_path: Path) -> None:
+def needs_cl_attachment(plan: dict, runner: dict) -> bool:
+    if plan.get('status') != 'SIGNAL_READY' or plan.get('l_allowed') is not True:
+        return False
+    path = L_PLAN_PATH.parent / 'cl_reference.json'
+    try:
+        stat = path.stat()
+        key = (plan['signal_date'], plan.get('generated_at'), plan.get('ts_code'), stat.st_mtime_ns)
+        last = runner.get('cl_attachment')
+        if last and last[0] == key and time.time() - last[1] < L_RETRY_SECONDS:
+            return False
+        runner['cl_attachment'] = (key, time.time())
+        ref = json.loads(path.read_text(encoding='utf-8-sig'))
+        return (isinstance(ref, dict) and ref.get('signal_date') == plan['signal_date']
+                and ref.get('planned_buy_date') == plan['planned_buy_date'] and ref != plan.get('cl_reference'))
+    except (OSError, ValueError, KeyError):
+        return False
+
+
+def start_l_task(runner: dict, signal_date: str, popen, *, reconcile: bool, write_registry: bool, log_path: Path,
+                 attach_cl: bool = False) -> None:
     CHECKS_DIR.mkdir(parents=True, exist_ok=True)
     log_path.touch()  # 对账服务重启后仍能从日志时间保留重试间隔
-    mode = 'reconciliation' if reconcile else 'signal'
+    mode = 'reconciliation' if reconcile else ('cl_reference' if attach_cl else 'signal')
     cmd = [sys.executable, str(L_SIGNAL), '--signal-date', signal_date]
     if reconcile:
         cmd.append('--reconcile-only')
+    if attach_cl:
+        cmd.append('--attach-cl-only')
     if write_registry:
         cmd.append('--write-registry')
     with log_path.open('ab') as out:
         runner['l_proc'] = popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT)
     runner['l_proc_kind'], runner['l_proc_date'] = mode, signal_date
-    if not reconcile:
+    if mode == 'signal':
         runner['l_signal_date'], runner['l_started'] = signal_date, time.time()
     log('L %s started for %s' % (mode, signal_date))
 
@@ -628,6 +693,8 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
             title, body = l_plan_message(sig, morning=now.hour < 12)
             if not (push or l_push)(title, body, False):
                 log('L plan push failed for %s (the 08:50 morning plan push repeats it)' % sig)
+            else:
+                remember_cl_notice(sig, title, body)
         runner['l_proc'] = None
     if mode != 'live' or not L_SIGNAL.is_file() or not l_framework_on():
         return
@@ -648,6 +715,13 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
             maybe_push_l_correction(day, str(plans[day]['planned_buy_date']), today, result, runner, push or l_push)
         elif not result and 'eastmoney' in (plans[day].get('lhb_source'), plans[day].get('lhb_initial_source')):
             pending.append(day)
+        if day == sig:
+            maybe_push_cl_update(day, plans[day], now, runner, push or l_push)
+    # 不与 Tushare 更正并发。失败按既有间隔重试，不占用其他对账机会。
+    if sig in plans and needs_cl_attachment(plans[sig], runner):
+        start_l_task(runner, sig, popen, reconcile=False, write_registry=True, attach_cl=True,
+                     log_path=CHECKS_DIR / ('l_cl_reference_%s.log' % sig))
+        return
     for day in pending:
         path = CHECKS_DIR / ('l_reconciliation_%s.log' % day)
         try:

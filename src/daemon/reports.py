@@ -27,6 +27,7 @@ from src.portfolio_ace_m import (
     GATE_REDUCED as ACE_GATE_REDUCED,
     M_LEG,
     ace_base_target_pct,
+    ace_limits,
     position_in_family,
 )
 from src.rolling_signal_store import (
@@ -1107,7 +1108,7 @@ def _live_plan_sizing(
     """
     leg = str(final_buy.get("strategy", ""))
     cache_key = f"{leg}|{final_buy.get('ts_code', '')}|{action_date}"
-    if leg == "A":
+    if leg in AC_LEGS:
         # 龙虎榜晚到或对账修订后，不沿用原先的单开/分仓预算。下单路径仍独立校验信号。
         try:
             from src.rolling_signal_store import latest_signal_for_buy_date
@@ -1115,6 +1116,8 @@ def _live_plan_sizing(
             sig = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date)) or {}
             cache_key += "|" + repr(tuple(sig.get(k) for k in (
                 "status", "l_version", "signal_date", "ts_code", "name", "l_allowed")))
+            if leg == "C":
+                cache_key += "|" + repr((signal_date, sig.get("cl_reference")))
         except Exception:
             cache_key += "|L待核"
 
@@ -1219,6 +1222,7 @@ def _live_plan_sizing_uncached(
             "hard_cap_amount": hard_cap_amount,
             "ace_gate_mode": sizing_mode,
             "al_joint": bool(row.get("live_al_joint", False)),
+            "cl_preference": str(row.get("live_cl_preference", "")),
             "l_self_allowed": bool(row.get("live_l_self_allowed", False)),
             "cash_bound": cash_bound,
             "available_cash": float(getattr(account, "available_cash", 0.0) or 0.0),
@@ -1831,6 +1835,8 @@ def _log_decision_chain_lines(
         if str(final_buy.get("strategy", "")) == "A":
             # 晚间 L 转发程序凭同一计划段的标记区分新旧 QMT，不能只按磁盘代码版本推断。
             lines.append("┃ 分仓规则：方案甲正常期，A、L同日异票开仓按L六A四，停手及连亏另计")
+        elif str(final_buy.get("strategy", "")) == "C":
+            lines.append("┃ 分仓规则：方案甲正常期，C、L同日异票开仓按近三笔亏损平方和分仓，限L正常且无旧仓")
         lines.append(f"┃ ★ 开仓计划：{_format_live_plan_line(final_buy, live_sizing)}")
     else:
         lines.append(f"┃ ★ {day_label}A/C/E均无开仓计划")
@@ -2162,27 +2168,37 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
             budget_plan = dict(notice_plan, live_sizing=budget)
     l_line, l_first, l_kwargs = l_plan_line(action, plan=budget_plan, gate_mode=gate_mode, occasion=occasion)
     joint = l_kwargs.pop("al_joint", False) and gate_mode == ACE_GATE_FULL
-    l_allowed = l_kwargs.pop("l_self_allowed", False)
+    l_allowed = l_kwargs.get("l_self_allowed", False)
+    cl_preference = l_kwargs.pop("cl_preference", "")
     live = plan.get("live_sizing") or {}
     # 收盘计划可能先于龙虎榜生成。晨间若仍是旧快照，只展示新规则，不复用失效的金额和股数。
     split_changed = (fb and fb.get("strategy") == "A" and gate_mode == ACE_GATE_FULL and
                      "al_joint" in live and (joint != live["al_joint"] or
                                             (joint and l_allowed != live.get("l_self_allowed"))))
+    if fb and fb.get("strategy") == "C" and gate_mode == ACE_GATE_FULL:
+        split_changed = cl_preference != live.get("cl_preference", "")
     rule_pct = _entry_pct_text(ace_base_target_pct(gate_mode), 1.0)
     if gate_mode == ACE_GATE_REDUCED:
         phase = "方案甲停手期"
         phase_line = f"【{phase}·ACE缩仓执行】ACE规则目标{rule_pct}，实际预算以执行前定仓为准。"
     elif gate_mode == ACE_GATE_FULL:
         phase = "方案甲正常期"
-        if joint:
+        if cl_preference is None:
+            phase_line = f"【{phase}】C、L分仓数据待核验，仓位和金额暂未确定。"
+        elif joint or cl_preference:
+            leg = "A" if joint else "C"
             streak = l_kwargs.get("streak_mult", 1.0)
             shrink = f"（连亏降仓×{streak:.1f}）" if streak < 1.0 else ""
-            a_pct = _entry_pct_text(AL_A_TARGET_PCT * streak, 1.0)
-            phase_line = f"【{phase}·A、L同日分仓】A规则目标{a_pct}{shrink}，实际预算以执行前定仓为准。"
+            target = ace_limits(gate_mode, 1.0, 0.0, streak_mult=streak, al_joint=joint,
+                                cl_preference=cl_preference, l_self_allowed=l_allowed)["mode_target_pct"]
+            pct = _entry_pct_text(target, 1.0)
+            phase_line = f"【{phase}·{leg}、L同日分仓】{leg}规则目标{pct}{shrink}，实际预算以执行前定仓为准。"
         else:
             phase_line = f"【{phase}】ACE规则目标{rule_pct}，实际预算以执行前定仓为准。"
             if fb and fb.get("strategy") == "A" and "等晚上龙虎榜" in l_line:
                 phase_line += f"若晚间L形成不同票的有效计划，A基础目标改为{_entry_pct_text(AL_A_TARGET_PCT, 1.0)}。"
+            if fb and fb.get("strategy") == "C" and "等晚上龙虎榜" in l_line:
+                phase_line += "若晚间满足C、L分仓条件，C仓位和金额将重新核定。"
     else:
         phase = "方案甲判定无效"
         phase_line = f"【{phase}】ACE禁止新开仓；M按独立规则判断。"
@@ -2197,10 +2213,14 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     elif fb and sizing_mode and sizing_mode != gate_mode and not close_block:
         title = f"⚠️ {label}开仓计划待重新定仓:{fb.get('name','')}"
         body = "方案甲状态已变化，原定仓预估已失效；本条不展示旧金额和股数，实际以执行前重新定仓为准。"
+    elif cl_preference is None:
+        title = f"⚠️ {label}C、L分仓待核验"
+        body = f"{_format_strategy_candidate('C', fb)}的分仓依据尚未核实，不沿用原定仓预估。"
     elif split_changed and not (close_block or execution_expired or execution_block_reason):
-        body = (f"{_format_strategy_candidate('A', fb)}的A、L分仓条件已变化，原定仓预估已失效，"
+        leg = fb["strategy"]
+        body = (f"{_format_strategy_candidate(leg, fb)}的{leg}、L分仓条件已变化，原定仓预估已失效，"
                 "执行前重新定仓。")
-        title = f"📋 {label}开仓计划:A {fb.get('name','')}"
+        title = f"📋 {label}开仓计划:{leg} {fb.get('name','')}"
     elif fb and execution_expired:
         title = f"⚠️ {label}原候选已错过执行窗口:{fb.get('name','')}"
         body = (
@@ -2232,7 +2252,10 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     # 2026-11-26 ACE+M+L：新框架再附上L的计划（同日顺序ACE→L→M），现行框架下这两行与原来相同。
     m_line, m_first = _m_plan_line(action, ace_active=ace_notice_has_plan(notice_plan, gate_mode),
                                    plan=budget_plan, framework_kwargs=l_kwargs)
-    title = combined_plan_title(title, label, notice_plan, gate_mode, m_first, l_first)
+    if cl_preference is not None:
+        title = combined_plan_title(title, label, notice_plan, gate_mode, m_first, l_first)
+    if m_first and gate_mode == ACE_GATE_FULL and "等晚上龙虎榜" in l_line:
+        m_line += "若晚间满足M、L分仓条件，M仓位和金额将重新核定。"
     recovery_title = title
     if "无新开仓计划" in title and "等晚上龙虎榜" in l_line:
         recovery_title = f"📋 {label}暂无静态开仓计划"

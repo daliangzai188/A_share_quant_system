@@ -15,7 +15,8 @@ from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, posit
 from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, logger
 from src.daemon.state import _position_manual_exit_only, load_positions
 from src.daemon.plans import (
-    L_SIGNAL_RECENT_PATH, _al_split_eligible, framework_from_config, has_open_local_position, loss_streak_multiplier_for,
+    L_SIGNAL_RECENT_PATH, _al_split_eligible, _cl_plan_preference, framework_from_config,
+    has_open_local_position, loss_streak_multiplier_for, st_open_forbidden,
 )
 from src.daemon.buy_l import L_POV_END_TIME
 
@@ -38,15 +39,34 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         eligible = (buy.get("strategy") == "A" and _al_split_eligible(
             str(action_date), str(buy.get("ts_code", "")), signal, positions))
         now = now_beijing()
+        window_closed = (str(action_date) < now.strftime("%Y%m%d")
+                         or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= L_POV_END_TIME))
+        cl_preference = ""
+        if (buy.get("strategy") == "C" and signal and not window_closed and not plan.get("execution_expired")
+                and not st_open_forbidden(buy.get("ts_code", ""), buy.get("name"))
+                and not (plan.get("live_sizing") or {}).get("blocked_by_existing_position")
+                and (config.get("strategy_l") or {}).get("enabled", True)
+                and signal.get("l_version") == L_VERSION and signal.get("status") == "SIGNAL_READY"
+                and str(signal.get("planned_buy_date")) == str(action_date)
+                and signal.get("signal_date") and str(signal["signal_date"]) == str(plan.get("signal_date"))):
+            try:
+                cl_preference = _cl_plan_preference(
+                    str(action_date), str(buy.get("ts_code", "")), signal, positions, gate_mode)
+            except ValueError as exc:
+                logger().warning("C、L计划分仓待核验：%s", exc)
+                return ("L：C、L分仓数据待核验，暂不预估开仓金额。", "",
+                        {"framework": FRAMEWORK_ACE_M_L, "cl_preference": None})
         text, first, reserve, joint = l_plan_details(
             signal, occasion=occasion, action_date=action_date, gate_mode=gate_mode,
             has_l_position=has_open_local_position(L_LEG), streak_mult=streak, ace_codes=ace_codes,
             l_version=L_VERSION, plan=plan, positions=positions, config=config, al_eligible=eligible,
-            window_closed=(str(action_date) < now.strftime("%Y%m%d")
-                           or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= L_POV_END_TIME)))
+            window_closed=window_closed, cl_preference=cl_preference)
         return text, first, {"framework": FRAMEWORK_ACE_M_L, "l_reserve_pct": reserve, "streak_mult": streak,
-                             "al_joint": joint, "l_self_allowed": bool((signal or {}).get("l_allowed", False)),
-                             "l_codes": [str((signal or {}).get("ts_code", ""))] if first else []}
+                             "al_joint": joint, "cl_preference": cl_preference,
+                             "l_self_allowed": (signal or {}).get("l_allowed") is True,
+                             "l_signal_date": str((signal or {}).get("signal_date", ""))
+                             if str((signal or {}).get("planned_buy_date")) == str(action_date) else "",
+                             "l_codes": [str(signal["ts_code"])] if first else []}
     except Exception as exc:
         logger().warning("L计划摘要生成失败（不影响交易）：%s", exc)
         return "L：计划摘要没生成（不影响交易，以执行日志为准）。", "", {}

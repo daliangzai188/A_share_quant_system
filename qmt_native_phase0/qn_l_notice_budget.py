@@ -20,7 +20,7 @@ ACE_BUY = re.compile(r'^┃ ★ 开仓计划：策略([ACE]) (\d{6}\.[A-Z]{2}) '
 
 def close_ace_plan(path, signal_date, buy_date):
     """识别当日正式计划与分仓版本。旧 QMT 没有本段的分仓标记，仍按原版预留。"""
-    code, split = None, False
+    code, split = None, ''
     matching = final = False
     try:
         with path.open(encoding='utf-8', errors='replace') as handle:
@@ -30,22 +30,24 @@ def close_ace_plan(path, signal_date, buy_date):
                 if match:
                     matching = match.groups() == (signal_date, buy_date)
                     if matching:
-                        code, split = None, False
+                        code, split = None, ''
                     final = False
                 elif matching and line.startswith('┃━━━━━━━━━━━━━━ 最终开仓计划 '):
                     final = True
                 elif final and line.startswith('┃ 分仓规则：方案甲正常期，A、L同日异票开仓按L六A四'):
-                    split = True
+                    split = 'A'
+                elif final and line.startswith('┃ 分仓规则：方案甲正常期，C、L同日异票开仓按近三笔亏损平方和分仓'):
+                    split = 'C'
                 elif final and line.startswith('┃ ★ '):
                     match = ACE_BUY.match(line)
                     if match:
-                        code, split = match[2], split and match[1] == 'A'
+                        code, split = match[2], split if match[1] == split else ''
                     elif line.startswith(('┃ ★ 明日A/C/E均无开仓计划', '┃ ★ 不开新仓：')):
                         code = ''
                     matching = final = False
     except OSError:
-        return None, False
-    return code, bool(code and split)
+        return None, ''
+    return code, split if code else ''
 
 
 def _streak(files, buy_date, config):
@@ -127,22 +129,41 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     # 转发程序可能已加载旧资金模块，但刚从磁盘首次加载本文件。旧版只调用原参数。
     split_args = {}
     m_codes = {str(p['code']).split('.')[0] for p in held or () if p['leg'] == 'M'}
-    if (split and allowed and portfolio_framework(config) == FRAMEWORK_ACE_M_L
-            and (config.get('strategy_l') or {}).get('enabled', True)
-            and held is not None and legs.issubset({'M'})
+    split_enabled = (allowed and portfolio_framework(config) == FRAMEWORK_ACE_M_L
+                     and (config.get('strategy_l') or {}).get('enabled', True))
+    if (split == 'A' and split_enabled and held is not None and legs.issubset({'M'})
             and ace_code.split('.')[0] not in m_codes):
         joint_plan = getattr(portfolio, 'al_joint_plan', None)
         if joint_plan is None:
             return '预计开仓比例和金额待盘前核定（A、L分仓版本未同步）。'
         if joint_plan(ace_leg='A', ace_code=ace_code, l_code=plan['ts_code']):
             split_args = {'al_joint': True}
+    if split == 'C' and split_enabled and own and not legs:
+        from src.market_rules import is_st_name
+        from src.strategy_l import L_VERSION
+
+        if plan.get('l_version') != L_VERSION or is_st_name(plan.get('name')):
+            return 'C、L分仓待核验，L计划版本或标的状态不符，暂不预估仓位和金额。'
+        if held is None:
+            return 'C、L分仓待核验，收盘持仓尚未确认，暂不预估仓位和金额。'
+        joint_plan = getattr(portfolio, 'cl_joint_plan', None)
+        preference_from_plan = getattr(portfolio, 'cl_preference_from_plan', None)
+        if joint_plan is None or preference_from_plan is None:
+            return 'C、L分仓待核验，分仓版本未同步，暂不预估仓位和金额。'
+        if joint_plan(ace_leg='C', ace_code=ace_code, l_code=plan['ts_code']):
+            try:
+                preference = preference_from_plan(plan, signal_date, buy_date)
+            except ValueError:
+                return 'C、L分仓待核验，基准账本数据缺失或无效，暂不预估仓位和金额。'
+            if preference:
+                split_args = {'cl_preference': preference}
     target = l_target_pct(ace_mode=gate, l_self_allowed=own, streak_mult=streak, **split_args)
     phase = '方案甲正常期' if allowed else '方案甲停手期'
     shrink = '，连亏降仓×%.1f' % streak if streak < 1 else ''
-    split_note = '，A、L同日分仓' if split_args else ''
+    split_note = f'，{split}、L同日分仓' if split_args else ''
     head = f'本次目标仓位{_pct(target)}（{phase}{split_note}{shrink}）'
     if allowed and own and (ace_code is None or (split and held is None)):
-        head = 'A计划或持仓未核实，以下按未分仓估算，以盘前核定为准。' + head
+        head = 'A/C计划或持仓未核实，以下按未分仓估算，以盘前核定为准。' + head
     rows = list(csv.DictReader(io.StringIO(files.get(ACCOUNT, b'').decode('utf-8-sig'))))
     daily = [row for row in rows if row['date'] == signal_date]
     if held is None or len(daily) != 1:

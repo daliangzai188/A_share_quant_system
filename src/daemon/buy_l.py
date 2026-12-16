@@ -25,6 +25,9 @@ from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment, open_buy_pov_submit_deadline
 from src.broker_execution_service import release_next_order_job
 from src.portfolio_ace_m import (
+    CL_LEGS,
+    AC_LEGS,
+    GATE_FULL,
     L_LEG,
     L_SELF_STOP_TARGET_PCT,
     M_LEG,
@@ -50,14 +53,17 @@ from src.daemon.state import (
     load_pending_buys, load_positions,
 )
 from src.daemon.plans import (
+    AllocationError,
     _ace_gate_mode_for,
     _combined_open_action_for_current_mode,
     _limit_up_pct_for_stock,
     _round_stock_price,
     _al_split_eligible,
+    _cl_split_eligible,
+    _cl_plan_preference,
     _l_live_enabled,
     _l_plan_signal,
-    _locked_a_allocation,
+    _locked_ac_allocation,
     _select_unique_buy_order_for_action,
     L_SIGNAL_RECENT_PATH,
     has_open_local_position,
@@ -105,8 +111,8 @@ def _ace_auction_inflight(today_str: str, ctx: dict[str, Any]) -> bool:
     submitting = sum(amount for _, amount, _, _ in current)
     cash_before = [cash for _, _, cash, _ in current if cash is not None]
     if not ctx.get("locked_a"):
-        # 调度器允许 A 等回执时先算 L。先看调用中的分配，若刚好已结束则再读已落盘的预算。
-        ctx["locked_a"] = next((a for _, _, _, a in current if a), None) or _locked_a_allocation(today_str)
+        # 调度器允许 A/C 等回执时先算 L。先看调用中的分配，若刚好已结束则再读已落盘的预算。
+        ctx["locked_a"] = next((a for _, _, _, a in current if a), None) or _locked_ac_allocation(today_str)
     if ctx.get("cash_before_ace") is not None:
         cash_before.append(ctx["cash_before_ace"])
     active_codes = set()
@@ -148,7 +154,7 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
 
     avoid: set[str] = set()
     plan_active = False
-    joint_ace_code = joint_signal_date = ""
+    joint_ace_leg = joint_ace_code = joint_signal_date = ""
     combined = read_cached_combined_decisions()
     decisions = combined[0] if combined is not None else None
     orders_path = combined[1] if combined is not None else None
@@ -166,11 +172,12 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
                 for code in orders.get("ts_code", pd.Series(dtype=str)).dropna().astype(str):
                     avoid.update(_ts_code_aliases(code))
                 if open_action == "ALLOW_ABC_BUY_PREVIEW":
-                    selected = _select_unique_buy_order_for_action(orders, open_action, context="L核对A分仓")
+                    selected = _select_unique_buy_order_for_action(orders, open_action, context="L核对A/C分仓")
                     if len(selected) == 1:
                         row = selected.iloc[0]
-                        if (str(row.get("strategy_leg", "")).upper() == "A"
+                        if (str(row.get("strategy_leg", "")).upper() in AC_LEGS
                                 and not st_open_forbidden(row["ts_code"], row.get("name", ""))):
+                            joint_ace_leg = str(row["strategy_leg"]).upper()
                             joint_ace_code = str(row["ts_code"])
                             joint_signal_date = str(row["signal_date"]).split(".")[0]
         except Exception as exc:
@@ -183,9 +190,9 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
     ace_value = _strategy_only_market_value(broker_positions, family="ACE")
     m_value = _strategy_only_market_value(broker_positions, family=M_LEG)
     old_ace = plan_active and _broker_has_preexisting_strategy_position(broker_positions, today_str, family="ACE")
-    if old_ace:
+    if old_ace or (joint_ace_leg == "C" and m_value > 0):
         joint_ace_code = ""
-    # 午前缓存可能已由 BUY 刷新为持有。已成交的 A 成本仍要冲减锁定目标。
+    # 午前缓存可能已由 BUY 刷新为持有。已成交的 A/C 成本仍要冲减锁定目标。
     bought_today = sum(float(p.get("shares", 0) or 0) * float(p.get("buy_price", 0) or 0)
                        for p in held_ace if str(p.get("buy_date", "")) == today_str)
     reserve = 0.0
@@ -205,9 +212,10 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
         pending_known = True
     except Exception as exc:
         logger().warning("读取ACE待成交买单失败，L按现金定仓时照旧全额给ACE预留：%s", exc)
-    locked = _locked_a_allocation(today_str, pending=pending)
+    locked = _locked_ac_allocation(today_str, pending=pending)
     ctx = {"locked_a": locked, "avoid": avoid, "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen,
-           "joint_signal_date": joint_signal_date, "joint_ace_code": joint_ace_code, "held": held, "bought_today": bought_today,
+           "joint_ace_leg": joint_ace_leg, "joint_signal_date": joint_signal_date, "joint_ace_code": joint_ace_code,
+           "held": held, "bought_today": bought_today,
            "cash_before_ace": cash_before, "ace_active": plan_active or bool(held_ace)}
     # 旧仓已按券商市值占资，且阻断当日 ACE 新买。仅撤销无法执行的缓存预留。
     # 竞价与开盘重算都核对当日实际承诺，不能把部分成交、未知委托或已锁定的 POV 当成空计划。
@@ -250,6 +258,7 @@ def l_commitment_for_m(today_str: str, broker_positions: Any, *, total_asset: fl
 
     value=L 当前持仓市值；unfilled=L 今日目标还没成交、也还没收口的金额（M 要给它留着）；
     frozen=L 已从可用资金冻结的竞价单（定仓时不重复预留）；codes=M 不能买的 L 股票；finalized=L 今日已收口。
+    l_plan=同一执行快照内的 L 计划或已定仓记录，供 M 核对。
     """
     value = _strategy_only_market_value(broker_positions, family=L_LEG)
     codes: set[str] = set()
@@ -259,8 +268,10 @@ def l_commitment_for_m(today_str: str, broker_positions: Any, *, total_asset: fl
     unfilled = frozen = 0.0
     finalized = False
     state, revision = _l_commitment_state(today_str)
+    l_plan = None
     if str(state.get("date", "")) == today_str and state.get("items"):
         item = state["items"][0]
+        l_plan = item.get("signal") or (item if item.get("ts_code") and "l_allowed" in item else None)
         if item.get("ts_code"):
             codes.update(_ts_code_aliases(item.get("ts_code", "")))
         finalized = bool(item.get("finalized"))
@@ -279,7 +290,7 @@ def l_commitment_for_m(today_str: str, broker_positions: Any, *, total_asset: fl
                         streak_mult=streak_mult,
                     ))
     return {"value": value, "unfilled": unfilled, "frozen": frozen, "codes": codes,
-            "finalized": finalized, "revision": revision}
+            "finalized": finalized, "revision": revision, "l_plan": l_plan}
 
 
 def _l_auction_cash(account: Any, ctx: dict[str, Any], positions: Any) -> tuple[float, float]:
@@ -328,28 +339,47 @@ def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal:
     """
     mode = _ace_gate_mode_for(today_str)
     allowed = bool(signal.get("l_allowed", False))
-    joint = (ctx.get("joint_signal_date") == str(signal.get("signal_date", ""))
-             and _al_split_eligible(today_str, ctx.get("joint_ace_code", ""), signal, ctx.get("held", [])))
+    held = ctx.get("held", [])
     locked = ctx.get("locked_a") or {}
+    ace_code = locked.get("a_code") or ctx.get("joint_ace_code", "")
+    joint, preference = False, ""
     if locked:
-        ctx["avoid"].update(_ts_code_aliases(locked["a_code"]))
-        # A 单开后晚到的 L 不能升级到六成。若 L 自停状态变了，按较小的一方执行。
-        joint = bool(_ts_code_aliases(locked["l_code"]) & _ts_code_aliases(signal.get("ts_code", ""))
-                     and _al_split_eligible(today_str, locked["a_code"], signal, ctx.get("held", [])))
-        if joint:
-            allowed = allowed and locked["allowed"]
-    ctx["al_ace_code"] = (locked.get("a_code") or ctx.get("joint_ace_code", "")) if joint else ""
-    target = l_target_pct(ace_mode=mode, l_self_allowed=allowed, streak_mult=streak_mult, al_joint=joint)
+        ctx["avoid"].update(_ts_code_aliases(ace_code))
+        # 单开后晚到的 L 不得升仓。原计划已锁定时，不因盘中计划缓存刷新而调换方向。
+        same_l = bool(_ts_code_aliases(locked["l_code"]) & _ts_code_aliases(signal.get("ts_code", "")))
+        if locked.get("leg", "A") == "A":
+            joint = same_l and _al_split_eligible(today_str, ace_code, signal, held)
+            if joint:
+                allowed = allowed and locked["allowed"]
+        elif (same_l and mode == GATE_FULL and locked["allowed"]
+              and _cl_split_eligible(today_str, ace_code, signal, held)):
+            preference = locked.get("cl_preference")
+            if preference not in CL_LEGS or locked.get("signal_date") != signal.get("signal_date"):
+                raise AllocationError("C/L 定仓方向或信号日异常，禁止扩大仓位")
+    elif ctx.get("joint_signal_date") == str(signal.get("signal_date", "")):
+        if ctx.get("joint_ace_leg", "A") == "A":
+            joint = _al_split_eligible(today_str, ace_code, signal, held)
+        elif ctx.get("joint_ace_leg") == "C":
+            if ctx.get("committed_cl_preference"):
+                if mode == GATE_FULL and _cl_split_eligible(today_str, ace_code, signal, held):
+                    preference = ctx["committed_cl_preference"]
+            else:
+                preference = _cl_plan_preference(today_str, ace_code, signal, held, mode)
+    ctx["al_ace_code"] = ace_code if joint else ""
+    ctx["cl_ace_code"] = ace_code if preference else ""
+    ctx["cl_preference"] = preference
+    target = l_target_pct(ace_mode=mode, l_self_allowed=allowed, streak_mult=streak_mult,
+                          al_joint=joint, cl_preference=preference)
     available = float(getattr(account, "available_cash", 0.0) or 0.0)
     reserve, frozen = float(ctx["reserve"]), float(ctx["frozen"])
-    if joint:
+    if joint or preference:
         # 已买部分按买入成本冲减预留，市值则由 l_budget 单独计入账户总仓。
         limits = ace_limits(mode, float(getattr(account, "total_asset", 0.0) or 0.0), ctx["m_value"],
-                            streak_mult=streak_mult, al_joint=True, l_self_allowed=allowed)
+                            streak_mult=streak_mult, al_joint=joint, l_self_allowed=allowed, cl_preference=preference)
         reserve = max(0.0, limits["target_amount"] - ctx["bought_today"])
     if locked:
-        # 已按单开锁定 A 后若 L 迟到，不能假定 A 仍会退回硬顶与目标之间的资金。
-        amount = locked["target"] if joint else locked["hard"]
+        # A 单开锁定后，迟到的 L 还需预留 A 的硬顶。C 平手、短历史及停手仍按原目标预留。
+        amount = locked["target"] if joint or locked.get("leg") == "C" else locked["hard"]
         reserve = max(reserve, amount - ctx.get("bought_today", 0.0))
     excess = 0.0
     credited = frozen
@@ -531,6 +561,7 @@ def job_l_premarket_buy() -> None:
                 "reference_price": float(cand.get("close", 0.0) or 0.0), "exit_date": exit_date,
                 "target_amount": budget["amount"], "budget": budget, "streak_mult": streak, "total_asset": total_asset,
                 "al_ace_code": ctx.get("al_ace_code", ""),
+                "cl_ace_code": ctx.get("cl_ace_code", ""), "cl_preference": ctx.get("cl_preference", ""),
                 "l_allowed": bool(signal.get("l_allowed", False)), "stage": "auction", "order_ids": [],
                 "auction_order_id": "", "auction_qty": qty, "auction_price": price, "filled_qty": 0, "cost_amt": 0.0,
                 "slice_no": 0, "open_price": 0.0, "done": False, "auction_cash_limited": cash_limited}
@@ -719,6 +750,26 @@ def _l_settle_prefill(item: dict[str, Any], broker_cfg: dict) -> None:
 L_STALE_RESUME = "行情恢复后下一片接着补，仍到10:30收口"
 
 
+def _restore_cl_selection(ctx: dict[str, Any], item: dict[str, Any], signal: dict[str, Any]) -> None:
+    """L 先定仓且竞价零成交时保留已核实的 C/L 方向，不能在首片按新文件调换。"""
+    c_code, l_code = item["cl_ace_code"], item["ts_code"]
+    preference = item.get("cl_preference")
+    locked = ctx.get("locked_a")
+    if (preference not in CL_LEGS or item.get("signal_date") != signal.get("signal_date")
+            or not _ts_code_aliases(l_code) & _ts_code_aliases(signal.get("ts_code", ""))):
+        raise AllocationError("C/L 竞价后计划或已定仓方向有变，暂停补仓")
+    if locked:
+        if (locked.get("leg") != "C" or locked.get("cl_preference") != preference
+                or not _ts_code_aliases(locked["a_code"]) & _ts_code_aliases(c_code)
+                or not _ts_code_aliases(locked["l_code"]) & _ts_code_aliases(l_code)):
+            raise AllocationError("C/L 竞价后两端定仓记录不一致，暂停补仓")
+    elif (ctx.get("joint_ace_leg") == "C" and ctx.get("joint_signal_date") == item.get("signal_date")
+          and _ts_code_aliases(ctx.get("joint_ace_code", "")) & _ts_code_aliases(c_code)):
+        ctx["committed_cl_preference"] = preference
+    elif ctx.get("joint_ace_code"):
+        raise AllocationError("C/L 竞价后 ACE 标的或策略有变，暂停补仓")
+
+
 def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_str: str) -> None:
     """L买入POV执行一片：stage=select 时按开盘规则检查首选；stage=pov 时补足剩余目标金额。"""
     log = logger()
@@ -740,7 +791,17 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             quotes = adapter.get_full_tick([code])
         streak = float(item.get("streak_mult", 0.0) or 0.0) or loss_streak_multiplier_for(today_str, config)
         ctx = _l_context(today_str, positions_live, float(getattr(account, "total_asset", 0.0) or 0.0), streak)
-        budget = _l_budget(config, account, ctx, signal, today_str, streak)
+        try:
+            if item.get("cl_ace_code"):
+                # 竞价未成交回到 select，C 也可能没有受理记录。只沿用同一对标的已经核验的分仓方向。
+                _restore_cl_selection(ctx, item, signal)
+            budget = _l_budget(config, account, ctx, signal, today_str, streak)
+            if item.get("cl_ace_code"):
+                budget["amount"] = min(budget["amount"], float(item["target_amount"]))
+        except AllocationError as exc:
+            item["done"], item["done_reason"] = True, f"分仓校验失败，L 不补仓：{exc}"
+            log.error("[L POV] %s", item["done_reason"])
+            return
         # 行情过时不拿旧行情判断开盘涨停（判成涨停就当天放弃L），下一片再查（2026-12-11起）。
         quote = quotes.get(code)
         name = str(signal.get("name", ""))
@@ -763,6 +824,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
                      "target_amount": budget["amount"], "budget": budget, "streak_mult": streak,
                      "total_asset": float(getattr(account, "total_asset", 0.0) or 0.0),
                      "open_price": open_px, "al_ace_code": ctx.get("al_ace_code", ""),
+                     "cl_ace_code": ctx.get("cl_ace_code", ""), "cl_preference": ctx.get("cl_preference", ""),
                      "l_allowed": bool(signal.get("l_allowed", False)),
                      "stage": "pov"})
         item.pop("signal", None)

@@ -75,15 +75,15 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
     settings = load_warning_settings(_config())
     rows = [
         ("20250930", -.07541559036005685), ("20251014", -.09048127496809655),
-        ("20251224", .1114561059723187), ("20251231", -.022596988074551794),
-        ("20260206", .0026607801356666183), ("20260319", -.10748239575285146),
-        ("20260417", .010805011034836554), ("20260609", -.06477838168199723),
-        ("20260814", -.011713256890475532), ("20260819", .002190099398297507),
+        ("20251224", .1114561059723187), ("20251231", -.022596988074551905),
+        ("20260206", .0026607801356663963), ("20260319", -.10748239575285168),
+        ("20260417", .010805011034836554), ("20260609", -.0647783816819969),
+        ("20260814", -.011713256890475754), ("20260819", .002190099398297063),
     ]
     recent = m_recent_stats(rows, settings.m_early, "ACE+M+L")
     assert recent["window_return"] == recent["worst_window_return"]
     assert m_early_triggers(recent) == []
-    assert m_early_triggers(dict(recent, window_return=-.23456199854993542)) == []
+    assert m_early_triggers(dict(recent, window_return=-.23456199854993612)) == []
     for item in (dict(recent, worst_window_return=-.212), dict(recent, window_return=-.23457)):
         assert [t.key for t in m_early_triggers(item)] == ["m_early:window"]
 
@@ -108,7 +108,10 @@ def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
 def test_l_positive_but_below_historical_percentile_can_trigger():
     settings = load_warning_settings(_config())
     metrics = _metrics()
+    # 联合分仓回放的 L 历史第 5 百分位为 +16.22%，正收益也可能需要提醒。
     metrics["legs"]["L"]["value"] = .20
+    assert not warning_triggers(metrics, settings)
+    metrics["legs"]["L"]["value"] = .16
     found = warning_triggers(metrics, settings)
     assert [t.key for t in found] == ["warn2:leg:L"]
     assert "第 5 百分位" in found[0].detail

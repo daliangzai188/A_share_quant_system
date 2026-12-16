@@ -27,7 +27,8 @@ from src.daemon.state import (
     load_pending_buys,
 )
 from src.daemon.plans import (
-    _a_allocation,
+    AllocationError,
+    _ac_allocation,
     _combined_open_action_for_current_mode,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
@@ -227,7 +228,7 @@ def _premarket_submit_auction_order(
     cash_before = row.get("live_available_cash_snapshot")
     if cash_before is not None:
         cash_before = float(cash_before)
-    allocation = _a_allocation(row, today_str)
+    allocation = _ac_allocation(row, today_str)
     with _reserve_ace_auction_for_l(request, cash_before, allocation):
         result = adapter.place_order(request)
 
@@ -399,7 +400,7 @@ def _premarket_buy_one_order(
                 "exit_rule": str(row.get("exit_rule", "")),
                 "target_amt": total_target_amount, "remain_amt": total_target_amount,
                 "target_actual_amount": total_target_amount,
-                "al_allocation": _a_allocation(row, today_str),
+                "al_allocation": _ac_allocation(row, today_str),
                 "min_acceptable_amount": min_acceptable_amount,
                 "hard_cap_amount": hard_cap_amount,
                 "equity_snapshot": equity_snapshot,
@@ -563,19 +564,25 @@ def job_premarket_buy() -> None:
 
     # 按账户资金缩放订单：只计策略持仓市值，打新中签/人工持仓不挤占策略额度；
     # 但所有未清空的策略仓都计入，不再排除今日到期仓。
-    buy_orders = resize_buy_orders_for_live_account(
-        planned_orders=buy_orders,
-        account=account,
-        quote_map=quote_map,
-        current_market_value=_strategy_only_market_value(
-            positions_live,
-            exclude_due_today=False,
-            family="ACE",
-        ),
-        transition_full_cash=False,
-        m_market_value=_non_ace_market_value(positions_live),
-        broker_positions=positions_live,
-    )
+    try:
+        buy_orders = resize_buy_orders_for_live_account(
+            planned_orders=buy_orders,
+            account=account,
+            quote_map=quote_map,
+            current_market_value=_strategy_only_market_value(
+                positions_live,
+                exclude_due_today=False,
+                family="ACE",
+            ),
+            transition_full_cash=False,
+            m_market_value=_non_ace_market_value(positions_live),
+            broker_positions=positions_live,
+        )
+    except AllocationError as exc:
+        logger().error("[盘前买入] A/C 定仓校验失败，本轮不预挂：%s", exc)
+        _notify("buy_result", "⚠️ 盘前定仓校验未通过", f"本轮未预挂，开盘补仓仍需重新校验。{exc}",
+                level="timeSensitive")
+        return
 
     lt_cfg = config.get("live_trade", {})
     pov_enabled = bool(lt_cfg.get("pov_enabled", True))

@@ -55,12 +55,13 @@ from src.daemon.state import (
     record_buy,
 )
 from src.daemon.plans import (
+    AllocationError,
     _combined_action_rows,
     _execute_orders_drop_t2_close_sells,
     _exclude_retired_buy_orders,
     _ace_gate_mode_for,
-    _a_allocation,
-    _a_split_inputs,
+    _ac_allocation,
+    _ac_split_inputs,
     _estimate_limit_up_price,
     _find_local_prev_close,
     _limit_up_pct_for_stock,
@@ -477,6 +478,9 @@ def _execute_orders_inprocess(
         result_csv = PROJECT_ROOT / "reports" / "live_trade" / "qmt_live_order_submitted_orders.csv"
         pd.DataFrame(results).to_csv(result_csv, index=False, encoding="utf-8-sig")
 
+      except AllocationError as exc:
+        log.error("[%s] 定仓校验失败，本轮不开仓：%s", tag, exc)
+        return False
       except Exception as e:
         _qmt_reset()
         log.error("❌ [%s] 下单异常（已重置连接）：%s", tag, e)
@@ -673,14 +677,17 @@ def resize_buy_orders_for_live_account(
     ace_mode = _ace_gate_mode_for(action_date)
     # 2026-11-26 ACE+M+L：m_market_value 是 ACE 之外的并行仓（M，新框架加 L）；新框架连亏降仓 ×0.3（现行框架恒为1）。
     day = str(action_date or today_beijing().strftime("%Y%m%d")).replace("-", "")[:8]
-    l_code, allowed, committed, locked = _a_split_inputs(planned_orders, config, day)
+    l_code, allowed, committed, locked, preference = _ac_split_inputs(planned_orders, config, day, ace_mode)
     parallel = float(m_market_value or 0.0)
-    if l_code and not locked and not committed and _broker_has_preexisting_strategy_position(broker_positions, day, family="L"):
-        l_code, allowed = "", False
+    if l_code and not locked and not committed:
+        if (_broker_has_preexisting_strategy_position(broker_positions, day, family="L")
+                or (preference and _broker_has_preexisting_strategy_position(broker_positions, day, family="M"))):
+            l_code, allowed, preference = "", False, ""
+    al_joint = bool(l_code) and not preference
     l_value = min(parallel, _strategy_only_market_value(broker_positions, family="L")) if (l_code or committed) and broker_positions else 0.0
     ace_cap = ace_limits(ace_mode, total_asset, parallel - l_value, l_value=max(l_value, committed),
                          streak_mult=loss_streak_multiplier_for(day, config),
-                         al_joint=bool(l_code), l_self_allowed=allowed)
+                         al_joint=al_joint, l_self_allowed=allowed, cl_preference=preference)
     if locked and total_asset > 0:
         ace_cap["target_pct"] = min(ace_cap["target_pct"], locked["target"] / total_asset)
         ace_cap["hard_pct"] = min(ace_cap["hard_pct"], locked["hard"] / total_asset)
@@ -690,7 +697,8 @@ def resize_buy_orders_for_live_account(
     available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
     market_value = float(current_market_value or 0.0)
     adjusted = planned_orders.copy()
-    adjusted["live_al_joint"] = bool(l_code)
+    adjusted["live_al_joint"] = al_joint
+    adjusted["live_cl_preference"] = preference
     adjusted["live_joint_l_code"] = l_code
     adjusted["live_l_self_allowed"] = allowed
     # 2026-08-03 统一实际成交额口径：参考价股数只负责给竞价段提供“种子数量”，
@@ -1432,7 +1440,7 @@ def _enqueue_opening_pov_from_plan(
                 "target_amt": target_amount,
                 "remain_amt": target_amount,
                 "target_actual_amount": target_amount,
-                "al_allocation": _a_allocation(row, today_str),
+                "al_allocation": _ac_allocation(row, today_str),
                 "min_acceptable_amount": min_amount,
                 "hard_cap_amount": hard_amount,
                 "equity_snapshot": to_float(row.get("live_equity_snapshot", 0.0)),

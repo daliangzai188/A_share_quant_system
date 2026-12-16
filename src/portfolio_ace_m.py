@@ -17,6 +17,7 @@ M（20cm 强势涨停接力）
 
 ACE + M + L 新框架（2026-11-26 用户确认落地，配置 portfolio_framework="ace_m_l" 时生效；默认 "ace_m" 即上面的现行规则）
 - A 与 L 同日不同票且均有有效计划，方案甲正常时 A 39.8%、L 59.7%（L 自身停手时 25%），先给 L 留额度；
+- 无旧仓且双方正常，同日 C/L 按固定基准最近三笔亏损平方和分六四，M/L 同日 M 限 44.775%；
 - 其余 ACE 82.5%，停手期 20%，不超过 99.5% − M − L 当前持仓；
 - L：ACE 停手期 60%，ACE 正常期 25%；L 自身停手时统一按 25%；不超过 99.5% − ACE − M；
 - M：只在 ACE 当日无计划且无持仓时开仓，min(82.5%, 99.5% − L 持仓)；ACE 持仓或当日开仓时不开；
@@ -25,7 +26,9 @@ ACE + M + L 新框架（2026-11-26 用户确认落地，配置 portfolio_framewo
 研究依据与规则全文见 docs/strategy_l.md。
 """
 
-from typing import Any, Callable, Mapping
+import math
+from datetime import date
+from typing import Any, Callable, Mapping, Sequence
 
 # ── 策略腿（2026-11-15 起唯一出处，其它模块引用这里的名字，不再自己写字母组合）──────────────
 # 固定腿序 A>C>E（AGENTS.md 第二十五节）：实盘组合状态机按它依次尝试开仓，影子账、停手判定和认证回放按它裁决。
@@ -35,6 +38,7 @@ ACE_STATIC_LEGS = ACE_LEG_PRIORITY                                        # 收�
 AC_LEGS = tuple(leg for leg in ACE_STATIC_LEGS if leg != "E")             # 收盘流水线⑥出计划、共用“ABC开仓”动作
 M_LEG = "M"
 L_LEG = "L"
+CL_LEGS = ("C", L_LEG)
 ALL_LEGS = ACE_LEG_PRIORITY + (M_LEG, L_LEG)                              # 系统会开仓的全部策略腿（L 只在新框架下开仓）
 REPORT_LEGS = ACE_STATIC_LEGS + (M_LEG,)                                  # 日报、对账、警告按腿列出的顺序（现行框架）
 REPORT_LEGS_WITH_L = ACE_STATIC_LEGS + (M_LEG, L_LEG)                     # 新框架下按腿列出的顺序
@@ -58,6 +62,11 @@ L_PCT_WHEN_ACE_HALTED = 0.60          # 方案甲停手期（ACE 只用 20%）L 
 L_PCT_WHEN_ACE_NORMAL = 0.25          # 未触发 A/L 同日分仓的正常期
 AL_A_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.40
 AL_L_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.60
+CL_HISTORY = 3
+CL_REFERENCE_VERSION = "ace3_al60_l25_pre_clml_v1"
+CL_HIGH_PCT = TOTAL_POSITION_CAP_PCT * 0.60
+CL_LOW_PCT = TOTAL_POSITION_CAP_PCT * 0.40
+ML_M_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.45
 L_SELF_STOP_TARGET_PCT = 0.25        # L 自身停手的独立目标，连亏缩放前
 # 兼容历史计划的 l_scale 字段，仅表示相对 60% 基数的比例。定仓直接使用目标仓位。
 L_SELF_STOP_SCALE = L_SELF_STOP_TARGET_PCT / L_PCT_WHEN_ACE_HALTED
@@ -149,20 +158,109 @@ def loss_streak_multiplier(closed_returns_oldest_first: Any) -> float:
 
 def al_joint_plan(*, ace_leg: str, ace_code: str, l_code: str) -> bool:
     """只对同日两份可执行计划判定。调用方先排除旧仓、失效信号，不能用是否成交决定分仓。"""
+    return normalize_leg(ace_leg) == "A" and _distinct_codes(ace_code, l_code)
+
+
+def cl_joint_plan(*, ace_leg: str, ace_code: str, l_code: str) -> bool:
+    return normalize_leg(ace_leg) == "C" and _distinct_codes(ace_code, l_code)
+
+
+def _distinct_codes(ace_code: str, l_code: str) -> bool:
     a = normalize_leg(ace_code).split(".")[0]
     l = normalize_leg(l_code).split(".")[0]
-    return (normalize_leg(ace_leg) == "A" and a != l
+    return (a != l
             and all(len(code) == 6 and code.isdigit() for code in (a, l)))
 
 
+def _valid_date(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 8 or not value.isdecimal():
+        return False
+    try:
+        date(int(value[:4]), int(value[4:6]), int(value[6:]))
+    except ValueError:
+        return False
+    return True
+
+
+def ml_joint_plan(*, ace_mode: str, l_self_allowed: bool, m_signal_date: str, l_signal_date: str,
+                  l_code: str, m_codes: Sequence[str], has_old_position: bool) -> bool:
+    """只看有效计划，不以开盘涨停、成交结果或收口时的余额决定是否联开。"""
+    day = str(m_signal_date or "")
+    return (ace_mode == GATE_FULL and l_self_allowed is True and not has_old_position
+            and _valid_date(day) and day == str(l_signal_date)
+            and any(_distinct_codes(code, l_code) for code in m_codes))
+
+
+def cl_preference(c_returns: Sequence[float], l_returns: Sequence[float]) -> str:
+    """以各自在旧基准组合中最近三笔已结算交易的净收益率计算。正收益不抵消亏损。"""
+    def score(values):
+        losses = []
+        for value in values[-CL_HISTORY:]:
+            if type(value) not in (int, float) or not math.isfinite(value) or value < -1.0:
+                raise ValueError("C/L 基准账本净收益无效")
+            losses.append(min(0.0, value) ** 2)
+        return math.fsum(losses)
+
+    c_score, l_score = score(c_returns), score(l_returns)
+    if min(len(c_returns), len(l_returns)) < CL_HISTORY or c_score == l_score:
+        return ""
+    return "C" if c_score < l_score else "L"
+
+
+def cl_preference_from_plan(plan: Mapping[str, Any], signal_date: str, buy_date: str) -> str:
+    """验证附在 L 计划内的基准交易。缺失或损坏不能解释为有效平手。"""
+    ref = plan.get("cl_reference")
+    if (not isinstance(ref, dict) or ref.get("version") != CL_REFERENCE_VERSION
+            or not _valid_date(signal_date) or not _valid_date(buy_date)
+            or signal_date >= buy_date
+            or any(row.get("signal_date") != signal_date or row.get("planned_buy_date") != buy_date
+                   for row in (ref, plan))):
+        raise ValueError("C/L 固定基准缺失、日期或版本不符")
+
+    def returns(leg):
+        rows = ref.get(leg)
+        count = ref.get(leg + "_count")
+        if (type(count) is not int or count < 0 or not isinstance(rows, list)
+                or len(rows) != min(count, CL_HISTORY)):
+            raise ValueError("C/L 固定基准逐笔记录不完整")
+        previous = ""
+        results = []
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError("C/L 基准逐笔格式错误")
+            entry, exit_day = row.get("action_date"), row.get("exit_date")
+            if (not all(_valid_date(d) for d in (entry, exit_day))
+                    or not previous < entry < exit_day <= signal_date):
+                raise ValueError("C/L 基准交易日期错误或尚未平仓")
+            previous = exit_day
+            results.append(row.get("ret"))
+        return results
+
+    preference = cl_preference(returns("C"), returns("L"))
+    if ref.get("preference") != preference:
+        raise ValueError("C/L 方向与固定基准逐笔重算不符")
+    return preference
+
+
+def _cl_pct(preference: str, leg: str, mode: str, allowed: bool, al_joint: bool) -> float:
+    if preference not in ("", "C", "L") or (preference and al_joint):
+        raise ValueError("C/L 分仓方向或联开组合无效")
+    if preference and mode == GATE_FULL and allowed is True:
+        return CL_HIGH_PCT if preference == leg else CL_LOW_PCT
+    return 0.0
+
+
 def l_target_pct(*, ace_mode: str, l_self_allowed: bool, streak_mult: float = 1.0,
-                 al_joint: bool = False) -> float:
+                 al_joint: bool = False, cl_preference: str = "") -> float:
     """L 自身停手时基础目标为总资产的 25%，再乘组合连亏倍数。
 
     L 正常时沿用原分仓。仅方案甲明确停手才按 60%，判定无效时仍按 25%。
     """
 
-    if not l_self_allowed:
+    cl_pct = _cl_pct(cl_preference, "L", ace_mode, l_self_allowed, al_joint)
+    if cl_pct:
+        base = cl_pct
+    elif not l_self_allowed:
         base = L_SELF_STOP_TARGET_PCT
     elif al_joint and ace_mode == GATE_FULL:
         base = AL_L_TARGET_PCT
@@ -216,7 +314,7 @@ def ace_base_target_pct(mode: str) -> float:
 
 def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float = 0.0,
                streak_mult: float = 1.0, al_joint: bool = False,
-               l_self_allowed: bool = False) -> dict[str, float]:
+               l_self_allowed: bool = False, cl_preference: str = "") -> dict[str, float]:
     """返回 ACE 本次开仓的目标/硬顶/验收比例（相对总资产）与对应金额。
 
     m_value：M 当前持仓（本系统 M 仓）的市值；ACE 不得挤占 M 已用资金。
@@ -224,16 +322,17 @@ def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float 
     """
 
     # 仅甲正常时改分配。L 自停也不能把空出的额度重新给 A。旧 M 已占用时先留 L。
-    split = al_joint and mode == GATE_FULL
-    base = (AL_A_TARGET_PCT if split else ace_base_target_pct(mode)) * float(streak_mult)
+    cl_pct = _cl_pct(cl_preference, "C", mode, l_self_allowed, al_joint)
+    split = (al_joint and mode == GATE_FULL) or bool(cl_pct)
+    base = (cl_pct or (AL_A_TARGET_PCT if split else ace_base_target_pct(mode))) * float(streak_mult)
     ta = max(float(total_asset or 0.0), 0.0)
     m_pct = (max(float(m_value or 0.0), 0.0) + max(float(l_value or 0.0), 0.0)) / ta if ta > 0 else 0.0
     room = max(0.0, TOTAL_POSITION_CAP_PCT - m_pct)
     hard_room = room
-    if al_joint and ta > 0:
+    if (al_joint or cl_pct) and ta > 0:
         # 当日 L 已成交部分与预留取大，避免开盘补仓恢复时重复扣款。
         reserve = l_target_pct(ace_mode=mode, l_self_allowed=l_self_allowed,
-                               streak_mult=streak_mult, al_joint=True)
+                               streak_mult=streak_mult, al_joint=al_joint, cl_preference=cl_preference)
         hard_room = max(0.0, TOTAL_POSITION_CAP_PCT - max(0.0, float(m_value or 0.0)) / ta
                         - max(reserve, float(l_value or 0.0) / ta))
         if split:
@@ -273,6 +372,7 @@ def m_budget(
     l_unfilled_target: float = 0.0,
     l_frozen_pending: float = 0.0,
     streak_mult: float = 1.0,
+    ml_joint: bool = False,
 ) -> dict[str, float]:
     """M 本次可用金额（元）。
 
@@ -281,7 +381,7 @@ def m_budget(
     ace_frozen_pending：ACE 今日已挂、还没成交的买单冻结的钱（2026-11-18）。这部分已经从可用资金里扣掉了，
     按现金算 M 能用多少时不再给 ACE 重复预留；总仓位上限照旧按 ACE 整个目标预留。
     新框架（同日顺序 ACE→L→M）：l_value=L 持仓市值，l_unfilled_target=L 今日目标尚未成交的金额，
-    l_frozen_pending=L 今日已挂未成交买单冻结的钱；比例 = min(82.5%, 99.5% − L 已用) × 连亏降仓倍数（与回放一致）。
+    l_frozen_pending=L 今日已挂未成交买单冻结的钱；比例 = min(本次基础上限, 99.5% − L 已用) × 连亏降仓倍数。正常联开基础上限按 ML_M_TARGET_PCT。
     现行框架这些参数恒为 0 / 1.0，结果与原来逐位相同。
     """
 
@@ -290,7 +390,10 @@ def m_budget(
     l_used = max(float(l_value or 0.0), 0.0) + l_reserve
     if framework == FRAMEWORK_ACE_M_L:
         room = max(0.0, TOTAL_POSITION_CAP_PCT - (l_used / ta if ta > 0 else 0.0))
-        pct = min(m_position_pct(ace_active_today, framework), room) * float(streak_mult)
+        limit = m_position_pct(ace_active_today, framework)
+        if ml_joint:
+            limit = min(limit, ML_M_TARGET_PCT)
+        pct = min(limit, room) * float(streak_mult)
     else:
         pct = m_position_pct(ace_active_today, framework) * float(streak_mult)
     by_pct = ta * pct

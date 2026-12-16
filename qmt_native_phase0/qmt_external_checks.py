@@ -286,6 +286,17 @@ def _warning_display(config, metrics, final_standard):
     return section, final_standard
 
 
+def _store_cl_reference(ref, triggers, check_failure_trigger):
+    try:
+        if ref.get('error'):
+            raise ValueError(ref['error'])
+        path = ROOT / 'reports' / 'strategy_l' / 'cl_reference.json'
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_json(path, ref)
+    except (OSError, ValueError) as exc:
+        triggers.append(check_failure_trigger('C/L 分仓固定基准', str(exc)))
+
+
 def run(args) -> int:
     try:
         from dotenv import load_dotenv
@@ -391,11 +402,14 @@ def run(args) -> int:
                 from src.strategy_warnings import run_strategy_warnings
                 if shadow is None:
                     raise RuntimeError('影子账没建成，三级警告无法回放')
+                cl_reference = {}
                 found, warn_metrics = run_strategy_warnings(
                     shadow, health, config, raw_dir=ROOT / 'data' / 'raw',
                     cache_path=WORK / 'strategy_warning_cache.json', today=day, ma_window=settings.ma_window,
-                    lag=settings.lag_trading_days, project_root=ROOT)
+                    lag=settings.lag_trading_days, project_root=ROOT, cl_reference_out=cl_reference)
                 triggers.extend(found)
+                if cl_reference and not args.no_push:
+                    _store_cl_reference(cl_reference, triggers, check_failure_trigger)
             except Exception as exc:
                 traceback.print_exc()
                 warn_error = '%s: %s' % (type(exc).__name__, exc)

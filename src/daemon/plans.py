@@ -15,9 +15,12 @@ from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import price_limit_pct
 from src.portfolio_ace_m import (
+    CL_LEGS,
     AC_LEGS,
     FRAMEWORK_ACE_M_L,
     al_joint_plan,
+    cl_joint_plan,
+    GATE_FULL as ACE_GATE_FULL,
     GATE_BLOCKED as ACE_GATE_BLOCKED,
     GATE_REDUCED as ACE_GATE_REDUCED,
     ace_gate_mode,
@@ -271,40 +274,72 @@ def _l_live_enabled(config: dict[str, Any]) -> bool:
     )
 
 
-def _al_split_eligible(day: str, a_code: str, signal: dict[str, Any] | None, held: list) -> bool:
-    """A、L 共用开仓日与持仓门禁。仅认同一天的不同票，今日已成交分片不当成旧仓。"""
-    if not signal or st_open_forbidden(signal.get("ts_code", ""), signal.get("name", "")):
-        return False
-    l_code = str(signal.get("ts_code", "")).upper().strip()
-    if not al_joint_plan(ace_leg="A", ace_code=a_code, l_code=l_code):
-        return False
-    a_codes, l_codes = _ts_code_aliases(a_code), _ts_code_aliases(l_code)
+def _ac_l_positions_match(day: str, ace_leg: str, ace_code: str, l_code: str, held: list) -> bool:
+    """同日同票的已成交分片不算旧仓。A 可与不冲突的 M 旧仓并存，C 动态分仓必须无旧仓。"""
+    ace_codes, l_codes = _ts_code_aliases(ace_code), _ts_code_aliases(l_code)
     for pos in held:
         if str(pos.get("status", "")).lower() not in {"open", "sell_pending"}:
             continue
         aliases = _ts_code_aliases(pos.get("ts_code", ""))
         leg = str(pos.get("strategy_leg", "")).strip().upper()
-        if leg == "M":
-            if aliases & (a_codes | l_codes):
+        if leg == "M" and ace_leg == "A":
+            if aliases & (ace_codes | l_codes):
                 return False
             continue
         if str(pos.get("buy_date", "")) != day:
             return False
-        if not ((leg == "A" and aliases & a_codes) or (leg == "L" and aliases & l_codes)):
+        if not ((leg == ace_leg and aliases & ace_codes) or (leg == "L" and aliases & l_codes)):
             return False
     return True
 
 
-def _a_allocation(row, day: str) -> dict[str, Any]:
-    """只随 A 委托和 POV 落盘，不改变委托幂等键。空的 l_code 表示 A 已按单独计划定仓。"""
-    if str(row.get("strategy_leg", "")).upper() != "A":
+def _al_split_eligible(day: str, a_code: str, signal: dict[str, Any] | None, held: list) -> bool:
+    if not signal or st_open_forbidden(signal.get("ts_code", ""), signal.get("name", "")):
+        return False
+    l_code = str(signal.get("ts_code", "")).upper().strip()
+    return (al_joint_plan(ace_leg="A", ace_code=a_code, l_code=l_code)
+            and _ac_l_positions_match(day, "A", a_code, l_code, held))
+
+
+def _cl_split_eligible(day: str, c_code: str, signal: dict[str, Any] | None, held: list) -> bool:
+    """调用方须先核验 C 正式买单及两份计划的信号日，不能按是否成交决定分仓。"""
+    if not signal or signal.get("l_allowed") is not True:
+        return False
+    l_code = str(signal.get("ts_code", "")).upper().strip()
+    return (cl_joint_plan(ace_leg="C", ace_code=c_code, l_code=l_code)
+            and not st_open_forbidden(l_code, signal.get("name", ""))
+            and _ac_l_positions_match(day, "C", c_code, l_code, held))
+
+
+class AllocationError(ValueError):
+    """定仓依据不完整或与已委托记录冲突。仅拒绝本次开仓，不重置券商连接。"""
+
+
+def _cl_plan_preference(day: str, c_code: str, signal: dict[str, Any] | None, held: list, mode: str) -> str:
+    if mode != ACE_GATE_FULL or not _cl_split_eligible(day, c_code, signal, held):
+        return ""
+    from src.portfolio_ace_m import cl_preference_from_plan
+
+    # 只核实本次已读入的 L 计划。缺失或损坏由调用方拦截，不能当作有效平局。
+    try:
+        return cl_preference_from_plan(signal, str(signal.get("signal_date", "")), day)
+    except ValueError as exc:
+        raise AllocationError(str(exc)) from exc
+
+
+def _ac_allocation(row, day: str) -> dict[str, Any]:
+    """A/C 随委托和 POV 落盘。保留旧 al_allocation、a_code 键，旧版无 leg 的记录只认 A。"""
+    leg = str(row.get("strategy_leg", "")).upper()
+    if leg not in AC_LEGS:
         return {}
-    return {"day": day, "a_code": str(row.get("ts_code", "")), "l_code": str(row.get("live_joint_l_code", "")),
+    return {"day": day, "leg": leg, "a_code": str(row.get("ts_code", "")),
+            "signal_date": str(row.get("signal_date", "")).split(".")[0],
+            "l_code": str(row.get("live_joint_l_code", "")), "cl_preference": str(row.get("live_cl_preference", "")),
             "allowed": bool(row.get("live_l_self_allowed", False)),
             "target": float(row.get("live_target_amount", 0.0)), "hard": float(row.get("live_hard_cap_amount", 0.0))}
 
 
-def _locked_a_allocation(day: str, *, pending=None) -> dict[str, Any]:
+def _locked_ac_allocation(day: str, *, pending=None) -> dict[str, Any]:
     """先读竞价受理记录，竞价对账清理后由当日 POV 记录延续同一资金决定。"""
     if day != today_beijing().strftime("%Y%m%d"):
         return {}
@@ -321,42 +356,61 @@ def _locked_a_allocation(day: str, *, pending=None) -> dict[str, Any]:
     return {}
 
 
-def _a_split_inputs(planned_orders, config, day: str) -> tuple[str, bool, float, dict[str, Any]]:
-    """A 认当日正式 L 计划，恢复时首先尊重已经分配的资金，不用临时消失的信号扩大仓位。"""
-    no_split = ("", False, 0.0, {})
+def _ac_split_inputs(planned_orders, config, day: str, mode: str) -> tuple[str, bool, float, dict[str, Any], str]:
+    """认当日正式 L 计划。先核对已锁定的资金，避免恢复时因计划更新扩大仓位。"""
+    no_split = ("", False, 0.0, {}, "")
     if len(planned_orders) != 1 or not _l_live_enabled(config):
         return no_split
     plan = planned_orders.iloc[0]
     code = str(plan.get("ts_code", ""))
-    if (str(plan.get("strategy_leg", "")).upper() != "A" or str(plan.get("side", "")).upper() != "BUY"
+    leg = str(plan.get("strategy_leg", "")).upper()
+    if (leg not in AC_LEGS or str(plan.get("side", "")).upper() != "BUY"
             or str(plan.get("planned_order_date", day)).split(".")[0] != day
             or st_open_forbidden(code, plan.get("name", ""))):
         return no_split
-    locked = _locked_a_allocation(day)
-    if locked and not _ts_code_aliases(locked["a_code"]) & _ts_code_aliases(code):
-        raise ValueError("A已有当日不同标的的定仓记录，禁止重复开仓")
+    locked = _locked_ac_allocation(day)
+    if locked and (locked.get("leg", "A") != leg or not _ts_code_aliases(locked["a_code"]) & _ts_code_aliases(code)):
+        raise AllocationError("A/C 已有当日不同策略或标的的定仓记录，禁止重复开仓")
+    signal_date = str(plan.get("signal_date", "")).split(".")[0]
+    if locked and leg == "C" and locked.get("signal_date") != signal_date:
+        raise AllocationError("C 定仓记录与计划信号日不符，拒绝重建")
     committed = 0.0
     if day == today_beijing().strftime("%Y%m%d"):
         state = _l_load_state()
         if state.get("date") == day:
             for item in state.get("items", []):
-                if item.get("stage") == "select" or not item.get("target_amount"):
+                if not item.get("target_amount") or (leg == "A" and item.get("stage") == "select"):
                     continue
                 committed = float(item["target_amount"])
                 if _ts_code_aliases(item.get("ts_code", "")) & _ts_code_aliases(code):
-                    raise ValueError("L已定仓同一标的，拒绝后来出现的A计划重复买入")
-                if _ts_code_aliases(item.get("al_ace_code", "")) & _ts_code_aliases(code):
-                    return str(item["ts_code"]), bool(item.get("l_allowed", False)), committed, locked
-                # L 已独立定仓，A 重建时仍给这笔 L 留足金额，不重复扣除其已成交部分。
+                    raise AllocationError("L已定仓同一标的，拒绝后来出现的A/C计划重复买入")
+                if leg == "A" and _ts_code_aliases(item.get("al_ace_code", "")) & _ts_code_aliases(code):
+                    return str(item["ts_code"]), bool(item.get("l_allowed", False)), committed, locked, ""
+                if leg == "C" and _ts_code_aliases(item.get("cl_ace_code", "")) & _ts_code_aliases(code):
+                    preference = item.get("cl_preference")
+                    if (preference not in CL_LEGS or item.get("signal_date") != signal_date
+                            or (locked and (locked.get("cl_preference") != preference
+                                            or not _ts_code_aliases(locked["l_code"]) & _ts_code_aliases(item["ts_code"])))):
+                        raise AllocationError("C/L 已定仓记录缺失或冲突，禁止扩大仓位")
+                    return str(item["ts_code"]), True, committed, locked, preference
+                # L 已独立定仓，重建时仍给 L 留足金额，不重复扣除已成交部分。
                 if not locked:
-                    return "", False, committed, {}
+                    return "", False, committed, {}, ""
     if locked:
-        return locked["l_code"], locked["allowed"], committed, locked
+        preference = locked.get("cl_preference", "")
+        if leg == "C" and locked["l_code"] and preference not in CL_LEGS:
+            raise AllocationError("C/L 定仓记录缺少有效分仓方向，禁止扩大仓位")
+        return locked["l_code"], locked["allowed"], committed, locked, preference
     signal = _l_plan_signal(day)
-    if (signal and str(plan.get("signal_date", "")).split(".")[0] == str(signal["signal_date"])
-            and _al_split_eligible(day, code, signal, load_positions())):
-        return str(signal["ts_code"]), bool(signal.get("l_allowed", False)), committed, {}
-    return "", False, committed, {}
+    if signal and signal_date == str(signal["signal_date"]):
+        held = load_positions()
+        if leg == "A" and _al_split_eligible(day, code, signal, held):
+            return str(signal["ts_code"]), bool(signal.get("l_allowed", False)), committed, {}, ""
+        if leg == "C":
+            preference = _cl_plan_preference(day, code, signal, held, mode)
+            if preference:
+                return str(signal["ts_code"]), True, committed, {}, preference
+    return "", False, committed, {}, ""
 
 
 def loss_streak_multiplier_for(today_str: str, config: dict[str, Any] | None = None) -> float:

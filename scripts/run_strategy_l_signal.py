@@ -493,7 +493,52 @@ def _can_publish(day: str, buy_date: str) -> bool:
     return day <= now.strftime("%Y%m%d") and now.strftime("%Y%m%d%H%M") < buy_date + "0910"
 
 
+def _with_cl_reference(plan: dict) -> dict:
+    """基准由晚间全量回放生成。先到的 L 计划照常发布，C/L 联开前在执行端再次校验。"""
+    if plan.get("status") != SIGNAL_READY or plan.get("l_allowed") is not True:
+        return plan
+    from src.portfolio_ace_m import cl_preference_from_plan
+
+    try:
+        ref = json.loads((ROLLING_SIGNAL_PATH.parent / "cl_reference.json").read_text(encoding="utf-8-sig"))
+        enriched = dict(plan, cl_reference=ref)
+        cl_preference_from_plan(enriched, plan["signal_date"], plan["planned_buy_date"])
+        return enriched
+    except (OSError, TypeError, KeyError, ValueError):
+        return plan
+
+
+def attach_cl_reference(day: str) -> int:
+    """共用 L 发布进程槽和 09:10 截止。绝不拿旧候选覆盖较新的对账更正。"""
+    signal = signal_by_signal_date(ROLLING_SIGNAL_PATH, day)
+    current = _read_registry_plan()
+    if not signal or not current or current.get("signal_date") != day:
+        return EXIT_NOT_READY
+    buy = current.get("planned_buy_date", "")
+    days = open_days()
+    if not _can_publish(day, buy) or dict(zip(days, days[1:])).get(day) != buy:
+        return EXIT_NOT_READY
+    keys = ("signal_date", "planned_buy_date", "strategy_leg", "l_version", "status", "ts_code",
+            "name", "branch", "generated_at", "lhb_source", "l_allowed", "l_scale")
+    if (current.get("strategy_leg") != STRATEGY_L_LEG or current.get("l_version") != L_VERSION
+            or not current.get("ts_code") or not current.get("lhb_source")
+            or any(current.get(k) != signal.get(k) for k in keys)):
+        return EXIT_NOT_READY
+    plan = _with_cl_reference({k: current[k] for k in current if k != "cl_reference"})
+    if "cl_reference" not in plan:
+        return EXIT_NOT_READY
+    if plan == current and signal.get("cl_reference") == plan["cl_reference"]:
+        return EXIT_DONE
+    if _read_registry_plan() != current:
+        return EXIT_NOT_READY
+    ok = _publish_plan(plan, signal.get("candidates", []), signal.get("diagnostics", {}),
+                       current["lhb_source"], initial_source=signal.get("lhb_initial_source"),
+                       registry=plan != current)
+    return EXIT_DONE if ok else EXIT_NOT_READY
+
+
 def _publish_plan(plan, candidates, diag, source, *, registry, initial_source=None, picks=None) -> bool:
+    plan = _with_cl_reference(plan)
     signal = {**plan, "lhb_source": source, "candidates": candidates,
               "diagnostics": {k: v for k, v in diag.items() if k != "signal_date"}}
     if initial_source is not None:
@@ -727,7 +772,12 @@ def main() -> int:
     parser.add_argument("--no-fetch", action="store_true", help="不联网，只用本地已有数据")
     parser.add_argument("--write-registry", action="store_true", help="把计划写进注册表（只在虚拟机上用）")
     parser.add_argument("--reconcile-only", action="store_true", help="对已发布的东方财富计划补做 Tushare 对账")
+    parser.add_argument("--attach-cl-only", action="store_true", help="补齐已发布计划的 C/L 固定基准")
     args = parser.parse_args()
+    if args.attach_cl_only:
+        if not args.signal_date or not args.write_registry or args.reconcile_only:
+            parser.error("--attach-cl-only 需要独立执行并指定 --signal-date 和 --write-registry")
+        return attach_cl_reference(args.signal_date)
     if args.reconcile_only:
         if args.signal_date is None:
             parser.error("--reconcile-only 需要 --signal-date")

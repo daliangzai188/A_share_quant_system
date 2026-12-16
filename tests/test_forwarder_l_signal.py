@@ -425,3 +425,31 @@ def test_main_loop_uses_the_guarded_schedulers():
     assert "run_l_signal_safely(args.mode, runner)" in source
     assert "run_close_reference_safely(args.mode, runner)" in source
     assert "            maybe_run_l_signal(args.mode, runner)" not in source
+
+
+def test_forwarder_late_cl_uses_same_process_slot_and_never_replaces_after_0910(tmp_path, monkeypatch):
+    sig, buy = DAYS[-2:]
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    monkeypatch.setattr(F, "L_SIGNAL", PATH)
+    monkeypatch.setattr(F, "l_framework_on", lambda: True)
+    monkeypatch.setattr(F, "L_PLAN_PATH", tmp_path / "l_signals_recent.json")
+    (tmp_path / ("l_done_%s.json" % sig)).touch()
+    ref = {"signal_date": sig, "planned_buy_date": buy, "preference": "C"}
+    plan = dict(signal_date=sig, planned_buy_date=buy, status="SIGNAL_READY", l_allowed=True,
+                ts_code="300001.SZ", lhb_source="tushare")
+    F.L_PLAN_PATH.write_text(json.dumps([plan]))
+    launched, runner = [], {}
+    def run(t):
+        F.maybe_run_l_signal("live", runner, now=t, days=DAYS, push=lambda *args: pytest.fail("重复推送"),
+                             popen=lambda cmd, **kw: launched.append(cmd) or _Proc(0))
+    evening = dt.datetime(2026, 11, 26, 19, tzinfo=BJ)
+    run(evening)
+    assert not launched
+    (tmp_path / "cl_reference.json").write_text(json.dumps(ref))
+    run(evening)
+    assert "--attach-cl-only" in launched[0] and "--write-registry" in launched[0]
+    run(evening)
+    assert len(launched) == 1
+    runner.clear()
+    run(dt.datetime(2026, 11, 27, 9, 10, tzinfo=BJ))
+    assert len(launched) == 1

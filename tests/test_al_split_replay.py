@@ -21,7 +21,7 @@ def _trades(plans, picks, *, normal=True, l_ok=True, l_outcome=None, m_candidate
     _, trades = replay_ace_m_l(
         DAYS, plans, {d: normal for d in DAYS}, m_candidates or {}, m_outcome or (lambda c, d: None),
         picks, l_outcome or (lambda c, d: (DAYS[DAYS.index(d) + 1], 10.0, 0.0)),
-        {d: l_ok for d in DAYS}, cash0=1_000_000.0,
+        l_ok if isinstance(l_ok, dict) else {d: l_ok for d in DAYS}, cash0=1_000_000.0,
         commission_rate=0.0, minimum_commission=0.0, transfer_rate=0.0,
         stamp_schedule=[{"start_date": "19000101", "end_date": "99991231", "rate": 0.0}],
     )
@@ -93,7 +93,8 @@ def test_old_l_at_exit_day_is_held_and_no_new_split():
 ])
 def test_m_carry_reserves_l_before_limiting_a(entry, legs, weights):
     # 第三天旧 L 已平，旧 M 仍在仓。M 占72%时只剩27.5%给 L，M 占38%时先给 L 留59.7%。
-    t = _trades({D3: [_plan(exit_date=D4)]}, {D1: [OTHER], D3: [L]},
+    # 首日 L 自停仍为 25%，使 M 有机会占到 72%。第三天 L 恢复，仍应保护 L 的优先额度。
+    t = _trades({D3: [_plan(exit_date=D4)]}, {D1: [OTHER], D3: [L]}, l_ok={D1: False, D3: True},
                 m_candidates={D1: [M]}, m_outcome=lambda c, d: (D4, entry, 0.0))
     assert t.leg.tolist() == legs
     assert t.weight.tolist() == pytest.approx(weights)

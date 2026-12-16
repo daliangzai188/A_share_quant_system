@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from src import strategy_l
+from src.portfolio_ace_m import CL_REFERENCE_VERSION
 from src.daemon import buy, buy_l, jobs, plans, qmt, state
 from src.rolling_signal_store import save_recent_signal
 from tests.daemon_testing import patch_daemon
@@ -175,7 +176,10 @@ def test_previous_l_position_still_occupies_cash_without_a_new_split(session):
 
 
 @pytest.mark.parametrize("leg", ["C", "E"])
-def test_non_a_legs_preserve_existing_targets(session, leg):
+def test_c_short_history_and_e_preserve_existing_targets(session, leg):
+    if leg == "C":
+        session.signal(cl_reference=dict(version=CL_REFERENCE_VERSION, signal_date=PREV, planned_buy_date=DAY,
+                                         C_count=0, C=[], L_count=0, L=[], preference=""))
     session.plan(leg=leg)
     assert session.resize().live_target_amount == pytest.approx(165_000)
     assert session.opening_budget()["amount"] == pytest.approx(34_000)
@@ -241,6 +245,9 @@ def test_old_ace_still_blocks_l_on_the_same_stock(session):
 @pytest.mark.parametrize("leg", ["C", "E"])
 def test_same_day_partial_ace_fill_keeps_remaining_reserve_once(session, leg):
     # 4 万已成交，16.5 万目标尚余 12.5 万。L 最多使用 19.9 - 4 - 12.5 = 3.4 万。
+    if leg == "C":
+        session.signal(cl_reference=dict(version=CL_REFERENCE_VERSION, signal_date=PREV, planned_buy_date=DAY,
+                                         C_count=0, C=[], L_count=0, L=[], preference=""))
     session.plan(leg=leg)
     session.hold(leg, A, 40_000, DAY)
     assert session.opening_budget()["amount"] == pytest.approx(34_000)
