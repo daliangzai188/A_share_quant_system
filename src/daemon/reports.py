@@ -23,6 +23,7 @@ from src.portfolio_ace_m import (
     ACE_STATIC_LEGS,
     ACE_FULL_TARGET_PCT,
     AL_A_TARGET_PCT,
+    C_RISK_LIMIT_PCT,
     GATE_FULL as ACE_GATE_FULL,
     GATE_REDUCED as ACE_GATE_REDUCED,
     M_LEG,
@@ -617,6 +618,37 @@ def _m_close_summary(signal_date: str) -> str:
         return f"统计失败：{exc}"
 
 
+def _c_candidate_status(candidate, signal_date, action_date):
+    """只读核对正式 C 的代码及两个日期，候选数量始终按原始产物统计。"""
+    if not candidate or candidate.get("strategy") != "C":
+        return "", ""
+    from src.c_risk import MISSING, c_risk_detail
+
+    try:
+        config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+        level, reason = c_risk_detail(dict(candidate, signal_date=signal_date), action_date, config, PROJECT_ROOT)
+    except (OSError, ValueError, TypeError, AttributeError):
+        level, reason = "UNKNOWN", MISSING
+    label = {"LIMIT": f"C公告风险限仓，单票上限{C_RISK_LIMIT_PCT:.0%}",
+             "BLOCK": "C公告风险排除，不开仓", "UNKNOWN": "C公告风险待核验，暂不开仓"}.get(level, "")
+    return level, (f"{label}（{reason}）" if label else "")
+
+
+def _c_close_candidate_status(signal_date, first_candidate):
+    """只有进入正式 C 计划的首选才有核验请求；A 优先时不把 C 只读候选报成缺凭据。"""
+    from src.c_risk import REQUEST
+
+    try:
+        request = json.loads((PROJECT_ROOT / REQUEST).read_text(encoding="utf-8"))
+        code = str(first_candidate).split()[0]
+        if request.get("signal_date") == signal_date and request.get("code") == code:
+            return _c_candidate_status({"strategy": "C", "ts_code": code}, signal_date,
+                                       request.get("planned_buy_date", ""))[1]
+    except (OSError, ValueError, TypeError, AttributeError, IndexError):
+        return "只读候选，开仓须通过公告风险核对"
+    return ""
+
+
 def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
     """汇总已有候选产物和组合口径，只用于终端和推送展示。"""
 
@@ -650,6 +682,10 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
                 )
                 if item["detail"]:
                     content += f"｜{item['detail']}"
+            if leg == "C" and count:
+                risk = _c_close_candidate_status(signal_date, item["first_candidate"])
+                if risk:
+                    content += "｜" + risk
             lines.append(f"┃ {labels[leg]}：{content}")
         lines.append(f"┃ ④ M 20cm强势接力：{_m_close_summary(signal_date)}")
         try:
@@ -910,10 +946,15 @@ def report_next_day_candidates() -> None:
                     logger().info("     涨停：❌ 当日涨停已炸板（炸板 %d 次），收盘未封住", open_t)
                 else:
                     logger().info("     涨停：— 当日未涨停")
-                logger().info(
-                    "     计划：策略 %s  参考价 %.2f元  %d股  预估 %.0f元",
-                    leg, ref_px, shares, amount,
-                )
+                _, risk = _c_candidate_status(
+                    {"strategy": leg.upper(), "ts_code": code}, signal_date_str, action_date_str.replace("-", ""))
+                if risk:
+                    logger().info("     C候选：%s，参考价 %.2f元", risk, ref_px)
+                else:
+                    logger().info(
+                        "     计划：策略 %s  参考价 %.2f元  %d股  预估 %.0f元",
+                        leg, ref_px, shares, amount,
+                    )
                 if leg.upper() == "C":
                     logger().info(
                         "     C分支：%s  profile=%s",
@@ -1108,6 +1149,11 @@ def _live_plan_sizing(
     """
     leg = str(final_buy.get("strategy", ""))
     cache_key = f"{leg}|{final_buy.get('ts_code', '')}|{action_date}"
+    if leg == "C":
+        level, _ = _c_candidate_status(final_buy, signal_date, action_date)
+        if level in {"BLOCK", "UNKNOWN"}:
+            return None
+        cache_key += "|" + level
     if leg in AC_LEGS:
         # 龙虎榜晚到或对账修订后，不沿用原先的单开/分仓预算。下单路径仍独立校验信号。
         try:
@@ -1223,6 +1269,7 @@ def _live_plan_sizing_uncached(
             "ace_gate_mode": sizing_mode,
             "al_joint": bool(row.get("live_al_joint", False)),
             "cl_preference": str(row.get("live_cl_preference", "")),
+            "c_risk": str(row.get("live_c_risk", "")),
             "l_self_allowed": bool(row.get("live_l_self_allowed", False)),
             "cash_bound": cash_bound,
             "available_cash": float(getattr(account, "available_cash", 0.0) or 0.0),
@@ -1255,6 +1302,10 @@ def _format_live_plan_line(
     """
     head = f"策略{final_buy['strategy']} {final_buy['ts_code']} {final_buy['name']}"
     auction_time = "09:24按实时竞价容量定量后" if str(final_buy['strategy']).upper() == "E" else "09:20"
+    if final_buy.get("c_risk") == "LIMIT":
+        head += "｜" + final_buy["c_risk_note"]
+        if not live or live.get("c_risk") != "LIMIT":
+            return f"{head}，计划开仓金额和股数待重新定仓"
     if live is None:
         return (f"{head} 名义计划{final_buy['shares']}股"
                 f"【{fallback_reason}，此为按{_planned_equity_base() / 10000:.0f}万资金模型的"
@@ -1453,7 +1504,10 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
         # ── 按正式腿序决策 ──
         final_buys: list[dict[str, Any]] = []
         note = ""
-        if _blocked_by_holding:
+        level, risk = _c_candidate_status(mode1_buys[0] if mode1_buys else None, signal_date, action_date_compact)
+        if level in {"BLOCK", "UNKNOWN"}:
+            note = f"C候选 {_format_candidate_stock(mode1_buys[0])}｜{risk}，E不递补"
+        elif _blocked_by_holding:
             final_buys = []
             note = "有旧策略仓尚未实际清空，取消衔接开仓"
         elif not mode1_buys:
@@ -1461,6 +1515,8 @@ def _log_final_decision_summary(signal_date: str, action_date_compact: str, buy_
             note = "账户无旧策略仓，A/C/E均无开仓计划"
         else:
             final_buys = mode1_buys
+            if level == "LIMIT":
+                final_buys[0].update(c_risk=level, c_risk_note=risk)
             note = "按腿序A>C>E取第一个收盘后候选"
 
         expired_buys = (
@@ -1717,7 +1773,9 @@ def _load_readonly_candidate_for_broadcast(
         return None, ""
 
     reason = str(run.get("reason", "") or "")
-    if "账户有未平仓头寸" in reason or "当前持仓阻断" in reason:
+    if "同票" in reason:
+        reason_label = "与未平仓标的同票，不递补"
+    elif "账户有未平仓头寸" in reason or "当前持仓阻断" in reason:
         reason_label = "信号生成时有持仓"
     elif "已有计划" in reason or "占用" in reason:
         reason_label = "上游策略占用"
@@ -1813,6 +1871,8 @@ def _log_decision_chain_lines(
     ]
     if blocked:
         lines.append(f"┃ ★ 不开新仓：券商仍有策略持仓｜{hold_line}")
+    elif selected_leg == "C" and not original_final_buy:
+        lines.append(f"┃ ★ C不开新仓｜{candidate_text['C']}，E不递补")
     elif execution_expired and original_final_buy:
         lines.append(
             "┃ ★ 当前不开仓：原计划"
@@ -1960,7 +2020,13 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             if str(position.get("status", "")).lower() in {"open", "sell_pending"}
         ]
         blocked = _local_position_blocks_open_plan_broadcast(positions, action_date)
-        final_buy = None if blocked else selected
+        level, risk = _c_candidate_status(selected, signal_date, action_date)
+        c_blocked = level in {"BLOCK", "UNKNOWN"}
+        if c_blocked:
+            readonly_reasons["C"] = risk
+        elif level == "LIMIT":
+            selected.update(c_risk=level, c_risk_note=risk)
+        final_buy = None if blocked or c_blocked else selected
         original_final_buy = final_buy
         # 停手日候选本来就不应成交，必须先判停手再判“错过窗口”。
         # 否则上午故障恢复后会把正常空仓误报为漏单，并丢失停手原因。
@@ -1992,7 +2058,9 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             if candidate is None:
                 candidate_text[leg] = "不触发｜无候选"
                 continue
-            if blocked:
+            if leg == "C" and c_blocked:
+                status_text = risk
+            elif blocked:
                 status_text = "不触发（当前有持仓）"
             elif execution_expired and leg == selected_leg:
                 status_text = "不触发（已过执行窗口）"
@@ -2001,7 +2069,7 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             elif equity_curve_stop_reason and leg == selected_leg:
                 status_text = f"不触发（{stop_label(equity_curve_stop_reason)}）"
             elif leg == actual_leg:
-                status_text = "成立"
+                status_text = "成立" + (f"｜{risk}" if level == "LIMIT" else "")
             elif leg in readonly_candidates:
                 status_text = (
                     f"不触发（{readonly_reasons.get(leg) or '未生成正式计划'}）"
@@ -2032,6 +2100,7 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             "computed_at": now_beijing().strftime("%Y-%m-%d %H:%M:%S"),
             # 以下仅供通知解释，不进入正式候选、定仓或交易门禁。
             "ace_blocked_by_holdings": blocked,
+            "c_blocked_code": selected["ts_code"] if c_blocked else "",
             "broadcast_candidates": broadcast_candidates,
             "readonly_candidate_reasons": readonly_reasons,
             "candidate_artifacts": _plan_candidate_artifacts(signal_date),
@@ -2133,6 +2202,12 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
             return "", ""
         if _close_data_block_reason(load_json_config(PROJECT_ROOT / "config" / "config.json"), str(action_date)):
             return "M不开新仓（收盘数据核对未通过）。", ""
+        blocked_codes = _ts_code_aliases((plan or {}).get("c_blocked_code", ""))
+        if blocked_codes and signal.get("candidates"):
+            keep = [c for c in signal["candidates"] if not blocked_codes & _ts_code_aliases(c.get("ts_code", ""))]
+            if not keep:
+                return "M：候选均与C公告风险标的同票，不开新M。", ""
+            signal = dict(signal, candidates=keep)
         now = now_beijing()
         return m_plan_notice(
             signal, action_date=action_date, ace_active=ace_active or has_open_local_position("ACE"),
@@ -2148,7 +2223,22 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
         return "", ""
 
 
+def _recheck_c_notice(plan):
+    """通知可能沿用早先计划。凭据修订后不可显示旧金额，也不可从这里恢复已撤销的计划。"""
+    buy = plan.get("final_buy")
+    level, note = _c_candidate_status(buy, plan.get("signal_date"), plan.get("action_date"))
+    if level in {"BLOCK", "UNKNOWN"}:
+        candidates = dict(plan.get("broadcast_candidates") or {}, C=buy)
+        reasons = dict(plan.get("readonly_candidate_reasons") or {}, C=note)
+        return dict(plan, final_buy=None, live_sizing=None, c_blocked_code=buy["ts_code"],
+                    broadcast_candidates=candidates, readonly_candidate_reasons=reasons)
+    if level == "LIMIT":
+        return dict(plan, final_buy=dict(buy, c_risk=level, c_risk_note=note))
+    return plan
+
+
 def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: bool = False) -> tuple[str, str, dict[str, str]]:
+    plan = _recheck_c_notice(plan)
     action = str(plan.get("action_date", ""))
     label = "明日" if occasion == "收盘" else "今日"
     fb = plan.get("final_buy")
@@ -2202,6 +2292,8 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     else:
         phase = "方案甲判定无效"
         phase_line = f"【{phase}】ACE禁止新开仓；M按独立规则判断。"
+    if fb and fb.get("c_risk") == "LIMIT" and gate_mode in (ACE_GATE_FULL, ACE_GATE_REDUCED):
+        phase_line = f"【{phase}】{fb['c_risk_note']}，原规则目标更低时按低值，不向L转移差额。"
     sizing_mode = (plan.get("live_sizing") or {}).get("ace_gate_mode")
     plan_stop = "" if is_close_data_reason(str(equity_curve_stop_reason or "")) else equity_curve_stop_reason
     if fb and (gate_mode not in (ACE_GATE_FULL, ACE_GATE_REDUCED) or plan_stop):

@@ -12,7 +12,7 @@ from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing
 from src.open_plan_notification import ace_notice_has_plan, l_plan_details
 from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, position_in_family
-from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, logger
+from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, _ts_code_aliases, logger
 from src.daemon.state import _position_manual_exit_only, load_positions
 from src.daemon.plans import (
     L_SIGNAL_RECENT_PATH, _al_split_eligible, _cl_plan_preference, framework_from_config,
@@ -41,6 +41,10 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         now = now_beijing()
         window_closed = (str(action_date) < now.strftime("%Y%m%d")
                          or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= L_POV_END_TIME))
+        if (signal and not window_closed and not has_open_local_position(L_LEG)
+                and _ts_code_aliases(signal.get("ts_code")) & _ts_code_aliases(plan.get("c_blocked_code"))):
+            return ("L：首选与C公告风险标的同票，不开L、不递补。", "",
+                    {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak})
         cl_preference = ""
         if (buy.get("strategy") == "C" and signal and not window_closed and not plan.get("execution_expired")
                 and not st_open_forbidden(buy.get("ts_code", ""), buy.get("name"))

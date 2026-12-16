@@ -385,6 +385,11 @@ def _l_buy_triggers(
     return triggers
 
 
+def _c_forbidden(blocked, day, code):
+    """证券代码按六位主码比较，兼容 QMT 成交汇总没有交易所后缀的情形。"""
+    return any(c.partition(".")[0] == code.partition(".")[0] for c in blocked.get(day, ()))
+
+
 def _l_missing_triggers(
     l_reference: Any,
     l_buys: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -394,6 +399,7 @@ def _l_missing_triggers(
     *,
     start: str,
     end: str,
+    blocked_c_codes: Mapping[str, set[str]] | None = None,
 ) -> list[ReviewTrigger]:
     """L漏单：首选可买且不与ACE计划/持仓、M持仓冲突，账户里没有L，实盘却没买。
 
@@ -422,7 +428,7 @@ def _l_missing_triggers(
         # 各腿原始计划不等于可执行的新开仓计划：旧ACE仓仍占用时，新信号已经被阻断。
         if not any(b["leg"] not in (M_LEG, L_LEG) for b in held):
             avoid |= {str(c) for c in (ace_plan_codes or {}).get(day, [])}
-        if code in avoid:
+        if code in avoid or _c_forbidden(blocked_c_codes or {}, day, code):
             continue
         triggers.append(ReviewTrigger(
             f"alignment:l_missing:{day}:{code}", "实盘执行",
@@ -443,6 +449,8 @@ def alignment_triggers(
     ace_plan_codes: Mapping[str, Iterable[str]] | None = None,
     ace_m_l_start: str = "",
     l_reference: Any = None,
+    blocked_c_codes: Mapping[str, set[str]] | None = None,
+    excluded_c_dates: Iterable[str] = (),
 ) -> list[ReviewTrigger]:
     """实盘逐笔与正式规则（单账户回放）对照。
 
@@ -470,6 +478,8 @@ def alignment_triggers(
     "candidates": [{"ts_code", "name", "buy_open", "buy_limit_up"}, ...按排名先后]}；
     拿不到候选单时，相关的那一笔报“没有被检查”，不当成没问题。
     ace_plan_codes：每个行动日A/C/E各腿计划过的全部股票（M会回避，不能据此说M买错了顺序）。
+    blocked_c_codes：实盘逐日凭据禁止的 C 同票，M/L 也不能买。excluded_c_dates 为首选 C 受阻且
+    E 不递补的日期，其他股票按无新 ACE 计划核对，旧仓和真实买入仍然约束 M/L。
     """
 
     stops = {str(date) for date in stop_dates}
@@ -489,10 +499,17 @@ def alignment_triggers(
     def l_rules(date: str) -> bool:
         return bool(l_start) and date >= l_start
 
+    blocked = blocked_c_codes or {}
+    removed = set(excluded_c_dates)
+    if removed:
+        ace_plan_codes = {d: codes for d, codes in (ace_plan_codes or {}).items() if d not in removed}
+    violations = set()
     actual: dict[tuple[str, str], str] = {}
     m_buys: dict[str, list[dict[str, Any]]] = {}
     l_buys: dict[str, list[dict[str, Any]]] = {}
     for buy in _live_buys(window):
+        if _c_forbidden(blocked, buy["date"], buy["code"]):
+            violations.add((buy["date"], buy["code"], buy["leg"]))
         if buy["leg"] == M_LEG and ace_m_rules(buy["date"]):
             m_buys.setdefault(buy["date"], []).append(buy)
         elif buy["leg"] == L_LEG and l_rules(buy["date"]):
@@ -502,6 +519,11 @@ def alignment_triggers(
     history = _live_buys(live) if (rule_start or l_start) and "execution_status" in live.columns else []
 
     triggers: list[ReviewTrigger] = []
+    for date, code, leg in sorted(violations):
+        triggers.append(ReviewTrigger(
+            f"alignment:c_blocked:{date}:{code}:{leg}", "实盘执行",
+            f"{date}C公告风险凭据要求排除或待核验，实盘却买入了{leg}腿{code}，M、L也应回避同票",
+        ))
     for (date, code), leg in sorted(planned.items()):
         if (date, code) not in actual:
             reason = "漏单、没成交，或当天可用额度不够买一手" if ace_m_rules(date) else "漏单或没成交"
@@ -515,7 +537,7 @@ def alignment_triggers(
                 f"alignment:stop_day:{date}:{code}", "实盘执行",
                 f"{date}是停手日，实盘却买入了{leg}腿{code}",
             ))
-        elif (date, code) not in planned:
+        elif (date, code) not in planned and (date, code, leg) not in violations:
             triggers.append(ReviewTrigger(
                 f"alignment:extra:{date}:{code}", "实盘执行",
                 f"{date}实盘买入了{leg}腿{code}，正式规则当天没有这笔",
@@ -526,6 +548,7 @@ def alignment_triggers(
         held_ace = {b["code"] for b in held if b["leg"] not in (M_LEG, L_LEG)}
         bought_ace = {code for day, code in actual if day == date}
         planned_ace = {str(code) for code in (ace_plan_codes or {}).get(date, [])}
+        skipped = {alias for c in blocked.get(date, ()) for alias in (c, c.partition(".")[0])}
         l_codes = ({b["code"] for b in held if b["leg"] == L_LEG} | {b["code"] for b in l_buys.get(date, [])}
                    if l_rules(date) else set())
         rows = sorted(m_buys[date], key=lambda b: b["code"])
@@ -534,7 +557,7 @@ def alignment_triggers(
             triggers.extend(_m_buy_triggers(
                 buy,
                 ace_codes=held_ace | bought_ace,
-                excused=held_ace | bought_ace | planned_ace | bought_m | l_codes,
+                excused=held_ace | bought_ace | planned_ace | bought_m | l_codes | skipped,
                 m_held=[b["code"] for b in held if b["leg"] == M_LEG],
                 m_reference=m_reference,
             ))
@@ -581,7 +604,7 @@ def alignment_triggers(
     if l_start:
         triggers.extend(_l_missing_triggers(
             l_reference, l_buys, history, actual, ace_plan_codes,
-            start=max(str(start), l_start), end=str(end)))
+            start=max(str(start), l_start), end=str(end), blocked_c_codes=blocked))
     return triggers
 
 

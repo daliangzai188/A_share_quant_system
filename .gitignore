@@ -144,3 +144,9 @@ tools/vmtools/*.png
 tools/vmtools/*.bmp
 tools/vmtools/*.npy
 tools/vmtools/*.log
+
+# C 候选风险只跟踪截至 2026-12-14 已冻结的事实表。外部逐日核验归档只同步，不进 git。
+!data/reference/
+data/reference/*
+!data/reference/c_risk_history.csv
+reports/c_risk/

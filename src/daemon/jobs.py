@@ -9,6 +9,7 @@ import datetime
 import threading
 from typing import Any
 
+from src.portfolio_ace_m import FRAMEWORK_ACE_M_L
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.daemon.common import (
@@ -29,10 +30,12 @@ from src.daemon.state import (
 from src.daemon.plans import (
     AllocationError,
     _ac_allocation,
+    _checked_c_order_cap,
     _combined_open_action_for_current_mode,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
     has_combined_action,
+    framework_from_config,
     has_open_local_position,
     has_position_bought_today,
     load_combined_decisions,
@@ -307,6 +310,13 @@ def _premarket_buy_one_order(
         hard_cap_amount = to_float(row.get("live_hard_cap_amount", 0.0))
         equity_snapshot = to_float(row.get("live_equity_snapshot", 0.0))
         available_cash_snapshot = to_float(row.get("live_available_cash_snapshot", 0.0))
+        c_cap = _checked_c_order_cap(row, today_str, config, _ac_allocation(row, today_str),
+                                     equity_snapshot, target_actual_amount, hard_cap_amount, equity_snapshot)
+        if c_cap is not None:
+            if _broker_position_quantity_and_cost(positions_live, ts_code)[0] > 0:
+                logger().warning("C 限仓同票已有持仓，禁止再次竞价预挂 %s。", ts_code)
+                return
+            hard_cap_amount = min(hard_cap_amount, c_cap)
         qty_by_hard_cap = _floor_buy_quantity_by_amount(hard_cap_amount, price, 100)
         if qty_by_hard_cap < qty:
             logger().warning(
@@ -823,7 +833,9 @@ def startup_catchup_opening_buy() -> None:
         # 新建普通开盘买单。恢复后若确实零成交，再继续下方E延迟开仓判断。
         logger().warning("启动补检：发现09:20遗留待确认买单，先恢复真实成交与终态，不追补新普通买单。")
         job_opening_buy(recovery_only=True)
-        if has_position_bought_today() or has_open_local_position() or _pov_active_today():
+        # 先等在途委托核清。新框架下 M/L 异票持仓不占用 E 资格，实际提交前仍重查同票及余额。
+        family = "ACE" if framework_from_config() == FRAMEWORK_ACE_M_L else None
+        if load_pending_buys() or has_position_bought_today(family) or has_open_local_position(family) or _pov_active_today():
             return
     if not (datetime.time(9, 20) <= now.time() < datetime.time(14, 55)):
         return

@@ -63,7 +63,9 @@ def _pipeline_running() -> bool:
 
 def _data_signature(reference: dict[str, Any]) -> str:
     """参考数据生成时间 + 参与比对的QMT文件内容：都没变就不必重比（QMT里少读几千行）。"""
-    digest = hashlib.sha1(reference_digest(reference).encode("ascii"))
+    # C 凭据另行按代码和日期核验，行情本身未变时不重复核对和修复。
+    market = {k: v for k, v in reference.items() if k != "c_risk"}
+    digest = hashlib.sha1(reference_digest(market).encode("ascii"))
     digest.update(str(reference.get("generated_at", "")).encode("utf-8"))
     raw = PROJECT_ROOT / "data" / "raw"
     paths = [raw / "limit_list" / ("%s.csv" % d) for d in sorted(reference.get("limit_lists") or {})]
@@ -250,16 +252,55 @@ def _fail(signal_date: str, action_date: str, entry: dict[str, Any], status: str
     return status
 
 
+def _c_review_notice(config, day, now):
+    """候选凭据晚于收盘计划送达时，用同一正式决策链更新一次；失败下轮重试。"""
+    from src.c_risk import REQUEST, c_risk_detail
+    path = PROJECT_ROOT / REQUEST
+    if not config.get("c_risk_enabled") or not path.is_file():
+        return
+    req = json.loads(path.read_text(encoding="utf-8"))
+    if not req or req.get("signal_date") != day:
+        return
+    action = req["planned_buy_date"]
+    if now.strftime("%Y%m%d%H%M") >= action + "0850":
+        return
+    entry = dict(read_status(PROJECT_ROOT).get(day) or {})
+    if entry.get("c_notice") == req or entry.get("action_date") != action:
+        return
+    level, _ = c_risk_detail(dict(strategy_leg="C", ts_code=req["code"], signal_date=day),
+                             action, config, PROJECT_ROOT)
+    if level == "UNKNOWN":
+        return
+    plan = reports._log_decision_chain_summary(day)
+    if not plan or plan.get("action_date") != action:
+        return
+    title, body, sections = reports._render_open_plan_notice(plan, "收盘")
+    last = reports.read_open_plan_push(reports._PLAN_PUSH_STATE).get("close_plan") or {}
+    if last.get("action_date") != action or last.get("sections") != sections:
+        if not reports.deliver_open_plan_notice(reports._PLAN_PUSH_STATE, action, "收盘",
+                                                title, body, sections, _notify, force=True):
+            return
+    entry["c_notice"] = req
+    entry["c_level"] = level
+    _write(day, entry, now)
+
+
 def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     """做一轮核对；返回这一轮的结论（测试用）。"""
     now = now or now_beijing()
-    settings = settings_from_config(load_json_config(PROJECT_ROOT / "config" / "config.json"))
+    config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+    settings = settings_from_config(config)
     if not settings["enabled"]:
         return "disabled"
     _push_stale_note(now, settings)
     signal = _expected_signal_date()
     result = _check_close_data(now, settings, signal)
     _push_stale_followup(now, settings, signal, result)
+    if result in VERIFIED:
+        try:
+            _c_review_notice(config, signal.strftime("%Y%m%d"), now)
+        except Exception as exc:
+            logger().warning("C候选核验结果播报异常，下轮重试：%s", exc)
     return result
 
 

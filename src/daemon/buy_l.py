@@ -53,6 +53,7 @@ from src.daemon.state import (
     load_pending_buys, load_positions,
 )
 from src.daemon.plans import (
+    _blocked_c_aliases,
     AllocationError,
     _ace_gate_mode_for,
     _combined_open_action_for_current_mode,
@@ -337,6 +338,7 @@ def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal:
     竞价单实际能挂多少另按当时可用资金封顶，差额开盘后补（_l_cash_capped_quantity）。
     其它时候（09:30 后重新定仓）ACE 的竞价残单已撤、成交已记账，照原来的算法，不加回。
     """
+    ctx["avoid"].update(_blocked_c_aliases(today_str, config))
     mode = _ace_gate_mode_for(today_str)
     allowed = bool(signal.get("l_allowed", False))
     held = ctx.get("held", [])
@@ -380,6 +382,8 @@ def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal:
     if locked:
         # A 单开锁定后，迟到的 L 还需预留 A 的硬顶。C 平手、短历史及停手仍按原目标预留。
         amount = locked["target"] if joint or locked.get("leg") == "C" else locked["hard"]
+        # C 风险限仓节省的资金当日保留现金，不能在竞价或补仓时转给 L。
+        amount = max(amount, float(locked.get("c_reserved", 0.0)))
         reserve = max(reserve, amount - ctx.get("bought_today", 0.0))
     excess = 0.0
     credited = frozen
@@ -630,7 +634,7 @@ def job_l_after_auction() -> None:
             if has_open_local_position(L_LEG):
                 return
             signal = _l_signal_for_today(today_str)
-            if signal is None:
+            if signal is None or _ts_code_aliases(signal.get("ts_code", "")) & _blocked_c_aliases(today_str, config):
                 return
             state = {"date": today_str, "items": [{"ts_code": "", "stage": "select", "signal": signal, "order_ids": [],
                                                    "filled_qty": 0, "cost_amt": 0.0, "slice_no": 0, "done": False}],
@@ -832,6 +836,9 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     code, name = str(item["ts_code"]), str(item.get("name", ""))
     if item.get("prefill_order_id") and not item.get("prefill_settled"):
         _l_settle_prefill(item, broker_cfg)
+    if _ts_code_aliases(code) & _blocked_c_aliases(today_str, config):
+        item["done"], item["done_reason"] = True, "同票命中 C 风险排除，停止补仓"
+        return
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
         quote = adapter.get_full_tick([code]).get(code)

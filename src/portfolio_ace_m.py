@@ -46,6 +46,7 @@ REMARK_LEG_MATCH_ORDER = ("E", "D", "A", "C")   # 仅用于识别历史委托备
 
 ACE_FULL_TARGET_PCT = 0.825
 ACE_REDUCED_TARGET_PCT = 0.20
+C_RISK_LIMIT_PCT = 0.10               # C 次级风险仅收紧已分配目标、硬顶，不转给同日 L
 ACE_HARD_MARGIN_PCT = 0.025
 ACE_FULL_HARD_CAP_PCT = 0.85          # 方案甲允许时的单票硬顶 = 82.5%目标 + 2.5个百分点
 ACE_MIN_ACCEPT_RATIO = 0.80 / 0.825     # 原 80% 验收线 / 82.5% 目标，按目标等比例缩放
@@ -314,7 +315,8 @@ def ace_base_target_pct(mode: str) -> float:
 
 def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float = 0.0,
                streak_mult: float = 1.0, al_joint: bool = False,
-               l_self_allowed: bool = False, cl_preference: str = "") -> dict[str, float]:
+               l_self_allowed: bool = False, cl_preference: str = "",
+               c_risk_limited: bool = False) -> dict[str, float]:
     """返回 ACE 本次开仓的目标/硬顶/验收比例（相对总资产）与对应金额。
 
     m_value：M 当前持仓（本系统 M 仓）的市值；ACE 不得挤占 M 已用资金。
@@ -340,8 +342,13 @@ def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float 
     target_pct = min(base, room)
     # 甲停手时仍先留 A 的 20% 目标，只收紧可能挤占 L 预算的浮动额度。
     hard_pct = min(base + ACE_HARD_MARGIN_PCT, max(target_pct, hard_room)) if base > 0 else 0.0
+    # 分仓、停手与连亏先按原规则计算。C 风险上限只能减仓，不能把小仓位提高到上限。
+    uncapped_target = ta * target_pct
+    if c_risk_limited:
+        target_pct = min(target_pct, C_RISK_LIMIT_PCT)
+        hard_pct = min(hard_pct, C_RISK_LIMIT_PCT)
     min_pct = target_pct * ACE_MIN_ACCEPT_RATIO
-    return {
+    result = {
         "mode_target_pct": base,
         "m_pct": m_pct,
         "target_pct": target_pct,
@@ -351,6 +358,9 @@ def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float 
         "hard_amount": ta * hard_pct,
         "min_amount": ta * min_pct,
     }
+    if c_risk_limited:
+        result["uncapped_target_amount"] = uncapped_target
+    return result
 
 
 def m_position_pct(ace_active_today: bool, framework: str = FRAMEWORK_ACE_M) -> float:

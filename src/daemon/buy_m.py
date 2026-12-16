@@ -28,8 +28,9 @@ from src.daemon.common import (
     logger,
     next_n_trade_days,
 )
-from src.daemon.state import _m_load_state, _m_save_state, _record_live_buy, load_pending_buys, load_positions
+from src.daemon.state import _m_load_state, _m_save_state, _pov_load_state, _record_live_buy, load_pending_buys, load_positions
 from src.daemon.plans import (
+    _blocked_c_aliases,
     _ace_gate_mode_for,
     _combined_open_action_for_current_mode,
     _limit_up_pct_for_stock,
@@ -113,7 +114,20 @@ def _m_live_enabled(config: dict[str, Any]) -> bool:
     )
 
 
-def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float) -> dict[str, Any]:
+def _active_c_commitment(today_str: str, config: dict, pending=None) -> bool:
+    """C 风控后续阻断不能释放已提交的竞价或尚在校准的承诺。昨天和已收口的 POV 不占今天。"""
+    if not config.get("c_risk_enabled") or today_str != today_beijing().strftime("%Y%m%d"):
+        return False
+    orders = load_pending_buys() if pending is None else pending
+    if any(str(order.get("strategy_leg", "")).strip().upper() == "C" for order in orders):
+        return True
+    state = _pov_load_state()
+    return state.get("date") == today_str and any(
+        str(it.get("strategy_leg", "")).strip().upper() == "C" and not it.get("done")
+        for it in state.get("items", []))
+
+
+def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float, *, config=None) -> dict[str, Any]:
     """ACE今日是否占用资金（有可执行开仓动作或已有ACE持仓）、ACE相关股票、需为ACE预留的未成交目标金额。"""
 
     ace_codes: set[str] = set()
@@ -151,15 +165,18 @@ def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float) ->
         reserve = max(0.0, limits["target_amount"] - bought_today)
     # ACE今日已挂、待确认的买单（09:20竞价种子单等）冻结的钱：已从可用资金扣掉，M按现金定仓时不再重复预留
     frozen = 0.0
+    pending = None
     try:
+        pending = load_pending_buys()
         frozen = sum(
             float(order.get("qty", 0) or 0) * float(order.get("ref_price", 0) or 0)
-            for order in load_pending_buys()
+            for order in pending
             if str(order.get("strategy_leg", "")).strip().upper() != M_LEG
         )
     except Exception as exc:
         logger().warning("读取ACE待成交买单失败，M按现金定仓时照旧全额给ACE预留：%s", exc)
-    return {"active": plan_active or bool(held_ace), "plan_active": plan_active, "codes": ace_codes,
+    active = plan_active or bool(held_ace) or _active_c_commitment(today_str, config or {}, pending)
+    return {"active": active, "plan_active": plan_active, "codes": ace_codes,
             "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen}
 
 
@@ -197,11 +214,13 @@ def _m_sizing_snapshot(broker_cfg: dict, config: dict, today_str: str, codes: li
 def _m_plan_budget(item: dict, signal: dict | None, config: dict, today_str: str, ctx: dict, extras: dict,
                    account: Any, positions_live: Any) -> dict[str, float]:
     """竞价、选股重试和 L 释放预留统一定仓。首次双计划锁住 L 代码和 M 金额上限。"""
+    banned = _blocked_c_aliases(today_str, config)
+    ctx["codes"].update(banned)
     if extras["on"] and signal and not item.get("ml_l_code") and _l_live_enabled(config):
         # 优先用同一资金快照里的 L 计划；L 未预挂、状态尚未落盘时读取当日正式信号。
         plan = extras.get("l_plan") or _l_signal_for_today(today_str) or {}
         l_code = str(plan.get("ts_code", ""))
-        if l_code and not st_open_forbidden(l_code, plan.get("name", "")):
+        if l_code and not (_ts_code_aliases(l_code) & banned) and not st_open_forbidden(l_code, plan.get("name", "")):
             old_l = any(
                 str(pos.get("status", "")).lower() in {"open", "sell_pending"}
                 and position_in_family(pos, L_LEG) and str(pos.get("buy_date", "")) != today_str
@@ -210,7 +229,8 @@ def _m_plan_budget(item: dict, signal: dict | None, config: dict, today_str: str
             if not old_l:
                 ctx["codes"].update(_ts_code_aliases(l_code))
             m_codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", [])
-                       if not st_open_forbidden(c.get("ts_code", ""), c.get("name", ""))]
+                       if not (_ts_code_aliases(c.get("ts_code", "")) & banned)
+                       and not st_open_forbidden(c.get("ts_code", ""), c.get("name", ""))]
             if ml_joint_plan(ace_mode=_ace_gate_mode_for(today_str), l_self_allowed=plan.get("l_allowed"),
                              m_signal_date=signal.get("signal_date", ""), l_signal_date=plan.get("signal_date", ""),
                              l_code=l_code, m_codes=m_codes, has_old_position=old_l):
@@ -244,7 +264,7 @@ def _m_refresh_target_after_l(item: dict[str, Any], broker_cfg: dict, config: di
     if not extras["on"] or not extras["l_finalized"] or extras["l_unfilled"] > 0:
         return
     total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
-    ctx = _m_ace_context(today_str, positions_live, total_asset)
+    ctx = _m_ace_context(today_str, positions_live, total_asset, config=config)
     budget = _m_plan_budget(item, None, config, today_str, ctx, extras, account, positions_live)
     filled_amount = float(item.get("auction_cost", 0.0) or 0.0) + float(item.get("cost_amt", 0.0) or 0.0)
     new_target = max(0.0, min(budget["by_pct"], budget["by_total_cap"], filled_amount + budget["by_cash"]))
@@ -404,7 +424,7 @@ def job_m_premarket_buy() -> None:
             log.warning("[M] 券商仍有M旧仓，今日M不开新仓。")
             return
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
-        ctx = _m_ace_context(today_str, positions_live, total_asset)
+        ctx = _m_ace_context(today_str, positions_live, total_asset, config=config)
         if extras["on"] and ctx["active"]:
             log.info("[M] ACE+M+L：ACE今日有开仓计划或持仓，M今日不开仓。")
             return
@@ -593,7 +613,7 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", []) if str(c.get("ts_code", ""))]
         account, positions_live, quotes, extras = _m_sizing_snapshot(broker_cfg, config, today_str, codes)
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
-        ctx = _m_ace_context(today_str, positions_live, total_asset)
+        ctx = _m_ace_context(today_str, positions_live, total_asset, config=config)
         if extras["on"] and ctx["active"]:
             item["done"], item["done_reason"] = True, "ACE今日有开仓计划或持仓，M今日不开仓（ACE+M+L）"
             return
@@ -623,6 +643,12 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     code, name = str(item["ts_code"]), str(item.get("name", ""))
     if item.get("prefill_order_id") and not item.get("prefill_settled"):
         _m_settle_prefill(item, broker_cfg)
+    if _ts_code_aliases(code) & _blocked_c_aliases(today_str, config):
+        item["done"], item["done_reason"] = True, "同票命中 C 风险排除，停止补仓"
+        return
+    if framework_from_config(config) == FRAMEWORK_ACE_M_L and _active_c_commitment(today_str, config):
+        item["done"], item["done_reason"] = True, "C 仍有待确认委托或开盘补仓，停止 M 补仓"
+        return
     if float(item.get("l_reserved", 0.0) or 0.0) > 0:
         try:
             _m_refresh_target_after_l(item, broker_cfg, config, today_str)

@@ -457,6 +457,8 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     except (ImportError, OSError, ValueError, TypeError, KeyError, AttributeError, zlib.error) as exc:
         log('L close budget unavailable for %s: %s' % (signal_date, exc))
         budget_text = '预计开仓比例和金额待盘前核定（收盘定仓数据未核实）。'
+    if budget_text.startswith('C公告风险排除同票'):
+        return ('📋 %sL不开仓：%s' % (label, name), '%s。%s%s' % (head, budget_text, source_note))
     if budget_text.startswith('C、L分仓待核验'):
         return ('⚠️ %sL计划待核验：%s' % (label, name),
                 '%s，计划买入日%s。%s%s' % (head, when, budget_text, source_note))
@@ -810,6 +812,20 @@ def run_duty_safely(runner: dict, error_key: str, label: str, duty, *args, **kwa
             runner[error_key] = text
             log('%s scheduling failed, other forwarder duties continue: %s' % (label, text))
         return False
+
+
+def run_candidate_risk(mode: str, runner: dict) -> None:
+    if mode != 'live' or (runner.get('cr_proc') is None and time.time() < runner.get('cr_check_at', 0)):
+        return
+    runner['cr_check_at'] = time.time() + 60
+    import qn_c_risk_task
+    now = dt.datetime.now(BJ)
+    days = open_dates()
+    sig = close_ref_window(now, days)
+    if now.strftime('%Y%m%d') in days and '1500' <= now.strftime('%H%M') < '1540':
+        sig = now.strftime('%Y%m%d')
+    buy = next((day for day in days if day > sig), '') if sig else ''
+    qn_c_risk_task.tick(ROOT, STATE_DIR, runner, sig, buy, qn_state_sink.read_committed_snapshot, l_push)
 
 
 def run_close_reference_safely(mode: str, runner: dict, **kwargs) -> None:
@@ -1172,7 +1188,9 @@ def main() -> None:
         if not args.once:
             run_checks_safely(args.mode, runner)
             run_l_signal_safely(args.mode, runner)
-            run_close_reference_safely(args.mode, runner)
+            run_duty_safely(runner, 'cr_error', 'C candidate review', run_candidate_risk, args.mode, runner)
+            if not runner.get('cr_attaching'):
+                run_close_reference_safely(args.mode, runner)
         if time.time() - beat > 600:
             beat = time.time()
             log('alive: %d log files watched%s' % (len(state.get('offsets', {})), (

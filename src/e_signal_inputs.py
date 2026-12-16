@@ -6,12 +6,15 @@ SCORED_PATH 仍在导入时决定用实盘打分文件还是历史打分文件�
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pandas as pd
 
 from src.market_rules import market_segment
+from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, portfolio_framework, position_in_family
+from src.strategy_identity import normalize_strategy_record
 from src.strategy_e import build_live_e_candidates
 
 PROJECT_ROOT = Path(__file__).absolute().parents[1]
@@ -21,6 +24,39 @@ CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
 LIVE_SCORED_PATH = PROJECT_ROOT / "data" / "processed" / "live_limit_up_fill_scored.csv"
 HIST_SCORED_PATH = PROJECT_ROOT / "data" / "processed" / "limit_up_fill_scored.csv"
 SCORED_PATH = LIVE_SCORED_PATH if LIVE_SCORED_PATH.exists() else HIST_SCORED_PATH
+
+
+def load_position_records(path: Path) -> list[dict]:
+    """与守护进程一致，首次尚无账本可按空仓，已有账本损坏不得当成空仓。"""
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+        raise ValueError("positions.json 必须是持仓记录列表")
+    return [normalize_strategy_record(row) for row in rows]
+
+
+def e_position_block_reason(positions: list[dict], config: dict, ts_code: str = "") -> str:
+    """只对 ACE+M+L 放开已知 M/L 异票旧仓。无标的时先查资金族，首选确定后再查同票。"""
+    parallel = portfolio_framework(config) == FRAMEWORK_ACE_M_L
+    selected = str(ts_code or "").strip().upper().split(".")[0]
+    for row in positions:
+        status = str(row.get("status", "")).strip().lower()
+        if status == "closed":
+            continue
+        leg = str(row.get("strategy_leg") or "未知")
+        code = str(row.get("ts_code") or "").strip().upper()
+        if status not in {"open", "sell_pending"}:
+            return f"{leg} {code} 持仓状态未知，E不触发"
+        if not parallel or position_in_family(row, "ACE"):
+            return f"账户有未平仓头寸，E不触发；持仓={leg} {code}，计划退出日={row.get('planned_exit_date', '?')}"
+        symbol = code.split(".")[0]
+        if not (len(symbol) == 6 and symbol.isdigit()):
+            return f"{leg} 旧仓代码未知，无法核对同票，E不触发"
+        if selected == symbol:
+            return f"E首选与{leg}未平仓标的{code}同票，E不买入、不递补"
+    return ""
 
 
 def load_open_dates() -> list[str]:

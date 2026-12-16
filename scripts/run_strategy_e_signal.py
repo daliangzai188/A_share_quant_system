@@ -59,11 +59,14 @@ from src.strategy_e import (
     load_e_spec,
     resolve_exit_offset,
 )
-from src.strategy_identity import ACTIVE_E_VARIANT, STRATEGY_E_LEG, normalize_strategy_record
+from src.strategy_identity import ACTIVE_E_VARIANT, STRATEGY_E_LEG
+from src.utils.config import load_json_config
 from src.portfolio_ace_m import AC_LEGS, ACE_FULL_TARGET_PCT
 from src.e_signal_inputs import (  # 2026-11-14 搬到 src，供实盘组合和流水线⑥共用
     SCORED_PATH,
     compute_segment_retreat_states,
+    e_position_block_reason,
+    load_position_records,
     load_e_candidates,
     next_trade_day,
 )
@@ -119,17 +122,8 @@ E_RESEARCH_AUDIT = {
 # ── A/C 空闲状态检测 ─────────────────────────────────────────────────────────
 
 def load_open_positions() -> list[dict[str, Any]]:
-    if not POSITIONS_PATH.exists():
-        return []
-    try:
-        data = json.loads(POSITIONS_PATH.read_text(encoding="utf-8"))
-        return [
-            normalize_strategy_record(p)
-            for p in (data if isinstance(data, list) else [])
-            if str(p.get("status", "")) == "open"
-        ]
-    except Exception:
-        return []
+    return [row for row in load_position_records(POSITIONS_PATH)
+            if str(row.get("status", "")).strip().lower() != "closed"]
 
 
 def has_ac_planned_order(signal_date: str, legs: tuple[str, ...]) -> bool:
@@ -162,14 +156,6 @@ def has_ac_planned_order(signal_date: str, legs: tuple[str, ...]) -> bool:
         except Exception:
             pass  # 可以忽略：读不了的计划文件跳过，按没有A/C计划处理；次日组合状态机按真实计划文件再裁决
     return False
-
-
-def has_existing_open_position(open_positions: list[dict[str, Any]]) -> bool:
-    """账户是否持有任何未平仓头寸（含历史持仓及待手动处理的旧仓）。"""
-    return len(open_positions) > 0
-
-
-# ── E 候选筛选 ───────────────────────────────────────────────────────────────
 
 
 # ── 信号输出 ──────────────────────────────────────────────────────────────────
@@ -294,7 +280,7 @@ def save_run_status(
 
     if dry_run:
         return
-    if status in (NO_CANDIDATE, NO_SIGNAL_OCCUPIED):
+    if status in (NO_CANDIDATE, NO_SIGNAL_OCCUPIED, ERROR):
         discard_recent_signal(ROLLING_SIGNAL_PATH, signal_date, strategy_leg="E")
     run: dict[str, Any] = {
         "signal_date": signal_date,
@@ -424,16 +410,18 @@ def run_signal_generation(signal_date: str, *, dry_run: bool) -> None:
         migrate_existing_signals()
 
     # ── 1. 检查 A/C 是否空闲 ────────────────────────────────────────────────
-    open_positions = load_open_positions()
-
-    if has_existing_open_position(open_positions):
-        occupied = [(p.get("strategy_leg","?"), p.get("ts_code","?"), p.get("planned_exit_date","?"))
-                    for p in open_positions]
-        finish_occupied_without_e_signal(
-            signal_date,
-            f"账户有未平仓头寸，E不触发；持仓={occupied}",
-            dry_run=dry_run,
-        )
+    try:
+        open_positions = load_open_positions()
+        config_path = PROJECT_ROOT / "config" / "config.json"
+        config = load_json_config(config_path) if config_path.exists() else {}
+        blocker = e_position_block_reason(open_positions, config)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        reason = f"E无法核实持仓或组合配置，禁止开仓：{exc}"
+        print(f"[E信号] {reason}")
+        save_run_status(signal_date, ERROR, reason, dry_run=dry_run)
+        return
+    if blocker:
+        finish_occupied_without_e_signal(signal_date, blocker, dry_run=dry_run)
         return
 
     # 可执行腿序A>C>E：A/C任一已有今日计划时，E不再生成正式资金信号，
@@ -480,6 +468,16 @@ def run_signal_generation(signal_date: str, *, dry_run: bool) -> None:
 
     # ── 4. final_ranking 已按双因子等权分、scenario_rank/ts_code稳定选首位 ──
     selected = candidates.iloc[0]
+    blocker = e_position_block_reason(open_positions, config, selected.get("ts_code", ""))
+    if blocker:
+        print(f"[E信号] {blocker}")
+        save_run_status(
+            signal_date, NO_SIGNAL_OCCUPIED, blocker, dry_run=dry_run,
+            candidate_count=len(candidates), candidate=selected, candidate_check_status="CALCULATED",
+            candidate_check_reason=blocker, priority_blocker=blocker,
+            counterfactual_e_status="CANDIDATE_AVAILABLE",
+        )
+        return
     signal = build_signal(signal_date, selected, segment_states)
 
     # ── 5. 打印操作提示 ───────────────────────────────────────────────────────

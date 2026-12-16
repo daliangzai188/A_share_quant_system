@@ -6,19 +6,21 @@ M 和 L 分别由独立执行路径处理，所有新委托仍需通过 LiveOrde
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 from pandas.errors import EmptyDataError
 
+from src.e_signal_inputs import e_position_block_reason, load_position_records
 from src.equity_curve_stop import LiveGateCheck, live_gate
 from src.live_order_gateway import LiveOrderGateway
 from src.portfolio_ace_m import (
     AC_LEGS,
     first_leg_to_open,
     ACE_FULL_TARGET_PCT,
+    C_RISK_LIMIT_PCT,
     GATE_BLOCKED,
     GATE_REDUCED,
     ace_base_target_pct,
@@ -26,7 +28,7 @@ from src.portfolio_ace_m import (
     is_l_position,
     is_m_position,
 )
-from src.rolling_signal_store import latest_signal_for_buy_date, signal_by_signal_date
+from src.rolling_signal_store import SIGNAL_READY, latest_signal_for_buy_date, signal_by_signal_date, signal_run_by_signal_date
 from src.strategy_identity import (
     ACTIVE_E_VARIANT,
     STRATEGY_E_LEG,
@@ -123,13 +125,7 @@ class CombinedLiveEngine:
         return str(modes.get(str(self.active_strategy_mode()), profile.get("mode_name", "A_C_E")))
 
     def load_positions(self) -> list[dict[str, Any]]:
-        if not self.positions_path.exists():
-            return []
-        try:
-            data = json.loads(self.positions_path.read_text(encoding="utf-8"))
-        except Exception:
-            return []
-        return [normalize_strategy_record(row) for row in data] if isinstance(data, list) else []
+        return load_position_records(self.positions_path)
 
     def load_latest_abc_orders(self) -> tuple[Path | None, pd.DataFrame]:
         try:
@@ -164,6 +160,17 @@ class CombinedLiveEngine:
         except (TypeError, ValueError):
             return default
 
+    def _confirmed_e_signal(self, signal):
+        """同日重算撤销后不能从历史兼容文件复活旧计划。无运行账本的历史记录仍可读。"""
+        run = signal_run_by_signal_date(
+            self.project_root / "reports" / "strategy_e" / "e_signal_runs_recent.json",
+            str(signal.get("signal_date", "")),
+        )
+        if run and (run.get("status") != SIGNAL_READY
+                    or (run.get("ts_code") and run["ts_code"] != signal.get("ts_code"))):
+            return None
+        return normalize_strategy_record(signal)
+
     def load_yesterday_e_signal(self, today: str) -> dict[str, Any] | None:
         """找 today 之前最近的 E 信号，且其 planned_buy_date == today。"""
         signal_dirs = (
@@ -173,7 +180,7 @@ class CombinedLiveEngine:
         for signal_dir, rolling_name, _pattern in signal_dirs:
             rolling = latest_signal_for_buy_date(signal_dir / rolling_name, today)
             if rolling is not None:
-                return normalize_strategy_record(rolling)
+                return self._confirmed_e_signal(rolling)
         files = [
             path
             for signal_dir, _rolling_name, pattern in signal_dirs
@@ -187,7 +194,8 @@ class CombinedLiveEngine:
             try:
                 data = json.loads(f.read_text(encoding="utf-8"))
                 if str(data.get("planned_buy_date", "")) == today:
-                    return normalize_strategy_record(data)
+                    data.setdefault("signal_date", date_part)
+                    return self._confirmed_e_signal(data)
             except Exception:
                 continue
         return None
@@ -201,7 +209,7 @@ class CombinedLiveEngine:
         for path in paths:
             rolling = signal_by_signal_date(path, today)
             if rolling is not None:
-                return normalize_strategy_record(rolling)
+                return self._confirmed_e_signal(rolling)
         return None
 
     def compute_e_preview(self, today: str) -> dict[str, Any]:
@@ -383,23 +391,23 @@ class CombinedLiveEngine:
     def _open_e_leg(
         self,
         today: str,
-        due_selling_codes: set[str],
+        positions: list[dict[str, Any]],
         decisions: list[CombinedLiveDecision],
         planned_orders: list[dict[str, Any]],
     ) -> bool:
-        """E：读昨日E信号，与今日竞价卖出同票（T+0）就跳过；凑得出整手就开仓（从 build_mode1_plan 的 ③E 搬来）。"""
-        e_order: dict[str, Any] | None = None
+        """E正式计划仍须按次日持仓重查，禁止与未平仓标的重合。"""
         yesterday_signal = self.load_yesterday_e_signal(today)
-        if yesterday_signal:
-            buy_code = str(yesterday_signal.get("ts_code", ""))
-            if buy_code in due_selling_codes:
-                # 今日集合竞价已卖出同一标的，T+0限制不可当日回买
-                import logging as _logging
-                _logging.getLogger(__name__).warning(
-                    "E新买入标的 %s 与今日集合竞价卖出标的相同，T+0限制，跳过买入。", buy_code
-                )
-            else:
-                e_order = self.build_e_buy_order(yesterday_signal, today)
+        buy_code = str((yesterday_signal or {}).get("ts_code", ""))
+        blocker = e_position_block_reason(positions, self.config, buy_code)
+        if blocker:
+            decisions.append(CombinedLiveDecision(
+                action="BLOCK_E_BUY", strategy_leg="E", ts_code=buy_code,
+                reason=blocker, source="positions.json",
+            ))
+            return False
+        if not yesterday_signal:
+            return False
+        e_order = self.build_e_buy_order(yesterday_signal, today)
         if not (e_order and e_order.get("round_lot_shares", 0) > 0):
             return False
         planned_orders.append(e_order)
@@ -422,13 +430,16 @@ class CombinedLiveEngine:
         return True
 
     def _mode1_e_status_and_tables(
-        self, today, state_rows, planned_orders, open_positions, decisions, ace_mode, stop_gate, opened_leg,
+        self, today, state_rows, planned_orders, open_positions, decisions, ace_mode, stop_gate, opened_leg, positions,
     ):
         """写E盘中状态播报，汇总成状态、决策、计划单三张表（从 build_mode1_plan 拆出，语句原样）。"""
         # ── E 盘中状态显示（摘要用） ─────────────────────────────────────────
         has_e_buy = any(d.action == "ALLOW_E_BUY" for d in decisions)
         has_e_sell = any(d.action == "PLAN_SELL_E" for d in decisions)
         has_abc_buy = any(d.action == "ALLOW_ABC_BUY_PREVIEW" for d in decisions)
+        e_blocker = next((d.reason for d in decisions if d.action == "BLOCK_E_BUY"), "")
+        if any(d.action == "BLOCK_ABC_BUY" and d.strategy_leg == "C" for d in decisions):
+            e_blocker = "C正式候选受风控阻断，E不递补。"
         if has_e_sell:
             e_status_action = "PLAN_SELL_E_TODAY"
             e_status_reason = f"E持仓今日到期，收盘前平仓（14:53 job_afternoon 执行）。"
@@ -448,10 +459,18 @@ class CombinedLiveEngine:
                 if opened_leg == "C"
                 else "今日 A 已生成买入计划，E 不触发（资金冲突）。"
             )
+        elif e_blocker:
+            e_status_action = "BLOCK_E"
+            e_status_reason = e_blocker
         else:
             e_status_action = "ALLOW_E_SIGNAL"
             today_signal = self.load_today_e_signal(today)
-            if today_signal:
+            preview = {} if today_signal else self.compute_e_preview(today)
+            blocker = e_position_block_reason(positions, self.config, (today_signal or preview).get("ts_code", ""))
+            if blocker:
+                e_status_action = "BLOCK_E"
+                e_status_reason = blocker
+            elif today_signal:
                 ts = today_signal.get("ts_code", "")
                 nm = today_signal.get("name", "")
                 buy_dt = today_signal.get("planned_buy_date", "")
@@ -467,7 +486,6 @@ class CombinedLiveEngine:
                     f"（明日09:20组合状态机将生成ALLOW_E_BUY开仓计划）"
                 )
             else:
-                preview = self.compute_e_preview(today)
                 neutral_segs = preview.get("neutral_segs", [])
                 if preview.get("has_candidate"):
                     ts = preview["ts_code"]
@@ -507,7 +525,7 @@ class CombinedLiveEngine:
 
     def _mode1_open_decisions(
         self, today, open_positions, decisions, ace_mode, due_selling_codes,
-        planned_orders, abc_orders, abc_path, stop_gate,
+        planned_orders, abc_orders, abc_path, stop_gate, positions,
     ):
         """旧仓未清或判定失效时阻断新买，空仓按 A>C>E 只开一条腿。"""
         opened_leg: str | None = None
@@ -556,12 +574,39 @@ class CombinedLiveEngine:
             else:
                 a_orders_buy = c_orders_buy = abc_orders_buy.iloc[0:0]
 
+            c_limited = False
+            if not a_decisions and c_decisions and self.config.get("c_risk_enabled", self.config.get("trade_mode") == "live") is not False:
+                from src.c_risk import c_risk_detail
+
+                if len(c_orders_buy) != 1 or len(c_decisions) != 1:
+                    decision, reason = "UNKNOWN", "C候选计划不唯一"
+                else:
+                    row = c_orders_buy.iloc[0].to_dict()
+                    row["strategy_leg"] = "C"
+                    decision, reason = c_risk_detail(row, today, self.config, self.project_root)
+                if decision not in ("LIMIT", "NORMAL"):
+                    # 多张 C 买单冲突时保留每个受阻代码，确保 L/M 无法绕过同票排除。
+                    for code in dict.fromkeys(d.ts_code for d in c_decisions):
+                        decisions.append(CombinedLiveDecision(
+                            action="BLOCK_ABC_BUY", strategy_leg="C", ts_code=code,
+                            reason="C候选风控：" + reason, source=str(abc_path or "")))
+                    # 与回放相同，C 排除后不使用旧 E 信号递补，也不在状态表显示可以开 E。
+                    decisions.append(CombinedLiveDecision(
+                        action="BLOCK_E_BUY", strategy_leg="E", reason="C候选风控未通过，E不递补。",
+                        source="combined_state_machine"))
+                    return None
+                if decision == "LIMIT":
+                    c_limited = True
+                    # 计划单仅为种子。执行端独立核对凭据，不依赖 CSV 中可过期的风险标签。
+                    c_decisions[0] = replace(
+                        c_decisions[0], reason=f"C候选风控限仓，目标和硬顶均不超过{C_RISK_LIMIT_PCT:.0%}。{reason}")
+
             # 各腿按固定腿序 A>C>E 依次尝试（腿序唯一出处 src.portfolio_ace_m.ACE_LEG_PRIORITY，影子账回放同用）：
             # 第一条有正式计划的腿开仓，后面的腿不再取信号。A无正式计划时C补位，A/C都没有时才读E信号；
             opened_leg = first_leg_to_open({
                 "A": lambda: self._open_static_leg(a_decisions, a_orders_buy, decisions, planned_orders),
                 "C": lambda: self._open_static_leg(c_decisions, c_orders_buy, decisions, planned_orders),
-                "E": lambda: self._open_e_leg(today, due_selling_codes, decisions, planned_orders),
+                "E": lambda: self._open_e_leg(today, positions, decisions, planned_orders),
             })
 
             # ── 统一写各腿的结论/阻断决策 ────────────────────────────────────
@@ -581,6 +626,8 @@ class CombinedLiveEngine:
                 decisions.append(CombinedLiveDecision(
                     action="ACE_REDUCED_POSITION", strategy_leg=opened_leg,
                     reason=(
+                        f"方案甲停手期，C 风险限仓不超过{C_RISK_LIMIT_PCT:.0%}，原目标更低时按原目标。"
+                        if c_limited else
                         f"方案甲停手期（均线与三笔确认）：{opened_leg}按停手期目标仓位"
                         f"{self._ace_target_pct:.1%}开仓（2026-11-12 ACE+M规则）。"
                     ),
@@ -674,10 +721,10 @@ class CombinedLiveEngine:
         state_rows[0]["ace_mode_target_pct"] = self._ace_target_pct
         opened_leg = self._mode1_open_decisions(
             today, open_positions, decisions, ace_mode, due_selling_codes,
-            planned_orders, abc_orders, abc_path, stop_gate,
+            planned_orders, abc_orders, abc_path, stop_gate, positions,
         )
         return self._mode1_e_status_and_tables(
-            today, state_rows, planned_orders, open_positions, decisions, ace_mode, stop_gate, opened_leg,
+            today, state_rows, planned_orders, open_positions, decisions, ace_mode, stop_gate, opened_leg, positions,
         )
 
     def build_plan(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:

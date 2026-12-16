@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from src.config_check import new_entry_block_reason
+from src.e_signal_inputs import e_position_block_reason
 from qmt_inner.protocol import broker_rejection_message
 from src.market_rules import open_buy_pov_submit_deadline, pov_buy_limit
 from src.quote_freshness import auction_indication_quote_block
@@ -56,6 +57,9 @@ from src.daemon.state import (
 )
 from src.daemon.plans import (
     AllocationError,
+    _c_plan_limited,
+    _checked_c_order_cap,
+    explain_reject_reasons,
     _combined_action_rows,
     _execute_orders_drop_t2_close_sells,
     _exclude_retired_buy_orders,
@@ -420,6 +424,9 @@ def _execute_orders_inprocess(
             broker_positions=positions,
         )
 
+        if "live_c_risk" in planned_orders and planned_orders["live_c_risk"].eq("LIMIT").any():
+            logger().warning("C 风险限仓仅允许通过核实最坏成交额的竞价和 POV 限价买入。")
+            return False
         preview = gateway.validate_planned_orders(
             planned_orders,
             account.available_cash,
@@ -678,6 +685,7 @@ def resize_buy_orders_for_live_account(
     # 2026-11-26 ACE+M+L：m_market_value 是 ACE 之外的并行仓（M，新框架加 L）；新框架连亏降仓 ×0.3（现行框架恒为1）。
     day = str(action_date or today_beijing().strftime("%Y%m%d")).replace("-", "")[:8]
     l_code, allowed, committed, locked, preference = _ac_split_inputs(planned_orders, config, day, ace_mode)
+    c_limited = _c_plan_limited(planned_orders, day, config, locked, account)
     parallel = float(m_market_value or 0.0)
     if l_code and not locked and not committed:
         if (_broker_has_preexisting_strategy_position(broker_positions, day, family="L")
@@ -687,7 +695,8 @@ def resize_buy_orders_for_live_account(
     l_value = min(parallel, _strategy_only_market_value(broker_positions, family="L")) if (l_code or committed) and broker_positions else 0.0
     ace_cap = ace_limits(ace_mode, total_asset, parallel - l_value, l_value=max(l_value, committed),
                          streak_mult=loss_streak_multiplier_for(day, config),
-                         al_joint=al_joint, l_self_allowed=allowed, cl_preference=preference)
+                         al_joint=al_joint, l_self_allowed=allowed, cl_preference=preference,
+                         c_risk_limited=c_limited)
     if locked and total_asset > 0:
         ace_cap["target_pct"] = min(ace_cap["target_pct"], locked["target"] / total_asset)
         ace_cap["hard_pct"] = min(ace_cap["hard_pct"], locked["hard"] / total_asset)
@@ -701,6 +710,9 @@ def resize_buy_orders_for_live_account(
     adjusted["live_cl_preference"] = preference
     adjusted["live_joint_l_code"] = l_code
     adjusted["live_l_self_allowed"] = allowed
+    if c_limited:
+        adjusted["live_c_risk"] = "LIMIT"
+        adjusted["live_c_reserved"] = locked.get("c_reserved", locked.get("target", ace_cap["uncapped_target_amount"]))
     # 2026-08-03 统一实际成交额口径：参考价股数只负责给竞价段提供“种子数量”，
     # 真正的开仓目标按本次账户快照和当日ACE模式定仓。竞价按涨停价预挂后，
     # 09:30起POV按已确认实际成交额动态补到目标；验收下限与硬顶随本次目标缩放，
@@ -787,60 +799,6 @@ def _calculate_pov_buy_quantity(
     )
     quantity = _floor_buy_quantity_by_amount(order_amount_cap, order_price, lot_size)
     return quantity, target_gap, hard_room, order_amount_cap
-
-
-def explain_reject_reasons(row: Any) -> str:
-    raw = str(row.get("reject_reasons", "") or "")
-    if not raw:
-        return "未知原因，请查看 qmt_live_order_preview.csv"
-    side = str(row.get("side", "")).upper()
-    ts_code = str(row.get("ts_code", ""))
-    quantity = to_int(row.get("quantity", 0))
-    estimated_amount = to_float(row.get("estimated_live_amount", 0.0))
-    available_cash = to_float(row.get("available_cash", 0.0))
-    total_asset = to_float(row.get("total_asset", 0.0))
-    current_market_value = to_float(row.get("current_market_value", 0.0))
-    last_price = to_float(row.get("last_price", 0.0))
-    max_cfg = load_json_config(PROJECT_ROOT / "config" / "config.json").get("live_trade", {})
-    max_position_pct = float(max_cfg.get("max_position_pct", ACE_FULL_HARD_CAP_PCT))
-    max_total_position_pct = float(max_cfg.get("max_total_position_pct", ACE_FULL_TARGET_PCT))
-    effective_total_position_pct = to_float(
-        row.get("effective_total_position_pct", max_total_position_pct),
-        max_total_position_pct,
-    )
-    max_single_order_amount = float(max_cfg.get("max_single_order_amount", 100000))
-
-    parts = []
-    for code in [item for item in raw.split("|") if item]:
-        if code == "OUTSIDE_TRADING_TIME":
-            if side == "BUY":
-                parts.append(f"不在允许交易时间内；BUY 允许 09:15-14:56，09:15前或14:56后会被拒")
-            else:
-                parts.append(f"不在允许交易时间内；SELL 允许 09:15-11:30、13:00-15:00")
-        elif code == "EXCEED_POSITION_PCT":
-            cap = total_asset * max_position_pct
-            parts.append(f"超过单票仓位上限：订单约{estimated_amount:.0f}元，上限={total_asset:.0f}×{max_position_pct:.1%}={cap:.0f}元")
-        elif code == "EXCEED_TOTAL_POSITION_PCT":
-            cap = total_asset * effective_total_position_pct - current_market_value
-            parts.append(
-                f"超过总仓位上限：订单约{estimated_amount:.0f}元，"
-                f"当前口径上限{effective_total_position_pct:.1%}，剩余额度约{cap:.0f}元"
-            )
-        elif code == "INSUFFICIENT_CASH":
-            parts.append(f"可用资金不足：订单约{estimated_amount:.0f}元，可用资金{available_cash:.0f}元")
-        elif code == "EXCEED_SINGLE_ORDER_AMOUNT":
-            parts.append(f"超过单笔金额上限：订单约{estimated_amount:.0f}元，要求小于{max_single_order_amount:.0f}元")
-        elif code == "LIMIT_UP_BUY_REJECTED":
-            parts.append(f"买入价接近涨停，按配置拒绝涨停买入；最新价{last_price:.2f}元")
-        elif code == "LIMIT_DOWN_SELL_REJECTED":
-            parts.append(f"卖出价接近跌停，按配置拒绝跌停卖出；最新价{last_price:.2f}元")
-        elif code == "SELL_VOLUME_NOT_AVAILABLE":
-            parts.append(f"可卖数量不足：计划卖{quantity}股，请核对QMT持仓可用数量")
-        elif code == "EMPTY_OR_ZERO_QUANTITY":
-            parts.append(f"委托数量为0：{ts_code} 经资金/风控缩单后不足一手")
-        else:
-            parts.append(code)
-    return "；".join(parts)
 
 
 def _record_e_capacity_and_alert(records: list[dict[str, Any]], live_cfg: dict) -> None:
@@ -1183,6 +1141,11 @@ def _e_auction_buy_worker(e_rows: list[Any], broker_cfg: dict, today_str: str) -
         pov_items_e: list[dict[str, Any]] = []
         new_pending: list[dict[str, Any]] = []
         for row in e_rows:
+            code = str(row.get("ts_code", ""))
+            reason = e_position_block_reason(load_positions(), cfg, code)
+            if reason or _broker_position_quantity_and_cost(positions_live, code)[0] > 0:
+                log.warning("E竞价买入：%s", reason or f"券商已有{code}持仓，跳过同票")
+                continue
             _e_auction_buy_one(
                 broker_cfg, today_str, pov_enabled_e, actual_amount_rebalance_e, OrderRequest, row,
                 fallback_amt, capacity_records, log, positions_live, ratio, pov_items_e, new_pending,
@@ -1291,6 +1254,8 @@ def _pov_enqueue(items: list[dict[str, Any]]) -> None:
         else:
             # 同日重复触发只更新固定目标/风控快照，不重置已成交额和分片进度。
             old = existing[it["ts_code"]]
+            if (it.get("al_allocation") or {}).get("c_risk") == "LIMIT":
+                old["al_allocation"] = it["al_allocation"]
             for key in (
                 "target_actual_amount", "target_amt", "total_target_amt",
                 "min_acceptable_amount", "hard_cap_amount", "equity_snapshot",
@@ -1611,6 +1576,15 @@ def _confirmed_entry_actual_amount(it: dict[str, Any], broker_positions: Any) ->
     return local_and_running_cost if local_and_running_cost > 0 else broker_incremental_cost
 
 
+def _limited_c_committed_cost(item, broker_positions, actual: float) -> float:
+    """C 限仓时核实同票全部存量，恢复时不能将已成交部分当作起始持仓扣除。"""
+    qty, broker_cost = _broker_position_quantity_and_cost(broker_positions, item["ts_code"])
+    previous = float(item.get("confirmed_actual_amount", 0.0) or 0.0)
+    if not all(math.isfinite(x) and x >= 0 for x in (actual, broker_cost, previous)) or (qty > 0 and not broker_cost):
+        raise AllocationError("C 同票持仓成本不明，禁止补买")
+    return max(actual, broker_cost, previous)
+
+
 def _pov_submit_buy_slice(
     it, broker_cfg, today_str, log, lot_size, actual_amount, OrderRequest, qty, last, ts_code, name_s, price,
     target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline="",
@@ -1718,6 +1692,7 @@ def _pov_execute_slice(
     cash_buffer: float = 1000.0,
     max_position_pct: float = ACE_FULL_HARD_CAP_PCT,
     lot_size: int = 100,
+    config: dict | None = None,
 ) -> None:
     """按累计实际成交额执行一片POV，并在下单前锁死本次最坏委托金额硬顶。"""
     from src.broker_adapter import OrderRequest
@@ -1775,6 +1750,11 @@ def _pov_execute_slice(
             cap for cap in (stored_hard_cap, current_85_cap) if cap > 0
         ) if (stored_hard_cap > 0 or current_85_cap > 0) else 0.0
         actual_amount = _confirmed_entry_actual_amount(it, broker_positions)
+        c_cap = _checked_c_order_cap(it, today_str, config or {}, it.get("al_allocation") or {},
+                                     to_float(it.get("equity_snapshot")), target_amount, stored_hard_cap, current_total_asset)
+        if c_cap is not None:
+            hard_cap_amount = min(hard_cap_amount, c_cap)
+            actual_amount = _limited_c_committed_cost(it, broker_positions, actual_amount)
         it["confirmed_actual_amount"] = actual_amount
         it["remain_amt"] = max(target_amount - actual_amount, 0.0)
 
@@ -2099,7 +2079,7 @@ def _pov_worker() -> None:
                     it, broker_cfg, part, first_share, chase, today_str, log,
                     cash_buffer=cash_buffer,
                     max_position_pct=max_position_pct,
-                    lot_size=lot_size,
+                    lot_size=lot_size, config=config,
                 )
                 if it.get("done") and not it.get("finalized"):
                     _pov_finalize_item(it, log, str(it.get("done_reason", "完成")))
@@ -2280,6 +2260,19 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
     hard_cap = min(
         cap for cap in (stored_hard_cap, total_asset * max_position_pct) if cap > 0
     ) if (stored_hard_cap > 0 or total_asset > 0) else 0.0
+    today_str = today_beijing().strftime("%Y%m%d")
+    try:
+        c_cap = _checked_c_order_cap(s, today_str, config, s.get("al_allocation") or {},
+                                     to_float(s.get("entry_equity_snapshot")), to_float(s.get("entry_target_amount")),
+                                     stored_hard_cap, to_float(getattr(account, "total_asset", 0.0)))
+        if c_cap is not None:
+            if _limited_c_committed_cost(s, positions_live, _confirmed_entry_actual_amount(s, positions_live)) > 0:
+                logger().warning("C 风险限仓已有同票成交，停止竞价补挂，交由 POV 对账。")
+                return None
+            hard_cap = min(hard_cap, c_cap)
+    except AllocationError as exc:
+        logger().error("C 竞价补挂已拦截：%s", exc)
+        return None
     usable = min(
         available_cash - cash_buffer,
         hard_cap,
@@ -2291,7 +2284,6 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
         logger().warning("盘前买入监控：%s 可用资金%.0f元不足以补挂（价格%.2f）。", ts_code, available_cash, price)
         return None
 
-    today_str = today_beijing().strftime("%Y%m%d")
     logger().warning("⏳ [盘前买入补挂] %s %s  %d股  %s=%.2f元", ts_code, name_s, qty, price_label, price)
     request = OrderRequest(
         ts_code=ts_code,
@@ -2745,6 +2737,10 @@ def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date
         log.warning("🚫 [E延迟开仓] 券商仍有本系统旧策略仓，取消本次延迟买入。")
         return False
 
+    reason = e_position_block_reason(load_positions(), config, ts_code)
+    if reason or _broker_position_quantity_and_cost(positions_live, ts_code)[0] > 0:
+        log.warning("E延迟开仓：%s", reason or f"券商已有{ts_code}持仓，跳过同票")
+        return False
     quote = quote_map.get(ts_code)
     if buy_quote_stale_skip("E延迟开仓", ts_code, name, quote, E_STALE_RESUME) is not None:
         return False

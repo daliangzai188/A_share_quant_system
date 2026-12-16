@@ -684,12 +684,15 @@ def run_strategy_warnings(
     l_picks = None
     if settings.framework == FRAMEWORK_ACE_M_L:
         from src.ace_m_replay import replay_ace_m_l
+        from src.c_risk_history import replay_risks
 
         root = Path(project_root) if project_root is not None else Path(raw_dir).resolve().parent.parent
         l_picks, l_outcome, l_allowed = _l_replay_inputs(root, Path(raw_dir), open_days, str(today))
         book = {} if cl_reference_out is not None else None
+        c_risks = replay_risks(config, root)
         live_equity, live_trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome,
-                                                  l_picks, l_outcome, l_allowed, reference_out=book, **fees)
+                                                  l_picks, l_outcome, l_allowed, reference_out=book,
+                                                  c_risks=c_risks, **fees)
     else:
         live_equity, live_trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_equity, _ace_trades = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False,
@@ -719,6 +722,13 @@ def run_strategy_warnings(
         m_solo_early_triggers(metrics.get("m_solo_recent")))
     if l_picks is not None:
         triggers += l_early_triggers(metrics.get("l_recent"))
+        if c_risks is not None:
+            pending = [d for d in days if plans.get(d) and plans[d][0]["strategy_leg"] == "C"
+                       and c_risks.get((d, str(plans[d][0]["ts_code"])), "UNKNOWN") == "UNKNOWN"]
+            if pending:
+                triggers.append(ReviewTrigger(
+                    "c_risk:history", "数据", "C候选有%d天风险证据未确认，组合按暂停该股开仓回放，最近日期%s" %
+                    (len(pending), "、".join(pending[-5:]))))
         if cl_reference_out is not None:
             from src.ace_m_replay import cl_reference_payload
 

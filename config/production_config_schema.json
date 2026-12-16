@@ -10,6 +10,7 @@
       "1": "string"
     }
   },
+  "c_risk_enabled": "bool",
   "portfolio_framework": "string",
   "strategy_e": {
     "file_role": "string",

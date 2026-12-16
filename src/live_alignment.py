@@ -13,7 +13,8 @@ from typing import Any, Mapping
 import pandas as pd
 
 from src.equity_curve_stop import allowed_flags, gated_replay
-from src.review_triggers import ReviewTrigger, alignment_triggers
+from src.portfolio_ace_m import ACE_LEG_PRIORITY
+from src.review_triggers import ReviewTrigger, alignment_triggers, check_failure_trigger
 from src.strategy_m_reference import MReference
 
 
@@ -89,6 +90,45 @@ def _m_reference(raw_dir: Path | str | None, *, enabled: bool, sort_by: str, tra
     return by_action_date
 
 
+def _c_archive_inputs(shadow, project_root):
+    """只对实际归档的同日同票 C 作排除。保留原计划供 M/L 逐笔核对，不改影子账。"""
+
+    if project_root is None:
+        return shadow, {}, []
+    from src.c_risk_history import archived_risks
+
+    try:
+        archive = archived_risks(project_root)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        # 坏档不能当作不买的依据。另报检查失效，照常对账并保留漏单告警。
+        return shadow, {}, [check_failure_trigger("C公告风险凭据", exc)]
+    blocked = {}
+    for (day, code), decision in archive.items():
+        if decision in ("BLOCK", "UNKNOWN"):
+            blocked.setdefault(day, set()).add(code)
+    if not blocked:
+        return shadow, {}, []
+
+    legs = dict(shadow["legs"])
+    c, a = legs.get("C"), legs.get("A")
+    # 先按原腿序选首选。其他日期、不同股票、A 已优先的计划都不因凭据消失。
+    days = set()
+    if c is not None and not c.empty:
+        a_days = set(a["action_date"].astype(str)) if a is not None and not a.empty else set()
+        days = {day for day, code in zip(c["action_date"].astype(str), c["ts_code"].astype(str))
+                if day not in a_days and code in blocked.get(day, ())}
+    if days:
+        for leg in ACE_LEG_PRIORITY[ACE_LEG_PRIORITY.index("C"):]:
+            frame = legs.get(leg)
+            if frame is not None and not frame.empty:
+                dates = frame["action_date"].astype(str)
+                if dates[dates.isin(days)].duplicated().any():
+                    raise ValueError(f"{leg}同一action_date存在多个未裁决计划")
+                legs[leg] = frame.loc[~dates.isin(days)].copy()
+        shadow = {**shadow, "legs": legs}
+    return shadow, {"blocked_c_codes": blocked, "excluded_c_dates": days}, []
+
+
 def run_alignment(
     shadow: Mapping[str, Any],
     live: pd.DataFrame,
@@ -109,7 +149,7 @@ def run_alignment(
     ace_m_start：ACE+M生效的第一个行动日（配置 review_triggers.ace_m_start_date），
     留空则全程按ACE+M之前的口径；raw_dir：原始数据目录，用来重算M候选单。
     ace_m_l_start：ACE+M+L生效的第一个行动日（配置 review_triggers.ace_m_l_start_date，2026-11-26），
-    留空不做L的检查；project_root：读L历史首选缓存（reports/strategy_l/l_picks_cache.json）用。
+    留空不做L的检查。project_root 用于读取 L 历史首选和 reports/c_risk 下逐日实盘凭据。
     有旧日期时shadow须附带legacy_alignment_shadow；旧M排序/旧E计划与停手只用于生效日前的实盘对账。
     """
 
@@ -119,8 +159,14 @@ def run_alignment(
         shadow, transition=transition, ma_window=ma_window, lag=lag,
     )
     replay_options = {"allowed_dates_override": allowed} if allowed is not None else {}
-    return alignment_triggers(
-        gated_replay(aligned_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start, **replay_options),
+    replay_shadow, risk_options, failed = _c_archive_inputs(aligned_shadow, project_root)
+    replay = gated_replay(replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start, **replay_options)
+    if (risk_options.get("excluded_c_dates") and "position_opened" not in replay
+            and replay["status"].isin(["NO_PLAN", "SKIP_OCCUPIED"]).all()):
+        # 全窗口仅有的计划被排除时，现金账不会生成 position_opened 列。
+        replay = replay.assign(position_opened=False)
+    return failed + alignment_triggers(
+        replay,
         live,
         stop_dates=stops,
         start=str(start),
@@ -130,6 +176,7 @@ def run_alignment(
         ace_plan_codes=plan_codes_by_date(aligned_shadow["legs"], rule_start, str(end)) if rule_start else None,
         ace_m_l_start=transition,
         l_reference=_l_reference(ace_m_l_start, project_root, raw_dir),
+        **risk_options,
     )
 
 

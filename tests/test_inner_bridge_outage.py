@@ -126,7 +126,8 @@ class InnerBridgeOutageTests(unittest.TestCase):
             notify.assert_not_called()
             expired.assert_not_called()
 
-    def test_decision_chain_prioritizes_stop_over_expired_window(self):
+    @patch("src.c_risk.c_risk_detail", return_value=("NORMAL", "公告核验通过"))
+    def test_decision_chain_prioritizes_stop_over_expired_window(self, c_review):
         orders = pd.DataFrame([dict(strategy_leg="C", side="BUY", ts_code="600325.SH",
                                     name="华发股份", round_lot_shares=151000,
                                     reference_price=3.0)])
@@ -142,6 +143,7 @@ class InnerBridgeOutageTests(unittest.TestCase):
                 "_live_plan_sizing") as sizing, patch_daemon(
                 "logger", return_value=MagicMock()) as logger:
             daemon._log_decision_chain_summary("20260921")
+            c_review.assert_called_once()
             self.assertEqual(daemon_reports._last_final_plan["equity_curve_stop_reason"], "方案甲停手")
             self.assertFalse(daemon_reports._last_final_plan["execution_expired"])
             expiry.assert_not_called()

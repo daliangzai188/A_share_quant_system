@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from contextlib import ExitStack
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,6 +45,21 @@ class Session:
         order.update(changes)
         pd.DataFrame([order] * copies).to_csv(self.orders_path, index=False)
         self.decisions = pd.DataFrame([dict(order, action="ALLOW_E_BUY" if leg == "E" else "ALLOW_ABC_BUY_PREVIEW")])
+
+    def confirm_normal_c(self, monkeypatch):
+        """本组验证分仓，给正式 C 单配上同日同票正常核验结果，仍走真实凭据校验。"""
+        from src import c_risk
+        root = self.orders_path.parent
+        monkeypatch.setattr(c_risk, "get_project_root", lambda: root)
+        self.config["c_risk_enabled"] = True
+        row = pd.read_csv(self.orders_path, dtype=str).iloc[0].to_dict()
+        c_risk.save_request(root, row, row["signal_date"], self.config)
+        req = c_risk.request_for(row, DAY)
+        result = dict(req, decision="NORMAL", reason="模拟公告核验通过")
+        ref = root / c_risk.REFERENCE_PATH
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        ref.write_text(json.dumps(dict(signal_date=row["signal_date"], c_risk=result)), encoding="utf-8")
+        assert c_risk.c_risk_for_order(row, DAY, self.config) == "NORMAL"
 
     def signal(self, **changes):
         signal = dict(ts_code=L, strategy_leg="L", name="模拟标的", planned_buy_date=DAY, signal_date=PREV,
@@ -176,11 +192,13 @@ def test_previous_l_position_still_occupies_cash_without_a_new_split(session):
 
 
 @pytest.mark.parametrize("leg", ["C", "E"])
-def test_c_short_history_and_e_preserve_existing_targets(session, leg):
+def test_c_short_history_and_e_preserve_existing_targets(session, leg, monkeypatch):
     if leg == "C":
         session.signal(cl_reference=dict(version=CL_REFERENCE_VERSION, signal_date=PREV, planned_buy_date=DAY,
                                          C_count=0, C=[], L_count=0, L=[], preference=""))
     session.plan(leg=leg)
+    if leg == "C":
+        session.confirm_normal_c(monkeypatch)
     assert session.resize().live_target_amount == pytest.approx(165_000)
     assert session.opening_budget()["amount"] == pytest.approx(34_000)
 

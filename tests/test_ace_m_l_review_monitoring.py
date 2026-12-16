@@ -81,10 +81,22 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
         ("20260814", -.011713256890475754), ("20260819", .002190099398297063),
     ]
     recent = m_recent_stats(rows, settings.m_early, "ACE+M+L")
-    assert recent["window_return"] == recent["worst_window_return"]
+    assert recent["window_return"] == -.23456199854993598
+    assert recent["worst_window_return"] == -.2914497306574638
+    # C 分级后 07-16 释放 M 资格，冻结最差窗口提前到 08-14。
+    graded = [("20250930", -.07541559036005707), ("20251014", -.09048127496809644),
+              ("20251224", .11145610597231892), ("20251231", -.022596988074551905),
+              ("20260206", .0026607801356666183), ("20260319", -.10748239575285157),
+              ("20260417", .010805011034836554), ("20260609", -.06477838168199701),
+              ("20260716", -.07229316611423586), ("20260814", -.01171325689047542)]
+    graded_recent = m_recent_stats(graded, settings.m_early, "ACE+M+L")
+    assert graded_recent["window_return"] == graded_recent["worst_window_return"]
+    assert m_early_triggers(graded_recent) == []
+    assert m_early_triggers(dict(graded_recent, window_return=-.2914497306574639)) == []
+    assert [t.key for t in m_early_triggers(dict(graded_recent, window_return=-.29146))] == ["m_early:window"]
     assert m_early_triggers(recent) == []
     assert m_early_triggers(dict(recent, window_return=-.23456199854993612)) == []
-    for item in (dict(recent, worst_window_return=-.212), dict(recent, window_return=-.23457)):
+    for item in (dict(recent, worst_window_return=-.212), dict(recent, window_return=-.23457, worst_window_return=-.23456199854993598)):
         assert [t.key for t in m_early_triggers(item)] == ["m_early:window"]
 
 
@@ -108,9 +120,11 @@ def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
 def test_l_positive_but_below_historical_percentile_can_trigger():
     settings = load_warning_settings(_config())
     metrics = _metrics()
-    # 联合分仓回放的 L 历史第 5 百分位为 +16.22%，正收益也可能需要提醒。
-    metrics["legs"]["L"]["value"] = .20
+    # C 分级组合回放的 L 历史第 5 百分位为 +24.07%，正收益也可能需要提醒。
+    metrics["legs"]["L"]["value"] = .25
     assert not warning_triggers(metrics, settings)
+    metrics["legs"]["L"]["value"] = .20
+    assert [t.key for t in warning_triggers(metrics, settings)] == ["warn2:leg:L"]
     metrics["legs"]["L"]["value"] = .16
     found = warning_triggers(metrics, settings)
     assert [t.key for t in found] == ["warn2:leg:L"]

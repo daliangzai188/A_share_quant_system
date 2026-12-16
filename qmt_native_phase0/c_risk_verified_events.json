@@ -1,0 +1,354 @@
+{
+  "AN201503230008843331": {
+    "code": "002617.SZ",
+    "published": "20150324",
+    "title": "露笑科技:关于收到中国证监会行政处罚决定书的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201503230008843331_1.pdf",
+    "note": "违规改变募集资金用途及未披露关联方占用资金"
+  },
+  "AN201503240008860357": {
+    "code": "002617.SZ",
+    "published": "20150325",
+    "title": "露笑科技:关于收到中国证监会行政处罚决定书的补充公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201503240008860357_1.pdf",
+    "note": "同一募集资金用途与资金占用处罚的补充披露"
+  },
+  "AN201504160009233382": {
+    "code": "002617.SZ",
+    "published": "20150417",
+    "title": "露笑科技:关于收到中国证监会行政处罚决定书的补充公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201504160009233382_1.pdf",
+    "note": "同一募集资金用途与资金占用处罚的补充披露"
+  },
+  "AN201504200009274947": {
+    "code": "600076.SH",
+    "published": "20150421",
+    "title": "600076:青鸟华光关于公司收到中国证监会《行政处罚决定书》及《市场禁入事先告知书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://www.csrc.gov.cn/csrc/c101928/c1042973/content.shtml",
+    "note": "青鸟华光2012年报虚增利润及营业收入"
+  },
+  "AN201602230013577672": {
+    "code": "000691.SZ",
+    "published": "20160224",
+    "title": "亚太实业:中国证券监督管理委员会行政处罚决定书",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201602230013577672_1.pdf",
+    "note": "亚太实业会计处理导致虚增虚减利润"
+  },
+  "AN201602230013577675": {
+    "code": "000691.SZ",
+    "published": "20160224",
+    "title": "亚太实业:关于收到中国证监会《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201602230013577675_1.pdf",
+    "note": "亚太实业会计处理导致虚增虚减利润"
+  },
+  "AN201607260016759814": {
+    "code": "601519.SH",
+    "published": "20160727",
+    "title": "601519:大智慧关于收到中国证监会《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201607260016759814_1.pdf",
+    "note": "大智慧历史年报虚增利润"
+  },
+  "AN201610250024768449": {
+    "code": "002608.SZ",
+    "published": "20161026",
+    "title": "*ST舜船:关于公司收到中国证监会《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201610250024768449_1.pdf",
+    "note": "江苏国信原舜天船舶历史年报虚增收入及利润等（重组前）"
+  },
+  "AN201612140186033088": {
+    "code": "000995.SZ",
+    "published": "20161215",
+    "title": "*ST皇台:关于收到行政处罚决定书的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201612140186033088_1.pdf",
+    "note": "2015年报存在虚假记载"
+  },
+  "AN201703100399491078": {
+    "code": "002667.SZ",
+    "published": "20170311",
+    "title": "鞍重股份:关于杜晓芳、张勇等相关当事人收到中国证券监督管理委员会《行政处罚事先告知书》的公告",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201703100399491078_1.pdf",
+    "note": "公告载明为交易相对方或相关自然人，非公司本体"
+  },
+  "AN201703100399491079": {
+    "code": "002667.SZ",
+    "published": "20170311",
+    "title": "鞍重股份:关于浙江九好办公服务集团有限公司及相关当事人收到中国证券监督管理委员会《行政处罚及市场禁入事先告知书》的公告",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201703100399491079_1.pdf",
+    "note": "公告载明为交易相对方或相关自然人，非公司本体"
+  },
+  "AN201704270536561744": {
+    "code": "002667.SZ",
+    "published": "20170428",
+    "title": "鞍重股份:关于公司及相关当事人收到中国证券监督管理委员会《行政处罚决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201704270536561744_1.pdf",
+    "note": "并购对象九好集团的虚假财务资料进入重组文件。应区分并购对象与本体财报"
+  },
+  "AN201704270536565328": {
+    "code": "002667.SZ",
+    "published": "20170428",
+    "title": "鞍重股份:关于九好集团及郭丛军等相关当事人收到中国证券监督管理委员会《行政处罚决定书》的公告",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201704270536565328_1.pdf",
+    "note": "公告载明为交易相对方或相关自然人，非公司本体"
+  },
+  "AN201705020547955053": {
+    "code": "002667.SZ",
+    "published": "20170504",
+    "title": "鞍重股份:关于杜晓芳、张勇等相关当事人收到中国证券监督管理委员会《行政处罚决定书》的公告",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201705020547955053_1.pdf",
+    "note": "公告载明为交易相对方或相关自然人，非公司本体"
+  },
+  "AN201705090566194693": {
+    "code": "600601.SH",
+    "published": "20170510",
+    "title": "600601:方正科技关于收到中国证监会《行政处罚决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201705090566194693_1.pdf",
+    "note": "未按规定披露关联交易"
+  },
+  "AN201705150581318712": {
+    "code": "002219.SZ",
+    "published": "20170516",
+    "title": "恒康医疗:关于收到中国证监会《结案通知书》及实际控制人收到行政处罚事先告知书的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201705150581318712_1.pdf",
+    "note": "公司结案，收到行政处罚事先告知书的为实际控制人"
+  },
+  "AN201708150801651418": {
+    "code": "002207.SZ",
+    "published": "20170816",
+    "title": "*ST准油:关于公司及相关当事人收到中国证监会新疆监管局《行政处罚决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201708150801651418_1.pdf",
+    "note": "未披露关联方担保、关联交易及重大投资事项"
+  },
+  "AN201803051098485311": {
+    "code": "002194.SZ",
+    "published": "20180306",
+    "title": "武汉凡谷:关于公司及相关当事人收到中国证券监督管理委员会湖北监管局《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201803051098485311_1.pdf",
+    "note": "武汉凡谷半年报和三季报虚假信息"
+  },
+  "AN201805021135066644": {
+    "code": "600537.SH",
+    "published": "20180503",
+    "title": "600537:亿晶光电及相关当事人收到中国证券监督管理委员会宁波监管局《行政处罚决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://static.cninfo.com.cn/finalpage/2018-05-03/1204888367.PDF",
+    "note": "未披露股权转让协议和仲裁事项"
+  },
+  "AN201806191156743862": {
+    "code": "000301.SZ",
+    "published": "20180619",
+    "title": "东方市场:立信会计师事务所(特殊普通合伙)关于收到中国证券监督管理委员会及派出机构行政处罚、立案调查的专项核查意见",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201806191156743862_1.pdf",
+    "note": "涉及会计师事务所，非上市公司本体"
+  },
+  "AN201906061333913431": {
+    "code": "600257.SH",
+    "published": "20190607",
+    "title": "600257:大湖股份关于重大资产重组相关方被立案调查的特别风险提示公告",
+    "fact": "THIRD_PARTY",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201906061333913431_1.pdf",
+    "note": "重大重组交易相对方被立案，非上市公司本体"
+  },
+  "AN201909291367826545": {
+    "code": "002086.SZ",
+    "published": "20190930",
+    "title": "ST东海洋:关于收到中国证券监督管理委员会山东监管局行政处罚决定书的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN201909291367826545_1.pdf",
+    "note": "东方海洋半年报银行存款多计"
+  },
+  "AN202005191379967035": {
+    "code": "002210.SZ",
+    "published": "20200520",
+    "title": "*ST飞马:关于收到行政处罚决定书的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202005191379967035_1.pdf",
+    "note": "未按规定披露重大担保、关联交易及股份质押等事项，未认定本次为财报虚假记载"
+  },
+  "AN202006171385610862": {
+    "code": "000620.SZ",
+    "published": "20200618",
+    "title": "新华联:董事会关于2019年度非标准意见审计报告的专项说明",
+    "fact": "GOING",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202006171385610862_1.pdf",
+    "note": "持续经营重大不确定性"
+  },
+  "AN202009211415469977": {
+    "code": "002629.SZ",
+    "published": "20200922",
+    "title": "ST仁智:关于收到《行政处罚决定书》及《市场禁入决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202009211415469977_1.pdf",
+    "note": "仁智股份2017年报虚假记载"
+  },
+  "AN202010081419996815": {
+    "code": "000995.SZ",
+    "published": "20201009",
+    "title": "*ST皇台:关于收到中国证券监督管理委员会甘肃监管局《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202010081419996815_1.pdf",
+    "note": "定期报告虚假记载"
+  },
+  "AN202104271488167110": {
+    "code": "002173.SZ",
+    "published": "20210428",
+    "title": "创新医疗:董事会关于非标准审计报告的专项说明",
+    "fact": "AUDIT_REVIEWED",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202104271488167110_1.pdf",
+    "note": "保留意见主要涉及相关自然人涉嫌职务侵占，不据此确认公司持续经营重大不确定性"
+  },
+  "AN202104291488660363": {
+    "code": "000620.SZ",
+    "published": "20210430",
+    "title": "新华联:董事会关于2020年度非标准意见审计报告的专项说明",
+    "fact": "GOING",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202104291488660363_1.pdf",
+    "note": "审计报告含持续经营重大不确定性"
+  },
+  "AN202107111503137049": {
+    "code": "002356.SZ",
+    "published": "20210712",
+    "title": "*ST赫美:关于收到结案通知书的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202107111503137049_1.pdf",
+    "note": "公告确认2019和2020两次调查均已结案"
+  },
+  "AN202111301532070577": {
+    "code": "002210.SZ",
+    "published": "20211201",
+    "title": "*ST飞马:关于回复2020年年报问询函的公告",
+    "fact": "AUDIT_REVIEWED",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202111301532070577_1.pdf",
+    "note": "前期非标影响已消除，重整完成，持续经营不确定性已解除"
+  },
+  "AN202201191541370664": {
+    "code": "002086.SZ",
+    "published": "20220120",
+    "title": "ST东洋:关于收到中国证券监督管理委员会《行政处罚决定书》及《市场禁入决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202201191541370664_1.pdf",
+    "note": "2022年处罚为关联交易、担保等披露重大遗漏"
+  },
+  "AN202206271575135876": {
+    "code": "002219.SZ",
+    "published": "20220628",
+    "title": "*ST恒康:关于公司重整计划执行完毕的公告",
+    "fact": "AUDIT_REVIEWED",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202206271575135876_1.pdf",
+    "note": "非标所涉重整计划已执行完毕"
+  },
+  "AN202207141576138349": {
+    "code": "002515.SZ",
+    "published": "20220715",
+    "title": "金字火腿:关于公司及相关当事人收到中国证监会浙江监管局《行政处罚事决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202207141576138349_1.pdf",
+    "note": "未及时披露期货交易重大损失及大额赔偿"
+  },
+  "AN202212271581414164": {
+    "code": "002597.SZ",
+    "published": "20221228",
+    "title": "金禾实业:关于收到行政处罚决定书的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202212271581414164_1.pdf",
+    "note": "滁州市应急管理局行政处罚"
+  },
+  "AN202301021581628641": {
+    "code": "000700.SZ",
+    "published": "20230103",
+    "title": "模塑科技:江南模塑科技股份有限公司关于收到行政处罚决定书的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202301021581628641_1.pdf",
+    "note": "模塑科技年度利润虚增"
+  },
+  "AN202301051581727939": {
+    "code": "600310.SH",
+    "published": "20230106",
+    "title": "桂东电力:广西桂东电力股份有限公司关于收到中国证券监督管理委员会广西监管局《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202301051581727939_1.pdf",
+    "note": "桂东电力年报及半年报虚假记载"
+  },
+  "AN202304281586096754": {
+    "code": "000656.SZ",
+    "published": "20230429",
+    "title": "金科股份:关于董事会对公司2022年度带持续经营重大不确定性段落的无保留意见审计报告涉及事项的专项说明",
+    "fact": "GOING",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202304281586096754_1.pdf",
+    "note": "审计报告含持续经营重大不确定性"
+  },
+  "AN202305221587063548": {
+    "code": "000656.SZ",
+    "published": "20230523",
+    "title": "金科股份:关于公司被债权人申请重整的提示性公告",
+    "fact": "REORG_WARNING",
+    "source": "https://static.cninfo.com.cn/finalpage/2023-05-23/1216876927.PDF",
+    "note": "被债权人申请重整，公告同时披露若被受理可能实施退市风险警示"
+  },
+  "AN202306261591285492": {
+    "code": "000691.SZ",
+    "published": "20230626",
+    "title": "亚太实业:关于股权转让款已支付的进展公告",
+    "fact": "AUDIT_REVIEWED",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202306261591285492_1.pdf",
+    "note": "前期保留意见涉及的股权转让款已支付"
+  },
+  "AN202312041613237791": {
+    "code": "000688.SZ",
+    "published": "20231205",
+    "title": "国城矿业:关于收到《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202312041613237791_1.pdf",
+    "note": "国城矿业定期报告虚假记载"
+  },
+  "AN202403291629053731": {
+    "code": "603843.SH",
+    "published": "20240330",
+    "title": "正平股份:正平股份关于收到中国证券监督管理委员会青海监管局《行政处罚决定书》的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202403291629053731_1.pdf",
+    "note": "正平股份半年报虚假记载"
+  },
+  "AN202410071640181577": {
+    "code": "002629.SZ",
+    "published": "20241203",
+    "title": "仁智股份:关于收到《行政处罚事先告知书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://www.csrc.gov.cn/zhejiang/c103950/c7522175/content.shtml",
+    "note": "该告知书涉及的关联交易披露问题已有监管决定，未覆盖历史财报前案"
+  },
+  "AN202506131690327204": {
+    "code": "002141.SZ",
+    "published": "20250614",
+    "title": "*ST贤丰:关于收到行政处罚决定书的公告",
+    "fact": "REPORT_MISSTATEMENT",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202506131690327204_1.pdf",
+    "note": "贤丰控股定期报告虚假记载"
+  },
+  "AN202510241768212266": {
+    "code": "601212.SH",
+    "published": "20251025",
+    "title": "白银有色:白银有色集团股份有限公司关于收到中国证券监督管理委员会甘肃监管局《行政处罚决定书》的公告",
+    "fact": "OTHER_DECISION",
+    "source": "https://pdf.dfcfw.com/pdf/H2_AN202510241768212266_1.pdf",
+    "note": "已作处罚决定，2019至2024年度年报存在重大遗漏"
+  }
+}

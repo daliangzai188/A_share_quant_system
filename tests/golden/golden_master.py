@@ -145,6 +145,9 @@ def runtime_root(data: Path, tmp: Path, framework: str = "ace_m") -> Path:
     (root / "data" / "processed").mkdir(parents=True)
     for rel in MODEL_TABLES:
         shutil.copy2(REPO / rel, root / rel)
+    if framework == "ace_m_l":
+        (root / "data/reference").mkdir()
+        shutil.copy2(REPO / "data/reference/c_risk_history.csv", root / "data/reference/c_risk_history.csv")
     raw = root / "data" / "raw"
     if framework == "ace_m_l":
         raw.mkdir()

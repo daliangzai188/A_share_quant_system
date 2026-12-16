@@ -34,6 +34,7 @@ from src.market_rules import (
 )
 from src.trading_fees import stamp_tax_rate_for_date
 from src.portfolio_ace_m import (  # 仓位只在这一处定义
+    C_RISK_LIMIT_PCT,
     CL_LEGS,
     ACE_STATIC_LEGS,
     ACE_FULL_TARGET_PCT,
@@ -461,6 +462,7 @@ def replay_ace_m_l(
     l_allowed: Mapping[str, bool],
     *,
     reference_out: dict | None = None,
+    c_risks: Mapping[tuple[str, str], str] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -479,7 +481,7 @@ def replay_ace_m_l(
     for row in prior.itertuples(index=False):
         if row.leg in book:
             book[row.leg].append(dict(action_date=row.action_date, exit_date=row.exit_date, ret=float(row.ret)))
-    result = _replay_ace_m_l(*args, book=book, **fees)
+    result = _replay_ace_m_l(*args, book=book, c_risks=c_risks, **fees)
     if reference_out is not None:
         reference_out.update(book)
     return result
@@ -496,6 +498,7 @@ def _replay_ace_m_l(
     l_allowed: Mapping[str, bool],
     *,
     book: dict | None,
+    c_risks: Mapping[tuple[str, str], str] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -562,6 +565,15 @@ def _replay_ace_m_l(
             return True
 
         plans = _daily_ace_plans(ace_plans, day)
+        risk, banned = "NORMAL", ""
+        m_today = m_candidates.get(day, ())
+        if c_risks is not None and plans and plans[0]["strategy_leg"] == "C":
+            code = str(plans[0]["ts_code"])
+            risk = c_risks.get((day, code), "UNKNOWN")
+            if risk not in ("NORMAL", "LIMIT"):
+                banned = ticker(code)
+                plans = []  # 排除后不递补 E；L 不另选，M 沿原次序避开同一股票。
+                m_today = [c for c in m_today if ticker(c) != banned]
         ace_today = bool(plans)
         first = plans[0] if ace_today and not holds("ACE") else None
         ace_code = str(first.get("ts_code") or "") if first else ""
@@ -571,7 +583,7 @@ def _replay_ace_m_l(
         held_codes = {ticker(p["code"]) for p in positions}
         # 先按开仓前已知的首选与旧仓锁定分仓，再观察两腿是否成交，不用开盘结果回填预算。
         # ACE 当天首选未成交也不由 L 同票接替。旧 ACE 占仓时，新信号不算当日计划。
-        if ticker(l_code) == ticker(ace_code) or ticker(l_code) in held_codes:
+        if ticker(l_code) in (banned, ticker(ace_code)) or ticker(l_code) in held_codes:
             l_code = ""
         if ticker(ace_code) in held_codes:
             ace_code = ""
@@ -586,7 +598,7 @@ def _replay_ace_m_l(
         # 两组候选均已由同一交易日历映射至行动日。先锁定计划，再取开盘结果。
         ml = book is not None and not ace_today and ml_joint_plan(
             ace_mode=mode, l_self_allowed=l_ok, m_signal_date=day, l_signal_date=day,
-            l_code=l_code, m_codes=m_candidates.get(day, ()), has_old_position=bool(positions))
+            l_code=l_code, m_codes=m_today, has_old_position=bool(positions))
         target = l_target_pct(ace_mode=mode, l_self_allowed=l_ok, streak_mult=mult,
                               al_joint=joint, cl_preference=preference) if l_code else 0.0
         ace_weight = 0.0
@@ -598,7 +610,9 @@ def _replay_ace_m_l(
                 if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
                     exit_day = str(first["exit_date"])
                     net = float(first["stock_return_before_fees"]) if exit_day <= last_day else None
-                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]), net, exit_day, ace_weight)
+                    # 缩小 C 的实际订单，保留同日原始预留，不能把释放金额借给 L。
+                    order_weight = min(ace_weight, C_RISK_LIMIT_PCT) if risk == "LIMIT" else ace_weight
+                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]), net, exit_day, order_weight)
                 else:
                     until = str(first.get("position_open_until") or "") or last_day
                     positions.append({"family": "ACE", "code": "", "until": until, "cost": 0.0, "proceeds": 0.0})
@@ -612,7 +626,7 @@ def _replay_ace_m_l(
                 weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - reserve)
                 if weight > 0.001:
                     buy("L", "L", l_code, *_buy_terms(result), weight)
-        if not holds("M") and m_candidates.get(day):
+        if not holds("M") and m_today:
             held = {ticker(p["code"]) for p in positions if p["family"] in ("ACE", "L")}
             if l_code:
                 held.add(ticker(l_code))
@@ -623,7 +637,7 @@ def _replay_ace_m_l(
                 weight = min(M_PCT_BESIDE_ACE_L_FRAMEWORK, TOTAL_WEIGHT_CAP - used("ACE", "L"))
             weight *= mult
             if weight > 0.001:
-                for code in m_candidates[day]:
+                for code in m_today:
                     if ticker(code) in held:
                         continue
                     outcome = replay_outcome_as_of(m_outcome(code, day), day, last_day)

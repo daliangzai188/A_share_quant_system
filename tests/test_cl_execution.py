@@ -10,6 +10,18 @@ from src.portfolio_ace_m import CL_REFERENCE_VERSION
 from tests.test_al_split_execution import A as C, ASSET, DAY, L, M, PREV, session
 
 
+@pytest.fixture(autouse=True)
+def _verified_c(session, monkeypatch):
+    original = session.plan
+
+    def plan(**changes):
+        original(**changes)
+        if changes.get("leg") == "C":
+            session.confirm_normal_c(monkeypatch)
+
+    monkeypatch.setattr(session, "plan", plan)
+
+
 def _reference(preference):
     def rows(leg):
         loss = -.01 if leg == preference or preference == "" else -.10

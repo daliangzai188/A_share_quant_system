@@ -23,7 +23,7 @@ PROJECT_ROOT = Path(__file__).absolute().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.e_signal_inputs import next_trade_day
+from src.e_signal_inputs import e_position_block_reason, load_position_records, next_trade_day
 from src.ac_rules import (
     c_selection_config,
     condition_text,
@@ -1045,6 +1045,10 @@ def main() -> None:
     c_candidates.to_csv(paths["c_candidates"], index=False, encoding="utf-8-sig")
     c_rejected.to_csv(paths["c_rejected"], index=False, encoding="utf-8-sig")
     selected.to_csv(paths["selected"], index=False, encoding="utf-8-sig")
+    if live_plan_mode:
+        from src.c_risk import save_request
+
+        save_request(PROJECT_ROOT, planned_orders, signal_date, load_json_config(args.runtime_config))
     planned_orders.to_csv(paths["planned_orders"], index=False, encoding="utf-8-sig")
     manual_review.to_csv(paths["manual_review"], index=False, encoding="utf-8-sig")
     execution_reference.to_csv(paths["execution_reference"], index=False, encoding="utf-8-sig")
@@ -1056,14 +1060,16 @@ def main() -> None:
         print(f"- {name}: {path}")
     print(checklist.to_string(index=False))
 
-    _print_e_status(signal_date, planned_orders)
+    _print_e_status(signal_date, planned_orders, args.runtime_config)
 
 
-def _print_e_status(signal_date: str, planned_orders: pd.DataFrame) -> None:
+def _print_e_status(
+    signal_date: str, planned_orders: pd.DataFrame, runtime_config_path: str | Path | None = None,
+) -> None:
     """在每日操作台末尾打印 E 策略状态预览。"""
     print()
     print("─" * 50)
-    print("  策略 E 状态预览（板块neutral + 换手率降序）")
+    print("  策略 E 状态预览（板块neutral + 双因子排序）")
     print("─" * 50)
 
     # 检查 A/C 是否生成了计划委托
@@ -1072,28 +1078,21 @@ def _print_e_status(signal_date: str, planned_orders: pd.DataFrame) -> None:
         print("─" * 50)
         return
 
-    # 检查 positions.json 是否有 open 持仓
-    positions_path = PROJECT_ROOT / "data" / "processed" / "positions.json"
-    open_positions: list[dict[str, object]] = []
-    if positions_path.exists():
-        try:
-            import json as _json
-            raw = _json.loads(positions_path.read_text(encoding="utf-8"))
-            open_positions = [p for p in (raw if isinstance(raw, list) else []) if str(p.get("status", "")) == "open"]
-        except Exception:
-            pass  # 可以忽略：只用于打印E状态，读不了按没有持仓显示
-
-    if open_positions:
-        occupied = [(p.get("strategy_leg", "?"), p.get("ts_code", "?"), p.get("planned_exit_date", "?"))
-                    for p in open_positions]
-        print(f"  账户有未平仓头寸 → E 不触发。持仓: {occupied}")
+    try:
+        positions = load_position_records(PROJECT_ROOT / "data" / "processed" / "positions.json")
+        config = load_json_config(runtime_config_path or PROJECT_ROOT / "config" / "config.json")
+        blocker = e_position_block_reason(positions, config)
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
+        blocker = f"E无法核实持仓或组合配置，禁止开仓：{exc}"
+    if blocker:
+        print(f"  {blocker}")
         print("─" * 50)
         return
 
-    print("  A/C 今日无委托，账户无持仓 → E 可能触发")
+    print("  A/C 今日无委托，ACE 无旧仓 → E 可能触发，仍须核对同票、可用资金及总仓位")
     print(f"  请收盘后运行（15:30+）：")
     print(f"    python scripts/run_strategy_e_signal.py --signal-date {signal_date}")
-    print("  E 条件：segment_retreat_state_bucket=neutral + 非ST + 成交可靠 → 按信号日换手率降序选1只")
+    print("  E 条件：segment_retreat_state_bucket=neutral + 非ST + 成交可靠 → 按换手率和封单金额/流通市值等权排名选1只")
     print("  E 执行：T+1开盘按当日ACE目标及硬顶买入，按命中R1规则在T+2或T+3收盘卖出")
     print("─" * 50)
 

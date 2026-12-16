@@ -10,6 +10,8 @@ import re
 
 from qn_state_sink import read_committed_snapshot
 
+C_REQ = 'data/processed/c_risk_request.json'
+C_CHECK = 'data/state/close_data_check.json'
 DECISION = 'data/state/equity_curve_stop_decision.json'
 ACCOUNT = 'reports/execution_tracking/account_daily.csv'
 TRADES = 'reports/execution_tracking/trade_completion_summary.csv'
@@ -89,6 +91,25 @@ def _pct(number):
     return ('%.2f' % (number * 100)).rstrip('0').rstrip('.') + '%'
 
 
+def c_review_for_preview(files, signal, buy_date, l_code, ace_code, split):
+    """正式 C 核验完成前不用旧终端行估计 L，限仓差额仍不分给 L。"""
+    req = json.loads(files.get(C_REQ, b'{}'))
+    if not req or req.get('signal_date') != signal:
+        return ace_code, split, ''
+    state = json.loads(files.get(C_CHECK, b'{}')).get('days', {}).get(signal, {})
+    decision = state.get('c_level')
+    if (req.get('version') != 'C1' or req.get('planned_buy_date') != buy_date
+            or state.get('c_notice') != req or decision not in ('BLOCK', 'LIMIT', 'NORMAL')):
+        return None, '', 'C、L分仓待核验，C公告结果尚未确认，暂不预估金额。'
+    if decision == 'BLOCK':
+        if req['code'].split('.')[0] == l_code.split('.')[0]:
+            return None, '', 'C公告风险排除同票，L不开仓、不递补。'
+        return '', '', ''
+    if not ace_code or ace_code != req['code']:
+        return None, '', 'C、L分仓待核验，终端尚未确认本次C计划，暂不预估金额。'
+    return ace_code, split, ''
+
+
 def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     """Show the applicable ratio and, with enough information, the close-based order budget."""
     from src import portfolio_ace_m as portfolio
@@ -99,7 +120,7 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     )
 
     buy_date = str(plan['planned_buy_date'])
-    saved_at, files = read_committed_snapshot(state_dir / 'live', (DECISION, ACCOUNT, TRADES, POSITIONS))
+    saved_at, files = read_committed_snapshot(state_dir / 'live', (DECISION, ACCOUNT, TRADES, POSITIONS, C_REQ, C_CHECK))
     close = signal_date + '1505'
     if not close <= re.sub(r'\D', '', saved_at)[:12] < buy_date + '0920':
         return '预计开仓比例和金额待盘前核定（收盘状态未核实）。'
@@ -125,6 +146,10 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
         return '预计开仓比例和金额待盘前核定（L自身状态未核实）。'
     streak = _streak(files, buy_date, config)
     ace_code, split = close_ace_plan(log_dir / f'XtClient_FormulaOutput_{signal_date}.log', signal_date, buy_date)
+    if config.get('c_risk_enabled'):
+        ace_code, split, note = c_review_for_preview(files, signal_date, buy_date, plan['ts_code'], ace_code, split)
+        if note:
+            return note
     legs = {p['leg'] for p in held or ()}
     # 转发程序可能已加载旧资金模块，但刚从磁盘首次加载本文件。旧版只调用原参数。
     split_args = {}

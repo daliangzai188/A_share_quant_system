@@ -117,6 +117,22 @@ def write_json(path: Path, payload: dict) -> None:
     tmp.replace(path)
 
 
+def verified_receipt(published, signal_date, output_dir):
+    """重发行情不能复用已丢失、冲突或损坏的 C 凭据，也不能被它妨碍。"""
+    receipt = published.get("c_risk")
+    if not isinstance(receipt, dict) or receipt.get("signal_date") != signal_date:
+        return None
+    try:
+        from qmt_native_phase0.qn_c_risk_task import receipt_for
+        req = {k: receipt[k] for k in ("version", "code", "signal_date", "planned_buy_date")}
+        checked = receipt_for(output_dir.parent.parent, req)
+        if checked and checked == receipt:
+            return checked
+    except (ImportError, ValueError, OSError, KeyError, TypeError, AttributeError):
+        print("C公告凭据未通过复查，仅更新收盘行情。")
+    return None
+
+
 def run(signal_date: str, *, source, settings: dict, limit_fields: str | None, days: list[str],
         registry_writer=write_registry, output_dir: Path = OUTPUT_DIR, now=now_beijing) -> int:
     limit_days = window(signal_date, days, int(settings["reference_days"]))
@@ -144,7 +160,8 @@ def run(signal_date: str, *, source, settings: dict, limit_fields: str | None, d
     probe_path = output_dir / ("probe_%s.json" % signal_date)
     published_path = output_dir / ("published_%s.json" % signal_date)
     published = read_json(published_path)
-    if published.get("digest") == digest:
+    receipt = verified_receipt(published, signal_date, output_dir)
+    if published.get("digest") == digest and published.get("c_risk") == receipt:
         print("%s 的参考数据和已发布的相同（%s），不重发" % (signal_date, published.get("at")))
         return EXIT_DONE
     probe = read_json(probe_path)
@@ -154,11 +171,15 @@ def run(signal_date: str, *, source, settings: dict, limit_fields: str | None, d
         print("%s 第一次取到（日线 %d 行，涨停池 %s），等下一次取到相同内容再发布" % (
             signal_date, len(daily_rows), ",".join("%s:%d" % (d[4:], len(limits[d])) for d in limit_days)))
         return EXIT_NOT_READY
+    # 同一信号日市场数据再次稳定发布时，保留已经核对的 C 凭据。市场摘要只比较行情。
+    if receipt:
+        payload["c_risk"] = receipt
     feed = encode_feed(payload)
     registry_writer(feed, stamp)
     write_json(output_dir / ("close_reference_%s.json" % signal_date), payload)
     write_json(published_path, {"signal_date": signal_date, "digest": digest, "at": stamp, "bytes": len(feed),
-                                "replaced": published.get("digest") is not None})
+                                "replaced": published.get("digest") is not None,
+                                **({"c_risk": payload["c_risk"]} if "c_risk" in payload else {})})
     print("%s 的参考数据已发布：日线 %d 行，涨停池 %s，注册表 %d 字节%s" % (
         signal_date, len(daily_rows), ",".join("%s:%d" % (d[4:], len(limits[d])) for d in limit_days), len(feed),
         "（内容和上次发布的不同，已更新）" if published.get("digest") else ""))

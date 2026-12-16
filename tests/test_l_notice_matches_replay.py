@@ -433,3 +433,21 @@ def test_forwarder_publishes_cl_budget_only_once_after_late_attachment(monkeypat
     poll(dict(l_proc=done, l_proc_kind="cl_reference", l_proc_date="20261127"))
     poll({})
     assert len(notices) == 2 and "L计划更新" in notices[1][0] and "59.7%" in notices[1][1]
+
+
+@pytest.mark.parametrize("decision,same,expected", [
+    ("BLOCK", False, ("", "", "")), ("BLOCK", True, "L不开仓、不递补"),
+    ("UNKNOWN", False, "待核验"), ("LIMIT", False, ("300324.SZ", "C", "")),
+    ("NORMAL", False, ("300324.SZ", "C", "")),
+])
+def test_c_risk_preview_preserves_reserve_and_rejects_blocked_same_stock(decision, same, expected):
+    from qn_l_notice_budget import C_CHECK, C_REQ, c_review_for_preview
+    req = dict(version="C1", code="300324.SZ", signal_date="20261127", planned_buy_date="20261130")
+    files = {C_REQ: json.dumps(req),
+             C_CHECK: json.dumps(dict(days={"20261127": dict(c_level=decision, c_notice=req)}))}
+    result = c_review_for_preview(files, "20261127", "20261130",
+                                  "300324.SZ" if same else "300469.SZ", "300324.SZ", "C")
+    if isinstance(expected, tuple):
+        assert result == expected
+    else:
+        assert expected in result[2]

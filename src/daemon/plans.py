@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import glob
+import math
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
@@ -15,6 +16,9 @@ from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import price_limit_pct
 from src.portfolio_ace_m import (
+    ACE_FULL_HARD_CAP_PCT,
+    ACE_FULL_TARGET_PCT,
+    C_RISK_LIMIT_PCT,
     CL_LEGS,
     AC_LEGS,
     FRAMEWORK_ACE_M_L,
@@ -40,6 +44,8 @@ from src.daemon.common import (
     logger,
     prev_n_trade_days,
     run_script,
+    to_float,
+    to_int,
 )
 from src.daemon.state import (
     _EXIT_ONLY_LEGS,
@@ -329,14 +335,89 @@ def _cl_plan_preference(day: str, c_code: str, signal: dict[str, Any] | None, he
 
 def _ac_allocation(row, day: str) -> dict[str, Any]:
     """A/C 随委托和 POV 落盘。保留旧 al_allocation、a_code 键，旧版无 leg 的记录只认 A。"""
-    leg = str(row.get("strategy_leg", "")).upper()
+    leg = str(row.get("strategy_leg", "")).strip().upper()
     if leg not in AC_LEGS:
         return {}
-    return {"day": day, "leg": leg, "a_code": str(row.get("ts_code", "")),
-            "signal_date": str(row.get("signal_date", "")).split(".")[0],
-            "l_code": str(row.get("live_joint_l_code", "")), "cl_preference": str(row.get("live_cl_preference", "")),
-            "allowed": bool(row.get("live_l_self_allowed", False)),
-            "target": float(row.get("live_target_amount", 0.0)), "hard": float(row.get("live_hard_cap_amount", 0.0))}
+    allocation = {"day": day, "leg": leg, "a_code": str(row.get("ts_code", "")),
+                  "signal_date": str(row.get("signal_date", "")).split(".")[0],
+                  "l_code": str(row.get("live_joint_l_code", "")), "cl_preference": str(row.get("live_cl_preference", "")),
+                  "allowed": bool(row.get("live_l_self_allowed", False)),
+                  "target": float(row.get("live_target_amount", 0.0)), "hard": float(row.get("live_hard_cap_amount", 0.0))}
+    if leg == "C" and row.get("live_c_risk") == "LIMIT":
+        allocation.update(c_risk="LIMIT", c_reserved=float(row["live_c_reserved"]))
+    return allocation
+
+
+def _c_risk_limited(row, day: str, config: dict, locked: dict) -> bool:
+    """只认当日、同票、同信号日的外部核实结果。已受理的限仓不能随报告刷新而解锁。"""
+    leg = str(row.get("strategy_leg", "")).strip().upper()
+    if locked.get("leg") == "C" and leg != "C":
+        raise AllocationError("C 定仓与待执行的策略不一致")
+    if leg != "C":
+        return False
+    limited = locked.get("c_risk") == "LIMIT"
+    if config.get("c_risk_enabled", config.get("trade_mode") == "live") is False and not limited:
+        return False
+    if locked and (locked.get("leg") != leg or locked.get("day") != day
+                   or not _ts_code_aliases(locked.get("a_code", "")) & _ts_code_aliases(row.get("ts_code", ""))
+                   or str(row.get("signal_date", "")).split(".")[0] != locked.get("signal_date")):
+        raise AllocationError("C 风险核对与已锁定的日期或标的不符")
+    try:
+        from src.c_risk import c_risk_for_order
+        level = c_risk_for_order(dict(row, strategy_leg=leg), day, config)
+    except Exception as exc:
+        raise AllocationError("C 风险核对异常，禁止买入") from exc
+    if level not in ("NORMAL", "LIMIT"):
+        raise AllocationError(f"C 风险核对为 {level}，禁止买入 {row.get('ts_code', '')}")
+    return limited or level == "LIMIT"
+
+
+def _blocked_c_aliases(day: str, config: dict) -> set[str]:
+    """已被 C 风险排除的标的，当天不能通过 L/M 另行买入。"""
+    if not config.get("c_risk_enabled"):
+        return set()
+    from src.c_risk import blocked_c_code
+    banned = _ts_code_aliases(blocked_c_code(day, config))
+    # 请求文件自身丢失、损坏、错票时仍有组合决策记录。只读当天、明确指向 C 的阻断，
+    # 不把 A/C 统一门禁或普通的未入选候选扩展成对 L/M 的禁买。
+    if day == today_beijing().strftime("%Y%m%d"):
+        combined = read_cached_combined_decisions()
+        if combined is not None and combined[0] is not None:
+            for _, row in combined[0].iterrows():
+                if row.get("action") == "BLOCK_ABC_BUY" and str(row.get("strategy_leg", "")).strip().upper() == "C":
+                    banned.update(_ts_code_aliases(row.get("ts_code", "")))
+    return banned
+
+
+def _c_plan_limited(orders, day: str, config: dict, locked: dict, account) -> bool:
+    """限制定仓的入口，防止多张计划共用一个单票上限。"""
+    if (config.get("c_risk_enabled", config.get("trade_mode") == "live") is False and locked.get("c_risk") != "LIMIT") or "strategy_leg" not in orders:
+        return False
+    selected = orders[orders["strategy_leg"].astype(str).str.strip().str.upper() == "C"]
+    if "side" in selected:
+        selected = selected[selected["side"].astype(str).str.strip().str.upper() == "BUY"]
+    if selected.empty:
+        return False
+    if len(orders) != 1:
+        raise AllocationError("C 风险核对要求唯一的开仓计划")
+    if not _c_risk_limited(selected.iloc[0], day, config, locked):
+        return False
+    asset = float(getattr(account, "total_asset", 0.0) or 0.0)
+    if not math.isfinite(asset) or asset <= 0:
+        raise AllocationError("C 限仓缺少有效的账户总资产，禁止按可用现金替代")
+    return True
+
+
+def _checked_c_order_cap(row, day: str, config: dict, locked: dict, snapshot, target, hard, current) -> float | None:
+    """发单前复查。旧版或损坏的超限持久化订单一律不补挂，不退回普通仓位。"""
+    if not _c_risk_limited(row, day, config, locked):
+        return None
+    if (locked.get("c_risk") != "LIMIT"
+            or not all(math.isfinite(x) and x > 0 for x in (snapshot, target, hard, current))
+            or target > hard + 1e-6 or hard > snapshot * C_RISK_LIMIT_PCT + 1e-6
+            or hard > float(locked.get("hard", 0.0)) + 1e-6):
+        raise AllocationError("C 风险限仓快照缺失、超限或与原定仓不符，禁止买入")
+    return min(hard, snapshot * C_RISK_LIMIT_PCT, current * C_RISK_LIMIT_PCT)
 
 
 def _locked_ac_allocation(day: str, *, pending=None) -> dict[str, Any]:
@@ -359,9 +440,15 @@ def _locked_ac_allocation(day: str, *, pending=None) -> dict[str, Any]:
 def _ac_split_inputs(planned_orders, config, day: str, mode: str) -> tuple[str, bool, float, dict[str, Any], str]:
     """认当日正式 L 计划。先核对已锁定的资金，避免恢复时因计划更新扩大仓位。"""
     no_split = ("", False, 0.0, {}, "")
-    if len(planned_orders) != 1 or not _l_live_enabled(config):
+    if len(planned_orders) != 1:
         return no_split
     plan = planned_orders.iloc[0]
+    if not _l_live_enabled(config):
+        # L 停用不解除当天已受理 C 的风险锁。
+        if (config.get("c_risk_enabled") and str(plan.get("strategy_leg", "")).strip().upper() == "C"
+                and str(plan.get("side", "")).strip().upper() == "BUY"):
+            return "", False, 0.0, _locked_ac_allocation(day), ""
+        return no_split
     code = str(plan.get("ts_code", ""))
     leg = str(plan.get("strategy_leg", "")).upper()
     if (leg not in AC_LEGS or str(plan.get("side", "")).upper() != "BUY"
@@ -915,3 +1002,57 @@ def _latest_planned_orders_signal_date() -> str:
         return max(dates) if dates else ""
     except Exception:
         return ""
+
+
+def explain_reject_reasons(row: Any) -> str:
+    raw = str(row.get("reject_reasons", "") or "")
+    if not raw:
+        return "未知原因，请查看 qmt_live_order_preview.csv"
+    side = str(row.get("side", "")).upper()
+    ts_code = str(row.get("ts_code", ""))
+    quantity = to_int(row.get("quantity", 0))
+    estimated_amount = to_float(row.get("estimated_live_amount", 0.0))
+    available_cash = to_float(row.get("available_cash", 0.0))
+    total_asset = to_float(row.get("total_asset", 0.0))
+    current_market_value = to_float(row.get("current_market_value", 0.0))
+    last_price = to_float(row.get("last_price", 0.0))
+    max_cfg = load_json_config(PROJECT_ROOT / "config" / "config.json").get("live_trade", {})
+    max_position_pct = float(max_cfg.get("max_position_pct", ACE_FULL_HARD_CAP_PCT))
+    max_total_position_pct = float(max_cfg.get("max_total_position_pct", ACE_FULL_TARGET_PCT))
+    effective_total_position_pct = to_float(
+        row.get("effective_total_position_pct", max_total_position_pct),
+        max_total_position_pct,
+    )
+    max_single_order_amount = float(max_cfg.get("max_single_order_amount", 100000))
+
+    parts = []
+    for code in [item for item in raw.split("|") if item]:
+        if code == "OUTSIDE_TRADING_TIME":
+            if side == "BUY":
+                parts.append(f"不在允许交易时间内；BUY 允许 09:15-14:56，09:15前或14:56后会被拒")
+            else:
+                parts.append(f"不在允许交易时间内；SELL 允许 09:15-11:30、13:00-15:00")
+        elif code == "EXCEED_POSITION_PCT":
+            cap = total_asset * max_position_pct
+            parts.append(f"超过单票仓位上限：订单约{estimated_amount:.0f}元，上限={total_asset:.0f}×{max_position_pct:.1%}={cap:.0f}元")
+        elif code == "EXCEED_TOTAL_POSITION_PCT":
+            cap = total_asset * effective_total_position_pct - current_market_value
+            parts.append(
+                f"超过总仓位上限：订单约{estimated_amount:.0f}元，"
+                f"当前口径上限{effective_total_position_pct:.1%}，剩余额度约{cap:.0f}元"
+            )
+        elif code == "INSUFFICIENT_CASH":
+            parts.append(f"可用资金不足：订单约{estimated_amount:.0f}元，可用资金{available_cash:.0f}元")
+        elif code == "EXCEED_SINGLE_ORDER_AMOUNT":
+            parts.append(f"超过单笔金额上限：订单约{estimated_amount:.0f}元，要求小于{max_single_order_amount:.0f}元")
+        elif code == "LIMIT_UP_BUY_REJECTED":
+            parts.append(f"买入价接近涨停，按配置拒绝涨停买入；最新价{last_price:.2f}元")
+        elif code == "LIMIT_DOWN_SELL_REJECTED":
+            parts.append(f"卖出价接近跌停，按配置拒绝跌停卖出；最新价{last_price:.2f}元")
+        elif code == "SELL_VOLUME_NOT_AVAILABLE":
+            parts.append(f"可卖数量不足：计划卖{quantity}股，请核对QMT持仓可用数量")
+        elif code == "EMPTY_OR_ZERO_QUANTITY":
+            parts.append(f"委托数量为0：{ts_code} 经资金/风控缩单后不足一手")
+        else:
+            parts.append(code)
+    return "；".join(parts)

@@ -47,6 +47,8 @@ src.ace_m_replay
 src.adjusted_returns
 src.broker_adapter
 src.broker_execution_service
+src.c_risk
+src.c_risk_history
 src.close_data_check
 src.combined_live_engine
 src.config_check

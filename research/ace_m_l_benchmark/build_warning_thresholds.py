@@ -48,6 +48,9 @@ def runtime_root(args, tmp: Path) -> Path:
     (root / "data" / "processed").mkdir(parents=True)
     for rel in MODEL_TABLES:
         shutil.copy2(REPO / rel, root / rel)
+    if args.framework == "ace_m_l":
+        (root / "data/reference").mkdir()
+        shutil.copy2(REPO / "data/reference/c_risk_history.csv", root / "data/reference/c_risk_history.csv")
     raw = root / "data" / "raw"
     raw.mkdir(parents=True)
     for child in (args.data / "raw").iterdir():
@@ -310,7 +313,9 @@ def compute(args, root: Path, tmp: Path) -> dict:
     if args.framework == "ace_m_l":
         l_picks, l_outcome, l_allowed = _l_replay_inputs(root, raw, open_days, args.end)
         require_complete(days, errors, l_picks)
-        live, trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome, l_picks, l_outcome, l_allowed, **fees)
+        from src.c_risk_history import replay_risks
+        live, trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome, l_picks, l_outcome,
+                                      l_allowed, c_risks=replay_risks(config, root), **fees)
     else:
         live, trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_only, _ = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False, ace_halted_weight=0.0, **fees)
