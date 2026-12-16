@@ -348,7 +348,7 @@ def _ac_allocation(row, day: str) -> dict[str, Any]:
     return allocation
 
 
-def _c_risk_limited(row, day: str, config: dict, locked: dict) -> bool:
+def _c_risk_limited(row, day: str, config: dict, locked: dict, *, preview=False) -> bool:
     """只认当日、同票、同信号日的外部核实结果。已受理的限仓不能随报告刷新而解锁。"""
     leg = str(row.get("strategy_leg", "")).strip().upper()
     if locked.get("leg") == "C" and leg != "C":
@@ -363,8 +363,8 @@ def _c_risk_limited(row, day: str, config: dict, locked: dict) -> bool:
                    or str(row.get("signal_date", "")).split(".")[0] != locked.get("signal_date")):
         raise AllocationError("C 风险核对与已锁定的日期或标的不符")
     try:
-        from src.c_risk import c_risk_for_order
-        level = c_risk_for_order(dict(row, strategy_leg=leg), day, config)
+        from src.c_risk import c_risk_detail
+        level, _ = c_risk_detail(dict(row, strategy_leg=leg), day, config, preview=preview)
     except Exception as exc:
         raise AllocationError("C 风险核对异常，禁止买入") from exc
     if level not in ("NORMAL", "LIMIT"):
@@ -389,7 +389,7 @@ def _blocked_c_aliases(day: str, config: dict) -> set[str]:
     return banned
 
 
-def _c_plan_limited(orders, day: str, config: dict, locked: dict, account) -> bool:
+def _c_plan_limited(orders, day: str, config: dict, locked: dict, account, *, preview=False) -> bool:
     """限制定仓的入口，防止多张计划共用一个单票上限。"""
     if (config.get("c_risk_enabled", config.get("trade_mode") == "live") is False and locked.get("c_risk") != "LIMIT") or "strategy_leg" not in orders:
         return False
@@ -400,7 +400,7 @@ def _c_plan_limited(orders, day: str, config: dict, locked: dict, account) -> bo
         return False
     if len(orders) != 1:
         raise AllocationError("C 风险核对要求唯一的开仓计划")
-    if not _c_risk_limited(selected.iloc[0], day, config, locked):
+    if not _c_risk_limited(selected.iloc[0], day, config, locked, preview=preview):
         return False
     asset = float(getattr(account, "total_asset", 0.0) or 0.0)
     if not math.isfinite(asset) or asset <= 0:
@@ -752,6 +752,20 @@ def _combined_action_rows(decisions, action: str):
     if "strategy_leg" in decisions.columns:
         matches &= ~decisions["strategy_leg"].astype(str).str.strip().str.upper().isin(_EXIT_ONLY_LEGS)
     return decisions[matches]
+
+
+def _e_frozen_exit_days(combined_orders_path, ts_code: str) -> int | None:
+    """E 延迟开仓沿用当天计划单冻结的持有天数（T+2 为 1，T+3 为 2）；读不到或有分歧返回 None，不猜默认值。"""
+    import pandas as pd
+
+    try:
+        orders = pd.read_csv(combined_orders_path, dtype=str, keep_default_na=False)
+        mine = orders[orders["ts_code"].str.strip().eq(str(ts_code).strip())
+                      & orders["strategy_leg"].str.strip().str.upper().eq("E")]
+        values = {float(v) for v in mine["exit_n_days"]}
+    except (OSError, ValueError, KeyError, TypeError, pd.errors.ParserError):
+        return None
+    return int(values.pop()) if len(values) == 1 and values <= {1.0, 2.0} else None
 
 
 def has_combined_action(decisions, action: str) -> bool:

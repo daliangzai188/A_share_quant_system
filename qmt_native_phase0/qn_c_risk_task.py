@@ -14,17 +14,19 @@ REQUEST = "data/processed/c_risk_request.json"
 ROOT = Path(__file__).resolve().parents[1]
 BJ = dt.timezone(dt.timedelta(hours=8))
 RETRY = 600
+FINAL_RETRY = 90
 TIMEOUT = 120
 
 
 def request_from_snapshot(folder, read_snapshot, signal, buy):
+    from src.c_risk import VERSION
     _, files = read_snapshot(str(folder), (REQUEST,))
     req = json.loads(files.get(REQUEST, b"{}"))
     if not req or req.get("signal_date") != signal:
         return {}
     code = req.get("code", "")
     if (not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", code) or signal >= buy or
-            req != dict(version="C1", signal_date=signal, planned_buy_date=buy, code=code)):
+            req != dict(version=VERSION, signal_date=signal, planned_buy_date=buy, code=code)):
         raise ValueError("C candidate does not match the trading calendar")
     return req
 
@@ -43,35 +45,68 @@ def read_object(path):
 
 
 def receipt_for(root, req):
-    if (req.get("version") != "C1" or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", req["code"])
+    from src.c_risk import VERSION
+    from src.c_risk_history import checked_decision
+    if (req.get("version") != VERSION or not re.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)", req["code"])
             or not re.fullmatch(r"[0-9]{8}", req["signal_date"])
             or not re.fullmatch(r"[0-9]{8}", req["planned_buy_date"])
             or req["signal_date"] >= req["planned_buy_date"]):
         raise ValueError("C risk: invalid request")
     result = read_object(archive_path(root, req))
-    if not result or result.get("decision") == "UNKNOWN":
+    if not result:
         return {}
-    if (any(result.get(k) != v for k, v in req.items()) or not result.get("facts")
-            or result.get("decision") not in ("NORMAL", "LIMIT", "BLOCK")
+    if (any(result.get(k) != v for k, v in req.items())
             or not isinstance(result.get("reason"), str) or not result["reason"].strip()):
         raise ValueError("C risk: archive does not match the request")
-    from src.c_risk_history import classification
-    if (result["facts"].get("verified_date_limit") != req["signal_date"]
-            or classification(result["facts"]["flags"]) != result["decision"]):
-        raise ValueError("C risk: evidence does not support decision")
-    return dict(req, decision=result["decision"], reason=result["reason"][:180])
+    decision = checked_decision(result)
+    if decision == "UNKNOWN":
+        return {}
+    observed = dt.datetime.fromisoformat(result["facts"]["observed_at"]).strftime("%Y%m%d%H%M%S")
+    return dict(req, decision=decision, reason=result["reason"][:180],
+                stage=result["stage"], observed=observed)
 
 
-def collect(root, req, build):
+def _now():
+    return dt.datetime.now(BJ)
+
+
+def _stage(req, now):
+    from src.c_risk import review_stage
+    return review_stage(req["signal_date"], req["planned_buy_date"], now.strftime("%Y%m%d%H%M%S"))
+
+
+def collect(root, req, build, now=_now):
+    """每批次独立取证。前次已确认的限仓或排除在后续复查中只能收紧，失败重试也不丢失。"""
     from scripts.build_close_reference import write_json
-    if receipt_for(root, req):
+    from src.c_risk_history import checked_decision
+    stage = _stage(req, now())
+    if not stage:
+        raise ValueError("C risk: review window closed")
+    receipt = receipt_for(root, req)
+    if receipt.get("stage") == stage:
         return
-    result = build(req["code"], req["signal_date"], root)
+    path = archive_path(root, req)
+    previous = read_object(path)
+    result = build(req["code"], req["signal_date"], root, req["planned_buy_date"])
     if result.get("code") != req["code"] or result.get("signal_date") != req["signal_date"]:
         raise ValueError("C risk: different evidence")
+    finished = now()
+    if _stage(req, finished) != stage:
+        raise ValueError("C risk: evidence crosses review windows")
     evidence = dict(result, **req)
-    evidence["checked_at"] = dt.datetime.now(BJ).isoformat()
-    write_json(archive_path(root, req), evidence)
+    evidence.update(checked_at=finished.isoformat(), stage=stage)
+    actual = checked_decision(evidence)
+    prior = previous.get("prior")
+    if previous.get("decision") in ("BLOCK", "LIMIT") and prior is None:
+        prior = previous
+    if prior and actual != "BLOCK" and (actual in ("NORMAL", "UNKNOWN") or prior["decision"] == "BLOCK"):
+        evidence["prior"] = prior
+        if actual != "UNKNOWN":
+            evidence.update(decision=prior["decision"], reason="保留前次风险结论，" + prior["reason"])
+    checked_decision(evidence)
+    # 留存已完成的各轮证据，主档只用原子替换，重启仍能核验。
+    write_json(path, evidence)
+    write_json(path.parent / "rounds" / (path.stem + "_" + stage + ".json"), evidence)
 
 
 def attach(root, req, writer, stamp):
@@ -106,10 +141,10 @@ def tick(root, state_dir, runner, signal, buy, read_snapshot, push, popen=subpro
                 proc.kill()
             return
         runner.update(cr_proc=None, cr_attaching=False, cr_next=0)
-        if proc.returncode and runner.get("cr_failed") != runner.get("cr_req"):
+        if proc.returncode and runner.get("cr_failed") != runner.get("cr_batch"):
             if push("C 候选核验未成功", "%s 公告核验或凭据送达异常，未核实前不开该股，继续重试。" %
                     runner["cr_req"]["code"], True):
-                runner["cr_failed"] = runner["cr_req"]
+                runner["cr_failed"] = runner["cr_batch"]
     if not signal or not buy or t < runner.get("cr_next", 0):
         return
     runner["cr_next"] = t + 60
@@ -122,26 +157,28 @@ def tick(root, state_dir, runner, signal, buy, read_snapshot, push, popen=subpro
     req = request_from_snapshot(folder, read_snapshot, signal, buy)
     if not req:
         return
-    path = archive_path(root, req)
-    assessment = read_object(path)
+    stage = _stage(req, dt.datetime.fromtimestamp(t, BJ))
+    if not stage:
+        return
+    assessment = read_object(archive_path(root, req))
     receipt = receipt_for(root, req)
-    if receipt:
-        if assessment.get("same_day_alerts") and runner.get("cr_same") != req:
-            if push("C 候选当日新增公告", "%s %s。仅提示，分级仅使用信号日前已披露资料。" %
-                    (req["code"], receipt["reason"]), True):
-                runner["cr_same"] = req
+    batch = (req, stage)
+    if receipt.get("stage") == stage:
         meta = read_object(root / "reports/close_reference" / ("published_%s.json" % signal))
         if not meta or meta.get("c_risk") == receipt or runner.get("ref_proc") is not None:
             return
-        if t < runner.get("cr_attach_retry", 0):
+        if runner.get("cr_attach_batch") == batch and t < runner.get("cr_attach_retry", 0):
             return
-        runner["cr_attach_retry"] = t + 90
+        runner.update(cr_attach_retry=t + 90, cr_attach_batch=batch)
     else:
-        if assessment and runner.get("cr_alert") != req:
-            if push("C 候选风险尚未核实", "%s %s，暂停该股开仓，继续核查。" %
+        receipt = {}
+        if (assessment.get("stage") == stage and assessment.get("decision") == "UNKNOWN"
+                and runner.get("cr_alert") != batch):
+            if push("C 候选风险尚未核实", "%s %s。暂停该股开仓，继续核查。" %
                     (req["code"], assessment.get("reason", "")), True):
-                runner["cr_alert"] = req
-        if runner.get("cr_req") == req and t - runner["cr_began"] < RETRY:
+                runner["cr_alert"] = batch
+        retry = FINAL_RETRY if stage == "PREOPEN" else RETRY
+        if runner.get("cr_batch") == batch and t - runner["cr_began"] < retry:
             return
     args = [sys.executable, str(Path(__file__).resolve()), "attach" if receipt else "collect",
             signal, buy, req["code"]]
@@ -149,7 +186,7 @@ def tick(root, state_dir, runner, signal, buy, read_snapshot, push, popen=subpro
     logs.mkdir(parents=True, exist_ok=True)
     with (logs / ("check_%s.log" % signal)).open("ab") as out:
         runner["cr_proc"] = popen(args, cwd=str(root), stdout=out, stderr=subprocess.STDOUT)
-    runner.update(cr_began=t, cr_attaching=bool(receipt), cr_req=req)
+    runner.update(cr_began=t, cr_attaching=bool(receipt), cr_req=req, cr_batch=batch)
 
 
 def main():
@@ -159,7 +196,7 @@ def main():
     mode, signal, buy, code = sys.argv[1:]
     now = dt.datetime.now(BJ)
     days = open_days()
-    if days[days.index(signal) + 1] != buy or not signal+"1500" <= now.strftime("%Y%m%d%H%M") < buy+"0840":
+    if days[days.index(signal) + 1] != buy or not _stage(dict(signal_date=signal, planned_buy_date=buy), now):
         raise ValueError("C risk: outside of review window")
     folder = Path(os.environ["LOCALAPPDATA"]) / "A_System/qmt_native/state/live"
     req = request_from_snapshot(folder, qn_state_sink.read_committed_snapshot, signal, buy)
@@ -169,7 +206,8 @@ def main():
         from qn_c_risk_evidence import build_evidence
         collect(ROOT, req, build_evidence)
         return 0
-    if mode == "attach" and attach(ROOT, req, write_registry, now.isoformat()):
+    if (mode == "attach" and receipt_for(ROOT, req).get("stage") == _stage(req, now)
+            and attach(ROOT, req, write_registry, now.isoformat())):
         return 0
     return 3
 

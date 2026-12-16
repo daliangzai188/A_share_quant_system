@@ -16,6 +16,7 @@ from tests.test_ml_execution import market, m_item, AUCTION, RESULT
 
 @pytest.fixture
 def evidence(tmp_path, monkeypatch):
+    monkeypatch.setattr(c_risk, "_bj_stamp", lambda: DAY + "092000")
     monkeypatch.setattr(c_risk, "get_project_root", lambda: tmp_path)
 
     def write(decision, code=C, **updates):
@@ -25,7 +26,7 @@ def evidence(tmp_path, monkeypatch):
         ref = tmp_path / c_risk.REFERENCE_PATH
         ref.parent.mkdir(parents=True, exist_ok=True)
         if decision is not None:
-            result = dict(req, decision=decision, reason="模拟核对")
+            result = dict(req, stage="PREOPEN", observed=DAY+"083300", decision=decision, reason="模拟核对")
             result.update(updates)
             ref.write_text(json.dumps(dict(signal_date=PREV, c_risk=result)), encoding="utf-8")
         elif ref.exists():

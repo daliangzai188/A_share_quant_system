@@ -47,12 +47,19 @@ def _market(root):
     return folder
 
 
-def _collect(root, decision, req=REQ):
+@pytest.fixture(autouse=True)
+def fixed_clock(monkeypatch):
+    monkeypatch.setattr(c_risk, "_bj_stamp", lambda: A + "092000")
+
+
+def _collect(root, decision, req=REQ, when=None):
+    when = when or bj(A, "0833")
     flags = dict.fromkeys("unresolved warning reorganization adverse financial clean_years former_st long_halt unknown announced_halt".split(), 0)
     flags.update(former_st=int(decision=="LIMIT"), unresolved=int(decision=="BLOCK"), unknown=int(decision=="UNKNOWN"))
     evidence = dict(code=req["code"], signal_date=S, decision=decision, reason="模拟核验",
-                    facts=dict(flags=flags, verified_date_limit=S))
-    task.collect(root, req, lambda *args: evidence)
+                    facts=dict(flags=flags, verified_date_limit=req["signal_date"], fresh_events=[],
+                               observed_at=when.isoformat(), notice_through=req["planned_buy_date"]))
+    task.collect(root, req, lambda *args: evidence, now=lambda: when)
 
 
 @pytest.mark.parametrize("decision", ("NORMAL", "LIMIT", "BLOCK", "UNKNOWN"))
@@ -121,7 +128,7 @@ def test_collector_single_process_deadline_and_retry(tmp_path):
     runner = {}
     def tick(t):
         task.tick(tmp_path, tmp_path, runner, S, A, qn_state_sink.read_committed_snapshot, push,
-                  popen=launch, clock=lambda:t)
+                  popen=launch, clock=lambda:bj(S, "1700").timestamp()+t)
     tick(1000)
     tick(1010)
     launch.assert_called_once()
@@ -136,7 +143,7 @@ def test_collector_single_process_deadline_and_retry(tmp_path):
     launch.assert_called_once()
     tick(1610)
     assert launch.call_count == 2
-    _collect(tmp_path, "LIMIT")
+    _collect(tmp_path, "LIMIT", when=bj(S, "1727"))
     _market(tmp_path)
     runner["ref_proc"] = Mock()
     tick(1630)
@@ -151,7 +158,7 @@ def test_notice_confirmation_retries_only_after_failure(tmp_path, monkeypatch):
     reports = close_check.reports
     c_risk.save_request(tmp_path, ORDER, S, CONFIG)
     writer = Mock()
-    _collect(tmp_path, "BLOCK")
+    _collect(tmp_path, "BLOCK", when=bj(S, "1700"))
     _market(tmp_path)
     assert task.attach(tmp_path, REQ, writer, "late")
     builder.write_json(tmp_path / c_risk.REFERENCE_PATH, decode_feed(writer.call_args.args[0])[0])
@@ -170,6 +177,56 @@ def test_frozen_c_history_contains_only_observable_facts(tmp_path):
     result = c_risk_history.replay_risks(CONFIG, tmp_path)
     assert len(result) == 251
     five = [v for (d, _), v in result.items() if "20210801" <= d <= "20260731"]
-    assert (len(five), five.count("BLOCK"), five.count("LIMIT")) == (194, 11, 17)
+    assert (len(five), five.count("BLOCK"), five.count("LIMIT"), five.count("UNKNOWN")) == (194, 11, 16, 1)
     assert result["20240701", "600076.SH"] == "LIMIT"
+    # 前一晚已入索引的处罚决定书在盘前终核时只能待核，回放与实盘 C2 同样不买。
+    assert result["20241205", "002629.SZ"] == "UNKNOWN"
     assert c_risk_history.archived_risks(tmp_path) == {}
+
+
+@pytest.mark.parametrize("stage, decision, expected", [
+    ("2130", "NORMAL", "UNKNOWN"), ("2130", "LIMIT", "UNKNOWN"), ("2130", "BLOCK", "BLOCK"),
+    ("0833", "NORMAL", "NORMAL"), ("0833", "LIMIT", "LIMIT"), ("0833", "UNKNOWN", "UNKNOWN")])
+def test_reconciliation_only_trusts_preopen_permission(tmp_path, stage, decision, expected):
+    """对账回放与实盘同一口径：晚间以前的正常或限仓不能放行，排除即时生效。"""
+    _collect(tmp_path, decision, when=bj(S if stage > "1500" else A, stage))
+    assert c_risk_history.archived_risks(tmp_path) == {(A, REQ["code"]): expected}
+    assert c_risk_history.replay_risks(CONFIG, tmp_path)[A, REQ["code"]] == expected
+
+
+@pytest.mark.parametrize("first, final, expected", [
+    ("LIMIT", "NORMAL", "LIMIT"), ("BLOCK", "NORMAL", "BLOCK"), ("BLOCK", "LIMIT", "BLOCK"),
+    ("LIMIT", "UNKNOWN", "UNKNOWN"), ("NORMAL", "BLOCK", "BLOCK")])
+def test_reconciliation_keeps_earlier_tightening(tmp_path, first, final, expected):
+    _collect(tmp_path, first, when=bj(S, "2130"))
+    _collect(tmp_path, final, when=bj(A, "0833"))
+    assert c_risk_history.archived_risks(tmp_path) == {(A, REQ["code"]): expected}
+
+
+def test_republish_drops_receipt_from_an_earlier_round(tmp_path):
+    """晚间复查后，收盘那轮的旧凭据不能随行情重发再次送达。"""
+    market = _market(tmp_path)
+    _collect(tmp_path, "NORMAL", when=bj(S, "1700"))
+    meta = dict(signal_date=S, c_risk=task.receipt_for(tmp_path, REQ))
+    assert meta["c_risk"]["stage"] == "CLOSE"
+    assert builder.verified_receipt(meta, S, market) == meta["c_risk"]
+    _collect(tmp_path, "NORMAL", when=bj(S, "2130"))
+    assert builder.verified_receipt(meta, S, market) is None
+    _collect(tmp_path, "UNKNOWN", when=bj(A, "0833"))
+    assert builder.verified_receipt(dict(meta, c_risk=task.receipt_for(tmp_path, REQ)), S, market) is None
+
+
+def test_evidence_alarm_only_for_live_days_without_receipt(tmp_path):
+    """冻结历史的待核（2024-12-05 仁智股份）不报警；实盘日缺凭据或只有待核照常报警。"""
+    risks = c_risk_history.replay_risks(CONFIG, tmp_path)
+    plans = {"20241205": [dict(strategy_leg="C", ts_code="002629.SZ")],
+             "20240701": [dict(strategy_leg="C", ts_code="600076.SH")],
+             A: [dict(strategy_leg="C", ts_code=REQ["code"])],
+             "20261218": [dict(strategy_leg="A", ts_code="600000.SH")]}
+    days = ["20240701", "20241205", A, "20261218"]
+    assert risks["20241205", "002629.SZ"] == "UNKNOWN"
+    assert c_risk_history.evidence_gaps(days, plans, risks) == [A]
+    _collect(tmp_path, "UNKNOWN", when=bj(A, "0833"))
+    assert c_risk_history.evidence_gaps(days, plans, c_risk_history.replay_risks(CONFIG, tmp_path)) == [A]
+    _collect(tmp_path, "NORMAL", when=bj(A, "0835"))
+    assert c_risk_history.evidence_gaps(days, plans, c_risk_history.replay_risks(CONFIG, tmp_path)) == []

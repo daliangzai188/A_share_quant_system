@@ -723,8 +723,9 @@ def run_strategy_warnings(
     if l_picks is not None:
         triggers += l_early_triggers(metrics.get("l_recent"))
         if c_risks is not None:
-            pending = [d for d in days if plans.get(d) and plans[d][0]["strategy_leg"] == "C"
-                       and c_risks.get((d, str(plans[d][0]["ts_code"])), "UNKNOWN") == "UNKNOWN"]
+            from src.c_risk_history import evidence_gaps
+
+            pending = evidence_gaps(days, plans, c_risks)
             if pending:
                 triggers.append(ReviewTrigger(
                     "c_risk:history", "数据", "C候选有%d天风险证据未确认，组合按暂停该股开仓回放，最近日期%s" %

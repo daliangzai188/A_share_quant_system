@@ -50,12 +50,13 @@ class Session:
         """本组验证分仓，给正式 C 单配上同日同票正常核验结果，仍走真实凭据校验。"""
         from src import c_risk
         root = self.orders_path.parent
+        monkeypatch.setattr(c_risk, "_bj_stamp", lambda: DAY + "092000")
         monkeypatch.setattr(c_risk, "get_project_root", lambda: root)
         self.config["c_risk_enabled"] = True
         row = pd.read_csv(self.orders_path, dtype=str).iloc[0].to_dict()
         c_risk.save_request(root, row, row["signal_date"], self.config)
         req = c_risk.request_for(row, DAY)
-        result = dict(req, decision="NORMAL", reason="模拟公告核验通过")
+        result = dict(req, stage="PREOPEN", observed=DAY+"083300", decision="NORMAL", reason="模拟公告核验通过")
         ref = root / c_risk.REFERENCE_PATH
         ref.parent.mkdir(parents=True, exist_ok=True)
         ref.write_text(json.dumps(dict(signal_date=row["signal_date"], c_risk=result)), encoding="utf-8")

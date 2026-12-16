@@ -98,7 +98,7 @@ def c_review_for_preview(files, signal, buy_date, l_code, ace_code, split):
         return ace_code, split, ''
     state = json.loads(files.get(C_CHECK, b'{}')).get('days', {}).get(signal, {})
     decision = state.get('c_level')
-    if (req.get('version') != 'C1' or req.get('planned_buy_date') != buy_date
+    if (req.get('version') != 'C2' or req.get('planned_buy_date') != buy_date
             or state.get('c_notice') != req or decision not in ('BLOCK', 'LIMIT', 'NORMAL')):
         return None, '', 'C、L分仓待核验，C公告结果尚未确认，暂不预估金额。'
     if decision == 'BLOCK':

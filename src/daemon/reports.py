@@ -626,7 +626,7 @@ def _c_candidate_status(candidate, signal_date, action_date):
 
     try:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        level, reason = c_risk_detail(dict(candidate, signal_date=signal_date), action_date, config, PROJECT_ROOT)
+        level, reason = c_risk_detail(dict(candidate, signal_date=signal_date), action_date, config, PROJECT_ROOT, preview=True)
     except (OSError, ValueError, TypeError, AttributeError):
         level, reason = "UNKNOWN", MISSING
     label = {"LIMIT": f"C公告风险限仓，单票上限{C_RISK_LIMIT_PCT:.0%}",
@@ -1232,6 +1232,7 @@ def _live_plan_sizing_uncached(
             quote_map={},
             current_market_value=market_value,
             transition_full_cash=False,
+            c_preview=True,
             log_adjust=False,   # 播报预演，不打下单路径的"实盘定仓…调整为N股"
             m_market_value=m_market_value,
             action_date=action_date,
@@ -2355,6 +2356,9 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     sections = {"方案甲状态": phase_line, "开仓计划": recovery_title, "ACE": body.split("；可用资金", 1)[0],
                 "L": l_line.split("。09:20", 1)[0], "M": recovery_m,
                 "持仓安排": plan.get("plan_holdings", hold)}
+    if occasion == "收盘" and fb and fb.get("strategy") == "C" and load_json_config(
+            PROJECT_ROOT / "config" / "config.json").get("c_risk_enabled"):
+        body += " C为预案，盘前公告终核未通过则不开该股。"
     details = " ".join(item for item in (body, l_line, m_line, f"⚠{hold}" if hold else "") if item)
     return f"{title}｜{phase}", "\n".join(line for line in (phase_line, close_line, details) if line), sections
 

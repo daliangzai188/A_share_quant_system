@@ -10,7 +10,12 @@ from src.close_data_check import REFERENCE_PATH
 from src.utils.config import get_project_root
 
 REQUEST = "data/processed/c_risk_request.json"
-VERSION = "C1"
+# 旧版只有收盘结论，不能作为次日买入许可。
+VERSION = "C2"
+NIGHT_AT = "210000"
+FINAL_AT = "083200"
+STOP_AT = "084000"
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))
 KNOWN = ("BLOCK", "NORMAL", "LIMIT")
 MISSING = "公告风险依据缺失、过期或与候选不符，暂停该股开仓"
 
@@ -68,7 +73,25 @@ def _load(root, rel):
     return value if isinstance(value, dict) else {}
 
 
-def c_risk_detail(orders, today_str, config, root=None):
+def review_stage(signal, buy, stamp):
+    """北京时间，按本次真正开始查询的时刻分批。隔夜、周末不按自然日推算买入日。"""
+    if not isinstance(stamp, str) or not re.fullmatch(r"[0-9]{14}", stamp):
+        raise ValueError("C核验时间无效")
+    _date(stamp[:8])
+    datetime.time(int(stamp[8:10]), int(stamp[10:12]), int(stamp[12:]))
+    if not signal + "150000" <= stamp < buy + STOP_AT:
+        return ""
+    if stamp >= buy + FINAL_AT:
+        return "PREOPEN"
+    return "NIGHT" if stamp >= signal + NIGHT_AT else "CLOSE"
+
+
+def _bj_stamp():
+    return datetime.datetime.now(BEIJING).strftime("%Y%m%d%H%M%S")
+
+
+def c_risk_detail(orders, today_str, config, root=None, preview=False):
+    """只有播报允许用盘前终核之前的结论。组合、下单、补仓和恢复默认需要本次终核。"""
     if config.get("c_risk_enabled", config.get("trade_mode") == "live") is False:
         return "NORMAL", ""
     root = root or get_project_root()
@@ -84,8 +107,18 @@ def c_risk_detail(orders, today_str, config, root=None):
         result = ref.get("c_risk", {})
         if not isinstance(result, dict) or any(result.get(k) != v for k, v in req.items()):
             return "UNKNOWN", MISSING
+        stamp = result.get("observed")
+        stage = review_stage(req["signal_date"], req["planned_buy_date"], stamp)
+        now = _bj_stamp()
+        if not stage or stage != result.get("stage") or stamp > now:
+            return "UNKNOWN", MISSING
         decision = result.get("decision")
         reason = result.get("reason")
+        if decision != "BLOCK" and stage != "PREOPEN":
+            if not preview or now >= req["planned_buy_date"] + FINAL_AT:
+                return "UNKNOWN", "尚未收到本交易日盘前公告终核，暂停该股开仓"
+            if stage == "CLOSE" and now >= req["signal_date"] + NIGHT_AT:
+                return "UNKNOWN", "晚间公告复查尚未完成，暂停该股开仓"
         if decision in KNOWN and isinstance(reason, str) and reason.strip():
             return decision, reason[:180]
         return "UNKNOWN", MISSING

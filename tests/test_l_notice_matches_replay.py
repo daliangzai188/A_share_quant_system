@@ -442,7 +442,7 @@ def test_forwarder_publishes_cl_budget_only_once_after_late_attachment(monkeypat
 ])
 def test_c_risk_preview_preserves_reserve_and_rejects_blocked_same_stock(decision, same, expected):
     from qn_l_notice_budget import C_CHECK, C_REQ, c_review_for_preview
-    req = dict(version="C1", code="300324.SZ", signal_date="20261127", planned_buy_date="20261130")
+    req = dict(version="C2", code="300324.SZ", signal_date="20261127", planned_buy_date="20261130")
     files = {C_REQ: json.dumps(req),
              C_CHECK: json.dumps(dict(days={"20261127": dict(c_level=decision, c_notice=req)}))}
     result = c_review_for_preview(files, "20261127", "20261130",

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """C 候选的收盘证据。仅供 QMT 外部工作进程调用，不写交易文件、注册表或密钥。
 
-信号日当天新公告只提示。使用 2015 年以来的监管公告索引和近一年的全部公告。
-索引日期、展示日期、公告日取最晚。已核正文按公告 ID 匹配，不按股票或交易日给结论。
+历史基线取信号日前已披露信息。实时核验还按入库和展示时刻检查新增公告，只能收紧。
+检索覆盖至计划买入日的落款，不能把未来落款当作实际披露时刻。已核正文按公告 ID 匹配。
 """
 from __future__ import annotations
 
@@ -146,12 +146,13 @@ class Source:
                 return {k: v for k, v in rows.items() if keyword in v["title"]}
         raise EvidenceError("公告索引过长")
 
-    def announcement_file(self, code, day):
+    def announcement_file(self, code, day, through=None):
         first = _start(day)
-        records = self.notices(code, first, day)
+        last = through or day
+        records = self.notices(code, first, last)
         _need(any(x["visible"] < day for x in records.values()), "近一年公告为空")
         for title in HISTORY_TITLES:
-            extra = self.notices(code, HISTORY_START, day, title)
+            extra = self.notices(code, HISTORY_START, last, title)
             # 同一披露在关键词库可能同时有原公告和转载编号。仅三项全同才视为同一条。
             def identities(rows):
                 return {(r["date"], r["visible"], r["title"]) for r in rows.values()
@@ -163,13 +164,17 @@ class Source:
                 records[art] = rec
         return sorted(records.values(), key=lambda v: (v["visible"], v["art"]))
 
-    def fundamentals(self, code, day):
+    def fundamentals(self, code, day, audit_through=None):
         first = _start(day)
         last = (_date(day) - dt.timedelta(days=1)).strftime("%Y%m%d")
+        # fina_audit 请求里的 end_date 是“公告结束日期”，返回行里的 end_date 才是报告期。
+        # 实时取至采集当天。原历史年审、停复牌和日历的计算截止日仍由信号日决定。
+        if audit_through is not None:
+            _need(_date(audit_through) >= _date(day), "年审查询时点无效")
         names = self.tushare("namechange", ("ts_code", "ann_date", "start_date", "name", "change_reason"),
                              ts_code=code)
         audits = self.tushare("fina_audit", ("ts_code", "ann_date", "end_date", "audit_result"),
-                              ts_code=code, start_date=HISTORY_START, end_date=last)
+                              ts_code=code, start_date=HISTORY_START, end_date=audit_through or last)
         halts = self.tushare("suspend_d", ("ts_code", "trade_date", "suspend_timing", "suspend_type"),
                              ts_code=code, start_date=first, end_date=last)
         calendar = self.tushare("trade_cal", ("exchange", "cal_date", "is_open"),
@@ -187,7 +192,8 @@ def _notice(item, code):
     title = re.sub(r"<[^>]*>|\s", "", title).replace("：", ":")
     date = _compact(item.get("notice_date"))
     visible = max([date] + [_compact(item[key]) for key in ("eiTime", "display_time") if item.get(key)])
-    return dict(art=art, date=date, visible=visible, title=title)
+    return dict(art=art, date=date, visible=visible, title=title,
+                indexed=item.get("eiTime"), displayed=item.get("display_time"))
 
 
 def _name_status(rows, day):
@@ -341,7 +347,139 @@ def _event_history(records, code, day, registry):
     return sorted(before, key=lambda e: (e["visible"], e["art"])), same
 
 
-def _judge(code, day, fundamentals, records, registry):
+def _index_time(raw):
+    """索引使用北京时间，毫秒有 :000 和 .0 两种形式。日期本身不证明已发布。"""
+    _need(isinstance(raw, str) and re.fullmatch(
+        r"\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:[:.]\d{1,6})?(?:Z|[+-]\d\d:\d\d)?", raw),
+        "新增风险公告缺少有效发布时间")
+    try:
+        value = dt.datetime.fromisoformat(re.sub(r"^(.{19}):", r"\1.", raw).replace("Z", "+00:00"))
+    except ValueError:
+        raise EvidenceError("新增风险公告发布时间无效") from None
+    return value.astimezone(BJ) if value.tzinfo else value.replace(tzinfo=BJ)
+
+
+def _fresh_kind(title):
+    """沿用既有主体判断，补充只在候选复查时使用的风险标题。"""
+    kind = _classify(title)
+    t = title.split(":", 1)[-1]
+    if kind == "THIRD_PARTY":
+        # 只有股东被查不影响公司。标题同时明确涉及上市公司时不能漏过。
+        if not re.search("上市公司|本公司|(?<!子)公司被.*立案|(?<!子)公司收到.*立案", t):
+            return kind
+        return "CHECK_PENALTY"
+    if kind in ("PENDING", "WARNING", "SUSPEND", "REORG", "GOING", "CHECK_PENALTY"):
+        return kind
+    if re.search("股票.*停复牌|停复牌.*股票|股票.*停牌.*复牌", t) and "不停牌" not in t:
+        return "CHECK_HALT"
+    if (re.search("非标.*审计|审计.*非标|无法表示意见|否定意见|(?<!无)保留意见", t)
+            and not re.search("影响.*消除|内部?控制|子公司|参股", t)):
+        return "CHECK_AUDIT"
+    if re.search("子公司|股东|实际控制人|董事|监事|高管|参股", t):
+        return kind
+    if re.search("证监.*立案|被立案|立案进展", t) and not re.search("未被|不存在|未收到|不予|终止|结案|撤销|法院|公安|是否", t):
+        return "PENDING"
+    if not kind and re.search("被.*申请.*重整|重整.*进展|受理.*破产|进入破产", t):
+        return "CHECK_REORG"
+    if re.search("可能.*实施[*]?ST|变更为[*]?ST", t, re.I):
+        return "WARNING"
+    return kind
+
+
+def _fresh_event(rec, registry, code, day, through, observed):
+    """只读已取得且当时已可见的告警。缺少可靠时刻时不得把风险记录当作无事发生。"""
+    today = observed.strftime("%Y%m%d")
+    art = rec["art"]
+    reviewed = registry.get(art)
+    published = reviewed["published"] if reviewed else ""
+    if rec["visible"] < day and published < day:
+        return None
+    kind = _fresh_kind(rec["title"])
+    # 核对表只有发布日期，没有发布时刻。当日不能据它推翻索引里的风险。
+    if reviewed and published < today:
+        _need(reviewed["code"] == code and reviewed["title"] == rec["title"],
+              "新增公告正文核对记录与索引不符")
+        if reviewed["fact"] != "AUDIT_REVIEWED":
+            kind = reviewed["fact"]
+    if not kind or kind in ("THIRD_PARTY", "OTHER_DECISION", "CLOSED", "REORG_CLOSED",
+                            "REMOVED", "RESUME", "RESOLVED", "AUDIT_REVIEWED"):
+        return None
+    times = [_index_time(rec[key]) for key in ("indexed", "displayed") if rec.get(key)]
+    _need(times and max(times) <= observed and rec["date"] <= through,
+          "新增风险公告的可见时刻尚未核实，需重查")
+    return dict(art=art, title=rec["title"], fact=kind, notice_date=rec["date"],
+                available_at=max(times).isoformat(), source="https://pdf.dfcfw.com/pdf/H2_" + art + "_1.pdf")
+
+
+def _tighten(result, records, registry, names, audits, observed, through):
+    """在历史分级上叠加已披露的新风险。撤销、复牌等均不解锁本次候选。"""
+    day = result["signal_date"]
+    today = observed.strftime("%Y%m%d")
+    facts = result["facts"]
+    flags = facts["flags"]
+    additions = []
+    facts.update(observed_at=observed.isoformat(), notice_through=through, fresh_events=additions)
+    result["same_day_alerts"] = additions
+    blocks, pending = [], []
+    for rec in records:
+        try:
+            event = _fresh_event(rec, registry, result["code"], day, through, observed)
+        except EvidenceError as exc:
+            pending.append(str(exc))
+            continue
+        if not event:
+            continue
+        additions.append(event)
+        kind = event["fact"]
+        if kind == "REPORT_MISSTATEMENT":
+            flags.update(financial=1, clean_years=0)
+            facts["standard_after_penalty"] = 0
+        elif kind in ("PENDING", "WARNING", "SUSPEND", "REORG", "REORG_WARNING", "GOING"):
+            key = {"PENDING": "unresolved", "WARNING": "warning", "SUSPEND": "announced_halt"}.get(
+                kind, "reorganization")
+            flags[key] = 1
+            if kind == "REORG_WARNING":
+                flags["warning"] = 1
+        else:
+            pending.append("新增公告需核正文 " + event["title"][:65])
+            continue
+        blocks.append("新增公告 " + event["title"][:65])
+    # 更名、年审表只有公告日，尚未过完披露日的风险先待核，不能作恢复依据。
+    for rows, key in ((names, "warning"), (audits, "adverse")):
+        for row in rows:
+            ann = row["ann_date"]
+            if not day <= ann <= today:
+                continue
+            if key == "warning":
+                risk = (re.search(r"ST|退市|退$|^PT", row["name"].upper())
+                        or row.get("change_reason") in ("退市整理期", "高风险警示"))
+                msg = "新增风险警示或退市更名"
+            else:
+                _need(_date(row["end_date"]) < _date(ann) and isinstance(row["audit_result"], str)
+                      and row["audit_result"].strip(), "新增年审记录缺失或时间异常")
+                if not row["end_date"].endswith("1231") or row["audit_result"].strip() == AUDIT_OK:
+                    continue
+                risk = row["audit_result"].strip() in AUDIT_BLOCK
+                msg = "新增非标准年审"
+                if not risk:
+                    pending.append(msg + "需核正文")
+                    continue
+            if risk:
+                if ann == today:
+                    pending.append(msg + "披露时刻待核")
+                else:
+                    flags[key] = 1
+                    blocks.append(msg)
+    if pending:
+        flags["unknown"] = 1
+    if blocks:
+        result.update(decision="BLOCK", reason="、".join(dict.fromkeys(blocks)))
+    elif pending and result["decision"] != "BLOCK":
+        result.update(decision="UNKNOWN", reason="、".join(dict.fromkeys(pending)))
+    return result
+
+
+def _judge(code, day, fundamentals, records, registry, observed_at=None, notice_through=None):
     names, audits, halts, calendar = fundamentals
     active, pending, removal = _name_status(names, day)
     history = _audit_history(audits, day)
@@ -415,6 +553,10 @@ def _judge(code, day, fundamentals, records, registry):
     }
     decision = "BLOCK" if blocks else "UNKNOWN" if unknowns else "LIMIT" if limits else "NORMAL"
     reason = "、".join(blocks or unknowns or limits) or "已核信息未触发分级条件"
+    if observed_at is not None:
+        return _tighten(dict(code=code, signal_date=day, decision=decision, reason=reason, facts=facts),
+                        records, registry, names, audits, observed_at, notice_through)
+    # 保留旧研究回放。仅有日期、未保存采集时刻的档案不能回填盘后已知信息。
     if same:
         titles = list(dict.fromkeys(e["title"] for e in same))
         reason += "；信号日另有%d条相关公告，仅提示、不计入本次分级（%s）" % (len(titles), titles[0][:65])
@@ -422,11 +564,15 @@ def _judge(code, day, fundamentals, records, registry):
                 same_day_alerts=same)
 
 
-def build_evidence(code, signal_date, project_root):
+def build_evidence(code, signal_date, project_root, planned_buy_date=None):
     """只读核验，异常一律待核。不得将服务器错误正文或鉴权信息传入计划。"""
     try:
         _need(isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", code), "证券代码无效")
-        _need(_date(signal_date) <= dt.datetime.now(BJ).date(), "信号日尚未到达")
+        today = dt.datetime.now(BJ).date()
+        _need(_date(signal_date) <= today, "信号日尚未到达")
+        if planned_buy_date is not None:
+            _need(_date(planned_buy_date) >= today and signal_date < planned_buy_date, "超出计划核验窗口")
+        through = planned_buy_date or today.strftime("%Y%m%d")
         token = _token(project_root)
         _need(token, "未配置 Tushare 凭据")
         registry = _registry()
@@ -434,9 +580,11 @@ def build_evidence(code, signal_date, project_root):
         with requests.Session() as session:
             session.trust_env = False
             source = Source(session, token)
-            fundamentals = source.fundamentals(code, signal_date)
-            records = source.announcement_file(code, signal_date)
-        return _judge(code, signal_date, fundamentals, records, registry)
+            fundamentals = source.fundamentals(code, signal_date, today.strftime("%Y%m%d"))
+            observed = dt.datetime.now(BJ)
+            _need(observed.date() == today and observed.strftime("%Y%m%d") <= through, "核验跨日，需重试")
+            records = source.announcement_file(code, signal_date, through)
+        return _judge(code, signal_date, fundamentals, records, registry, observed, through)
     except EvidenceError as exc:
         reason = str(exc)
     except Exception as exc:

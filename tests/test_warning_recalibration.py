@@ -49,7 +49,7 @@ def test_thresholds_match_frozen_production_replay(reference):
     # C 分级后最差窗口止于 8 月 14 日，最近窗口止于 8 月 19 日。分别锁定，不能用其一代替另一项。
     assert reference["family_M"]["early"]["worst_window_return"] == ["20260814", -0.2914497306574638]
     assert float(metrics["m_recent"]["worst_window_return"]) == reference["family_M"]["early"]["worst_window_return"][1]
-    assert float(metrics["m_recent"]["window_return"]) == -0.23197702940111375
+    assert float(metrics["m_recent"]["window_return"]) == -0.23197702940111342
     assert metrics["m_recent"]["as_of"] == "20260819"
     flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str})
     assert (~flags.loc[flags.date.between(*reference["window"]), "allowed"]).sum() == reference["stop_days"]

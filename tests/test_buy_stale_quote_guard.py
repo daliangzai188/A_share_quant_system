@@ -534,3 +534,48 @@ def test_e_auction_sizes_only_from_current_indicative_data(tick, expected_source
     assert capacity[0]["source"] == expected_source and capacity[0]["cap"] == expected_cap
     assert order_price.call_args.args[0] is (market_quote if expected_source == "auction" else None)
     submit.assert_called_once()
+
+
+def _run_e_delayed_fill(orders_path):
+    decisions = pd.DataFrame([{"action": "ALLOW_E_BUY", "ts_code": "600000.SH", "name": "浦发银行",
+                               "quantity": 1000, "signal_date": "20261210", "strategy_leg": "E"}])
+    adapter = Mock()
+    adapter.get_full_tick.return_value = {"600000.SH": quote(ms(10, 0, 50))}
+    place, resolved = Mock(return_value=True), Mock()
+    with patch_daemon("now_beijing", return_value=at(10, 1)), patch_daemon("today_beijing", return_value=DAY), \
+         patch_daemon("_notify", return_value=True), \
+         patch.object(buy, "now_beijing", return_value=at(10, 1)), \
+         patch.object(buy.time, "sleep"), \
+         patch.object(buy, "_qmt_get", return_value=adapter), \
+         patch.object(buy, "load_json_config", return_value={"broker_adapter_enabled": True, "qmt_enabled": True}), \
+         patch.object(buy, "_get_e_buy_ts_codes", return_value=["600000.SH"]), \
+         patch.object(buy, "has_position_bought_today", return_value=False), \
+         patch.object(buy, "market_is_open", return_value=True), \
+         patch.object(buy, "_e_open_price_ok", return_value=True), \
+         patch.object(buy, "_e_place_order_direct", place), \
+         patch.object(buy, "_mark_e_retry_resolved", resolved):
+        buy._e_delayed_buy_loop(orders_path, decisions)
+    return place, resolved
+
+
+@pytest.mark.parametrize("frozen", ["1", "2"])
+def test_e_delayed_fill_keeps_planned_holding_days(tmp_path, frozen):
+    """T+3 规则（计划持有2天）经延迟重试成交后，持仓仍按计划日卖出，与回放一致。"""
+    path = tmp_path / "orders.csv"
+    pd.DataFrame([dict(ts_code="600000.SH", strategy_leg="E", exit_n_days=frozen),
+                  dict(ts_code="600001.SH", strategy_leg="A", exit_n_days="1")]).to_csv(path, index=False)
+    place, resolved = _run_e_delayed_fill(path)
+    assert place.call_args.kwargs["exit_n_days"] == int(frozen)
+    resolved.assert_not_called()
+
+
+@pytest.mark.parametrize("rows", [None, [], [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days="")],
+                                  [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days="3")],
+                                  [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days=n) for n in ("1", "2")]])
+def test_e_delayed_fill_without_frozen_holding_days_stops(tmp_path, rows):
+    path = tmp_path / "orders.csv"
+    if rows is not None:
+        pd.DataFrame(rows, columns=["ts_code", "strategy_leg", "exit_n_days"]).to_csv(path, index=False)
+    place, resolved = _run_e_delayed_fill(path)
+    place.assert_not_called()
+    assert "持有天数" in resolved.call_args.args[0]

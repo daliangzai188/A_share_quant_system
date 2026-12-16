@@ -18,6 +18,7 @@ def with_c(notice, tmp_path, monkeypatch):
     _notice_for_al(notice, leg="C")
     notice.config["c_risk_enabled"] = True
     sig, act = notice.plan["signal_date"], notice.plan["action_date"]
+    monkeypatch.setattr(c_risk, "_bj_stamp", lambda: act + "085000")
     code = notice.plan["final_buy"]["ts_code"]
     row = dict(strategy_leg="C", side="BUY", ts_code=code, name="旋极信息", round_lot_shares=100,
                reference_price=10., signal_date=sig, planned_order_date=act)
@@ -29,7 +30,7 @@ def with_c(notice, tmp_path, monkeypatch):
     ref.parent.mkdir(parents=True)
 
     def issue(level, **changes):
-        data = dict(c_risk.request_for(row, act), decision=level, reason="离线核对")
+        data = dict(c_risk.request_for(row, act), stage="PREOPEN", observed=act+"083300", decision=level, reason="离线核对")
         data.update(changes)
         ref.write_text(json.dumps(dict(signal_date=sig, c_risk=data)), encoding="utf-8")
 

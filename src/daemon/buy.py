@@ -61,6 +61,7 @@ from src.daemon.plans import (
     _checked_c_order_cap,
     explain_reject_reasons,
     _combined_action_rows,
+    _e_frozen_exit_days,
     _execute_orders_drop_t2_close_sells,
     _exclude_retired_buy_orders,
     _ace_gate_mode_for,
@@ -652,6 +653,7 @@ def resize_buy_orders_for_live_account(
     m_market_value: float = 0.0,
     action_date: str = "",
     broker_positions: Any = None,
+    c_preview: bool = False,
 ) -> "pd.DataFrame":
     """按实盘账户资金和风控上限缩放买入计划，避免用回测初始资金生成超额订单。
 
@@ -685,7 +687,7 @@ def resize_buy_orders_for_live_account(
     # 2026-11-26 ACE+M+L：m_market_value 是 ACE 之外的并行仓（M，新框架加 L）；新框架连亏降仓 ×0.3（现行框架恒为1）。
     day = str(action_date or today_beijing().strftime("%Y%m%d")).replace("-", "")[:8]
     l_code, allowed, committed, locked, preference = _ac_split_inputs(planned_orders, config, day, ace_mode)
-    c_limited = _c_plan_limited(planned_orders, day, config, locked, account)
+    c_limited = _c_plan_limited(planned_orders, day, config, locked, account, preview=c_preview)
     parallel = float(m_market_value or 0.0)
     if l_code and not locked and not committed:
         if (_broker_has_preexisting_strategy_position(broker_positions, day, family="L")
@@ -2942,13 +2944,18 @@ def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
             code = str(row.get("ts_code", ""))
             if code not in ts_codes:
                 continue
+            exit_days = _e_frozen_exit_days(combined_orders_path, code)  # 原写死1天，T+3规则会早卖一天
+            if exit_days is None:
+                log.error("E延迟开仓：%s 计划单缺少有效的持有天数，停止补仓，不按默认天数登记持仓。", code)
+                _mark_e_retry_resolved("E计划缺少冻结持有天数，延迟开仓停止且零成交")
+                return
             ok = _e_place_order_direct(
                 ts_code=code,
                 name=str(row.get("name", "")),
                 planned_qty=int(row.get("quantity", 0)),
                 signal_date=str(row.get("signal_date", today_beijing().strftime("%Y%m%d"))),
                 strategy_leg=str(row.get("strategy_leg", "E")),
-                exit_n_days=1,
+                exit_n_days=exit_days,
                 config=config,
                 broker_cfg=broker_cfg,
                 confirm=confirm,

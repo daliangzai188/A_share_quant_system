@@ -265,11 +265,18 @@ def _c_review_notice(config, day, now):
     if now.strftime("%Y%m%d%H%M") >= action + "0850":
         return
     entry = dict(read_status(PROJECT_ROOT).get(day) or {})
-    if entry.get("c_notice") == req or entry.get("action_date") != action:
+    if entry.get("action_date") != action:
         return
-    level, _ = c_risk_detail(dict(strategy_leg="C", ts_code=req["code"], signal_date=day),
-                             action, config, PROJECT_ROOT)
-    if level == "UNKNOWN":
+    level, reason = c_risk_detail(dict(strategy_leg="C", ts_code=req["code"], signal_date=day),
+                                  action, config, PROJECT_ROOT, preview=True)
+    # 夜间风险升级即使候选未变也要更正。盘前结论由 08:50 例行计划统一播报。
+    previous = entry.get("c_notice") == req
+    if previous and entry.get("c_level") == level and entry.get("c_reason") == reason:
+        return
+    if now.strftime("%Y%m%d") == action or level == "UNKNOWN":
+        if previous and level != entry.get("c_level"):
+            entry.update(c_level=level, c_reason=reason)
+            _write(day, entry, now)
         return
     plan = reports._log_decision_chain_summary(day)
     if not plan or plan.get("action_date") != action:
@@ -282,6 +289,7 @@ def _c_review_notice(config, day, now):
             return
     entry["c_notice"] = req
     entry["c_level"] = level
+    entry["c_reason"] = reason
     _write(day, entry, now)
 
 
