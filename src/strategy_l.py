@@ -16,6 +16,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import pandas as pd
 
 from src.market_rules import (
+    below_face_value,
     is_st_name,
     is_unreformed_name,
     limit_up_price,
@@ -203,6 +204,9 @@ def select_l_candidates(inp: LInputs) -> tuple[pd.DataFrame, dict[str, Any]]:
         name = inp.name_on(code, t) or str(r.name)
         if is_st_name(name) or is_unreformed_name(name) or "风险警示" in name:
             reject("st")
+            continue
+        if below_face_value(bar["close"]):
+            reject("face_value")   # 低于 1 元面值线：取消候选
             continue
         ld = listing_day_number(inp.list_dates.get(code, ""), t, days)
         if ld is None or ld < MIN_LISTING_DAY:

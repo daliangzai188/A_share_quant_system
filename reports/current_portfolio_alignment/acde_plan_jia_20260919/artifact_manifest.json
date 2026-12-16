@@ -16,11 +16,11 @@
     "size_bytes": 16452
   },
   "release_summary.json": {
-    "sha256": "5f86596c35467d808bfbc36beed79cfd5d750e55e75df143b36072a33f09bd31",
+    "sha256": "84c0ca49c1e7c3879da4ea1e3654638c2580482a3abda1c9bd299135f2a0a9ac",
     "size_bytes": 4699
   },
   "shadow_nav_and_gate.csv": {
-    "sha256": "a7de52469a313d05312e8cb9247e27da6dd65a2df8380b07fb54560d15e27bb4",
-    "size_bytes": 56069
+    "sha256": "24d157f77f7e109deaa88c2bc8446791730a310aed34fa648f5426bf04f9dee3",
+    "size_bytes": 56121
   }
 }

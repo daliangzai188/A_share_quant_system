@@ -40,6 +40,7 @@ class StrategyAFdExpansionLiveChainTests(unittest.TestCase):
             "trade_date": "20260824",
             "ts_code": ts_code,
             "name": "测试股",
+            "close": 10.0,
             "market_segment": "sz_main",
             "is_st": False,
             "allow_buy_reliable": True,

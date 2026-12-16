@@ -75,6 +75,30 @@ def is_st_name(name: object) -> bool:
     return "ST" in text or "退" in text or "PT" in text
 
 
+# 面值退市：沪深交易所股票连续 20 个交易日每日收盘价均低于 1 元即终止上市（未复权价）。
+FACE_VALUE_FLOOR = 1.0
+
+
+def below_face_value(close: object) -> bool:
+    """信号日未复权收盘价低于 1 元。所有策略取消该候选及开仓计划。
+
+    缺价或非正数不在这里判定（返回 False），由各策略原有的行情完整性检查处理。
+    """
+    try:
+        value = float(close)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(value) and 0.0 < value < FACE_VALUE_FLOOR
+
+
+def keep_face_value(frame: Any, columns: Sequence[str] = ("close", "limit_close")) -> Any:
+    """候选表版本：去掉信号日收盘价低于 1 元的行。缺少收盘价列时报错，不让过滤静默失效。"""
+    column = next((c for c in columns if c in frame.columns), None)
+    if column is None:
+        raise RuntimeError("候选缺少收盘价，无法执行 1 元面值过滤")
+    return frame[~frame[column].map(below_face_value)].copy()
+
+
 def is_unreformed_name(name: object) -> bool:
     """识别未股改S标记，普通ST名称不能被误当成S股。"""
 

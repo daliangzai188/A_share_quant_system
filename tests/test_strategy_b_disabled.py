@@ -29,6 +29,7 @@ class StrategyBDisabledTests(unittest.TestCase):
             [
                 {
                     "ts_code": "000001.SZ",
+                    "close": 10.0,
                     "allow_buy_reliable": True,
                     "is_fill_score_reliable": True,
                     "segment_emotion_state_bucket": "warming",

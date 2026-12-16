@@ -66,7 +66,7 @@ class CurrentPortfolioAlignmentTests(unittest.TestCase):
             "method_id": "shadow_nav_lag6_ma60_closed3_v2",
             "confirmation_trades": 3,
             "history_days": 1858,
-            "executed_trades": 347,
+            "executed_trades": 346,   # 2026-12-16 低于1元取消候选，影子账去掉 2023-05-29 C 000656
             "stop_days": 397,
             "stop_days_in_window": 0,
             "daily_decisions_sha256": "d1db37b2fb53b496fbafee76bc0bb04afb36f9df8f321a48acf8eef94450fa72",

@@ -65,14 +65,14 @@
           "limit_up_min": 0,
           "limit_up_max": 40,
           "oos_months": 8,
-          "oos_median": -0.05519157366834171,
+          "oos_median": -0.05804177604375821,
           "oos_win_rate": 0.25
         },
         {
           "limit_up_min": 40,
           "limit_up_max": 60,
           "oos_months": 15,
-          "oos_median": 0.04711583641554107,
+          "oos_median": 0.047115877793597605,
           "oos_win_rate": 0.5333333333333333
         },
         {

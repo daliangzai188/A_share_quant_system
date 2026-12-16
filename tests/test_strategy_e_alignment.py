@@ -69,6 +69,7 @@ def make_test_spec() -> dict:
 def make_pool() -> pd.DataFrame:
     common = {
         "trade_date": "20260731",
+        "close": 10.0,
         "limit_data_quality": "full",
         "strategy_compatible": True,
         "allow_buy_reliable": True,

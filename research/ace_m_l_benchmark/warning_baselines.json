@@ -26,9 +26,9 @@
       "20211020",
       -0.7088446497653276
     ],
-    "p05_12m": -0.6253629496097345,
-    "trades": 241,
-    "windows": 232
+    "p05_12m": -0.625968539374047,
+    "trades": 240,
+    "windows": 231
   },
   "leg_E": {
     "worst_12m": [
@@ -158,7 +158,7 @@
       "windows": 793,
       "shadow_3m_fail": -0.2438428618214057,
       "shadow_6m_fail": -0.2422892502403094,
-      "median_3m": 0.10352508730272669,
+      "median_3m": 0.1035250890273578,
       "negative_share_3m": 0.3871374527112232,
       "stop_episodes": 9,
       "worst_stop_missed_gain": 0.2307028002715692,
@@ -181,14 +181,14 @@
         "limit_up_min": 0.0,
         "limit_up_max": 40.0,
         "oos_months": 8,
-        "oos_median": -0.05519157366834171,
+        "oos_median": -0.05804177604375821,
         "oos_win_rate": 0.25
       },
       {
         "limit_up_min": 40.0,
         "limit_up_max": 60.0,
         "oos_months": 15,
-        "oos_median": 0.04711583641554107,
+        "oos_median": 0.047115877793597605,
         "oos_win_rate": 0.5333333333333333
       },
       {
