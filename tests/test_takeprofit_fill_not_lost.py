@@ -181,7 +181,8 @@ class BackfillTests(unittest.TestCase):
         filled, notify, _ = self.run_backfill(store, self.adapter(takeprofit_qty=2000))
         self.assertEqual(filled, 0)
         self.assertEqual(store.positions[0]["sell_price"], 0.0)
-        notify.assert_not_called()
+        # 2026-12-16：对不上时已调接口查过券商全部卖出成交，仍对不上才推送一次请人工核对（不补价）
+        self.assertEqual([c.args[1] for c in notify.call_args_list], ["⚠️ 卖出价对不上，请人工核对"])
 
     def test_no_ghost_closed_position_means_no_qmt_query(self):
         store = MemoryStore([m_lot("M1", 400, 20.92, 19.59)])

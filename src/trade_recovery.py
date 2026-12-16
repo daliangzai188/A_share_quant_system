@@ -22,6 +22,7 @@ from src.trade_intent_store import (
     STATUS_REJECTED,
     STATUS_SUBMITTED,
     STATUS_SUBMITTING,
+    RECOVERABLE_STATUSES,
     TradeIntentStore,
 )
 
@@ -32,6 +33,10 @@ from src.trade_intent_store import (
 SAME_DAY_UNKNOWN_BUY_RELEASE_SECONDS = 30 * 60
 
 _ORDER_ID_FIELDS = ["order_id", "m_nOrderID", "order_sysid", "m_strOrderSysID"]
+# 同一张委托在QMT里有几种编号：交易所合同号、QMT内部引用号等。2026-12-16 换版：下单时意图记的是
+# 合同号；重启后QMT返回的这张单备注为空，引擎改用内部引用号当order_id，两边对不上，启动对账把
+# 人工撤掉的止盈单误判成“核实不了”并隔离。对账一律按全部编号匹配。
+_ORDER_ALIAS_FIELDS = ["order_id", "m_nOrderID", "order_sysid", "m_strOrderSysID", "m_strOrderRef"]
 _CODE_FIELDS = ["ts_code", "stock_code", "m_strInstrumentID", "instrument_id"]
 _SIDE_FIELDS = ["side", "order_type", "m_nOrderType", "entrust_bs", "direction"]
 _ORDER_QTY_FIELDS = ["quantity", "order_volume", "m_nOrderVolume", "volume", "entrust_amount"]
@@ -64,6 +69,42 @@ def _object_to_dict(value: Any) -> dict[str, Any]:
         ):
             result[name] = item
     return result
+
+
+def broker_order_aliases(raw: Mapping[str, Any]) -> list[str]:
+    """一张委托/成交在QMT里的全部编号，按字段顺序去重；空值和0不算编号。"""
+
+    aliases: list[str] = []
+    for name in _ORDER_ALIAS_FIELDS:
+        value = str(raw.get(name, "") or "").strip()
+        if value and value != "0" and value not in aliases:
+            aliases.append(value)
+    return aliases
+
+
+def _index_by_aliases(rows: Iterable[Mapping[str, Any]]) -> dict[str, Mapping[str, Any]]:
+    """按全部编号建索引；同一编号指向两张不同委托时该编号作废（宁可找不到也不认错）。"""
+
+    index: dict[str, Mapping[str, Any]] = {}
+    clashes: set[str] = set()
+    for row in rows:
+        aliases = list(row.get("order_ids") or [])
+        if not aliases and str(row.get("order_id", "") or ""):
+            aliases = [str(row["order_id"])]
+        for alias in aliases:
+            if alias in index and index[alias] is not row:
+                clashes.add(alias)
+            index[alias] = row
+    for alias in clashes:
+        index.pop(alias, None)
+    return index
+
+
+def _find_by_aliases(index: Mapping[str, Mapping[str, Any]], row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    for alias in list(row.get("order_ids") or []) or [str(row.get("order_id", "") or "")]:
+        if alias and alias in index:
+            return index[alias]
+    return None
 
 
 def _first_present(data: Mapping[str, Any], names: Iterable[str], default: Any = None) -> Any:
@@ -142,6 +183,7 @@ def normalize_broker_orders(values: Iterable[Any]) -> list[dict[str, Any]]:
             {
                 "snapshot_key": order_id or f"NO_ID_{index:08d}",
                 "order_id": order_id,
+                "order_ids": broker_order_aliases(raw),
                 "execution_intent_id": str(raw.get("execution_intent_id", "") or ""),
                 "ts_code": ts_code,
                 "side": _normalize_side(_first_present(raw, _SIDE_FIELDS, "")),
@@ -176,6 +218,7 @@ def normalize_broker_trades(values: Iterable[Any]) -> list[dict[str, Any]]:
             {
                 "snapshot_key": order_id,
                 "order_id": order_id,
+                "order_ids": [],
                 "ts_code": _normalize_code(_first_present(raw, _CODE_FIELDS, "")),
                 "side": _normalize_side(_first_present(raw, _SIDE_FIELDS, "")),
                 "filled_qty": 0,
@@ -184,6 +227,9 @@ def normalize_broker_trades(values: Iterable[Any]) -> list[dict[str, Any]]:
                 "last_trade_time": "",
             },
         )
+        for alias in broker_order_aliases(raw):
+            if alias not in item["order_ids"]:
+                item["order_ids"].append(alias)
         if quantity > 0:
             item["filled_qty"] += quantity
             item["filled_amount"] += quantity * price
@@ -293,6 +339,50 @@ class TradeRecoveryCoordinator:
             # 当天启动确认未送达后仍观察晚到回报，但原调用方已经退出，同一来源键不再重发。
             error_code=ERROR_NOT_DELIVERED if same_day else None,
             metadata_patch={"caller_gave_up": True, "submit_gave_up": reason} if same_day else None,
+        )
+
+    @staticmethod
+    def _is_expired_cross_day_sell(
+        intent: Mapping[str, Any], *, business_date: str, positions: Iterable[Mapping[str, Any]],
+    ) -> bool:
+        intent_date = str(intent.get("business_date", "") or "").strip()
+        current_date = str(business_date or "").strip()
+        short_code = _normalize_code(intent.get("ts_code", "")).split(".")[0]
+        if not (
+            short_code
+            and str(intent.get("side", "") or "").upper() == "SELL"
+            and str(intent.get("status", "") or "") in RECOVERABLE_STATUSES
+            and len(intent_date) == 8
+            and intent_date.isdigit()
+            and len(current_date) == 8
+            and current_date.isdigit()
+            and intent_date < current_date
+        ):
+            return False
+        # 看到相同六位代码的持仓即保留（裸920开头可能被旧适配器补成.SH）。
+        return not any(
+            str(item.get("ts_code", "")).split(".")[0] == short_code and int(item.get("volume", 0) or 0) > 0
+            for item in positions
+        )
+
+    def _cancel_expired_sell(self, intent: Mapping[str, Any], business_date: str) -> dict[str, Any]:
+        reason = (
+            "跨日卖单已失效：A股委托当日有效，%s的委托收盘即失效，券商该股已无持仓；"
+            "卖出成交以券商成交为准另行补记" % intent.get("business_date", "")
+        )
+        status = str(intent["status"])
+        intent_id = str(intent["intent_id"])
+        if status not in {STATUS_SUBMITTED, STATUS_PARTIALLY_FILLED, STATUS_CANCEL_REQUESTED, STATUS_RECOVERY_REQUIRED}:
+            intent = self.store.transition_intent(
+                intent_id, STATUS_RECOVERY_REQUIRED, expected_statuses={status}, reason=reason,
+            )
+            status = STATUS_RECOVERY_REQUIRED
+        return self.store.transition_intent(
+            intent_id,
+            STATUS_CANCELLED,
+            expected_statuses={status},
+            reason=reason,
+            metadata_patch={"expired_cross_day": True, "expired_on": str(business_date), "fill_unknown": True},
         )
 
     @staticmethod
@@ -449,8 +539,12 @@ class TradeRecoveryCoordinator:
         trade: Mapping[str, Any] | None,
     ) -> dict[str, Any]:
         intent_id = str(intent["intent_id"])
-        order_id = str(order.get("order_id", "") or "")
         current = self.store.get_intent(intent_id) or dict(intent)
+        # 意图原来记的单号是这张委托的编号之一（合同号/内部引用号）时保留原单号，不改写成另一种编号。
+        known_id = str(current.get("broker_order_id", "") or "")
+        order_id = known_id if known_id and known_id in (order.get("order_ids") or []) else str(
+            order.get("order_id", "") or ""
+        )
         status = str(current["status"])
         if status in {STATUS_PREPARED, STATUS_SUBMITTING}:
             current = self.store.transition_intent(
@@ -500,16 +594,9 @@ class TradeRecoveryCoordinator:
             orders=normalized_orders,
             trades=normalized_trades,
         )
-        order_by_id = {
-            str(item.get("order_id", "")): item
-            for item in normalized_orders
-            if str(item.get("order_id", ""))
-        }
-        trade_by_order = {
-            str(item.get("order_id", "")): item
-            for item in normalized_trades
-            if str(item.get("order_id", ""))
-        }
+        # 按全部编号（合同号、内部引用号）建索引，意图记的是哪种编号都能找到。
+        order_by_id = _index_by_aliases(normalized_orders)
+        trade_by_order = _index_by_aliases(normalized_trades)
         intents = self.store.list_recoverable_intents(
             account_fingerprint=account_fingerprint,
             business_date_on_or_before=business_date,
@@ -523,6 +610,16 @@ class TradeRecoveryCoordinator:
         )
         for original in intents:
             intent = self.store.get_intent(str(original["intent_id"])) or original
+            # 跨日的卖单：A股委托只当天有效，收盘即失效；券商该股已无持仓时也没有归属疑问，不会再卖出
+            # 任何东西。券商合同号可能跨日重复，所以先于按单号查今天的委托判断。2026-12-16 用户手动卖出后
+            # 撤掉了系统止盈单，这类卖单意图每次重启都被隔离并推送“核实前不再买入”，误导为影响开仓。
+            # 直接结案；卖出价由收盘核对按券商成交补记。券商仍有持仓的照旧隔离（卖单没有T+1证据）。
+            if self._is_expired_cross_day_sell(
+                intent, business_date=str(business_date), positions=normalized_positions
+            ):
+                self._cancel_expired_sell(intent, str(business_date))
+                recovered += 1
+                continue
             order_id = str(intent.get("broker_order_id", "") or "")
             order = order_by_id.get(order_id) if order_id else None
             if order is None and not order_id:
@@ -549,7 +646,7 @@ class TradeRecoveryCoordinator:
                 recovered_row = self._apply_order_truth(
                     intent,
                     order,
-                    trade_by_order.get(str(order.get("order_id", ""))),
+                    _find_by_aliases(trade_by_order, order),
                 )
                 recovered += 1
                 if str(recovered_row["status"]) not in {

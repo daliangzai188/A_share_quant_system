@@ -1138,7 +1138,18 @@ class IntentBrokerExecutionService(BrokerExecutionService):
             self._background_confirmations.clear()
             report["pending"].extend(unknown)
             return report
-        by_order_id = {str(item.get("order_id", "") or ""): item for item in orders if item.get("order_id")}
+        # 按全部编号（合同号、内部引用号）匹配：重启后QMT可能换一种编号返回同一张委托（2026-12-16）。
+        from src.trade_recovery import broker_order_aliases
+
+        by_order_id: dict[str, Any] = {}
+        clashes: set[str] = set()
+        for item in orders:
+            for alias in broker_order_aliases(item):
+                if alias in by_order_id and by_order_id[alias] is not item:
+                    clashes.add(alias)
+                by_order_id[alias] = item
+        for alias in clashes:
+            by_order_id.pop(alias, None)
         for row in unknown:
             intent_id = str(row["intent_id"])
             order_id = str(row.get("broker_order_id", "") or "")

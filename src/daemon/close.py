@@ -22,6 +22,7 @@ from src.daemon.common import (
     _critical_execution_state_failure,
     _exit_sell_lock,
     _notify,
+    _notify_once_per,
     _pause_pipeline_for_trade,
     _positions_file_lock,
     _resume_pipeline_after_trade,
@@ -785,65 +786,203 @@ def _watchdog_reconcile_one_fill(
     return remaining_local, remaining_rows
 
 
+# 被逐票同步按“手动卖出”关掉、卖出价为0的仓，回看这么多天内的券商成交补价。QMT接口只给当天成交，
+# 过去的日子用那天启动对账时存下的券商接口快照（2026-12-16）。
+_SELL_PRICE_BACKFILL_DAYS = 10
+
+
+def _ghost_closed_sell_date_without_price(position: dict[str, Any], today_str: str) -> str:
+    """被逐票同步按“手动卖出”关掉、还没有卖出价和成交明细的自动策略仓：返回卖出日，否则空串。"""
+
+    sell_date = str(position.get("sell_date", "") or "").replace("-", "")[:8]
+    if len(sell_date) != 8 or not sell_date.isdigit() or sell_date > today_str:
+        return ""
+    try:
+        age = (datetime.datetime.strptime(today_str, "%Y%m%d")
+               - datetime.datetime.strptime(sell_date, "%Y%m%d")).days
+    except ValueError:
+        return ""
+    if age > _SELL_PRICE_BACKFILL_DAYS or not _is_recent_auto_ghost_clear(position, as_of_date=sell_date):
+        return ""
+    return sell_date
+
+
 def _ghost_closed_today_without_price(position: dict[str, Any], today_str: str) -> bool:
     """今天被逐票同步按“手动卖出”关掉、还没有卖出价和成交明细的自动策略仓。"""
 
-    return (
-        str(position.get("sell_date", "") or "").replace("-", "")[:8] == today_str
-        and _is_recent_auto_ghost_clear(position, as_of_date=today_str)
-    )
+    return _ghost_closed_sell_date_without_price(position, today_str) == today_str
 
 
-def _backfill_ghost_cleared_sell_prices(broker_cfg: dict, log: Any) -> int:
-    """给今天被逐票同步关掉、卖出价是0的策略仓补上QMT真实成交价（2026-11-19扬子新材）。
+def _position_exit_filled_amount_on(position: dict[str, Any], fill_date: str) -> float:
+    ledger = position.get("exit_fills_by_date")
+    day = ledger.get(str(fill_date).replace("-", "")[:8]) if isinstance(ledger, dict) else None
+    if not isinstance(day, dict):
+        return 0.0
+    try:
+        return max(float(day.get("amount", 0.0) or 0.0), 0.0)
+    except (TypeError, ValueError):
+        return 0.0
 
-    只用本系统卖单（盘中止盈、平仓、POV、看门狗补挂）当天在QMT的真实成交：同一股票系统成交里
-    还没记到本地账的股数，必须正好等于这些仓的股数才补；对不上就不动、记警告，绝不用收盘价或
-    委托价代替。只补成交明细和卖出价（供执行对账、实盘统计和净值账本用），不改股数和状态。
-    QMT只保留当天成交，所以收盘核对和程序启动时各做一次。
-    """
-    today_str = today_beijing().strftime("%Y%m%d")
-    if not any(_ghost_closed_today_without_price(pos, today_str) for pos in load_positions()):
-        return 0
+
+def _broker_sell_totals(trade_rows: Any) -> dict[str, tuple[int, float, list[str]]]:
+    """券商当天全部卖出成交（含手动卖出）按六位代码汇总：股数、成交额、委托编号。"""
+
+    totals: dict[str, tuple[int, float, list[str]]] = {}
+    for row in trade_rows or []:
+        if str(row.get("side", "")).upper() != "SELL":
+            continue
+        short = str(row.get("ts_code", "")).upper().split(".")[0]
+        try:
+            qty = int(row.get("filled_qty", 0) or 0)
+            amount = float(row.get("filled_amount", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not short or qty <= 0 or amount <= 0:
+            continue
+        old_qty, old_amount, ids = totals.get(short, (0, 0.0, []))
+        totals[short] = (old_qty + qty, old_amount + amount, ids + [str(row.get("order_id", ""))])
+    return totals
+
+
+def _broker_volumes(position_rows: Any) -> dict[str, int]:
+    volumes: dict[str, int] = {}
+    for row in position_rows or []:
+        short = str(row.get("ts_code", "")).upper().split(".")[0]
+        if short:
+            volumes[short] = volumes.get(short, 0) + max(int(row.get("volume", 0) or 0), 0)
+    return volumes
+
+
+def _live_sell_evidence(broker_cfg: dict, log: Any) -> dict[str, Any]:
+    """调QMT接口取当天委托、成交和持仓；持仓查不到时记None（不能确认已卖光）。"""
+    from src.trade_recovery import normalize_broker_positions, normalize_broker_trades
+
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
         orders = adapter.query_orders()
         trades = adapter.query_trades()
-    vwap_by_code = _strategy_exit_trade_vwap_by_code(orders, trades)
+        try:
+            positions = adapter.query_positions()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[卖出价补全] 查券商持仓失败，不能确认已卖光：%s", exc)
+            positions = None
+    return {
+        "system": _strategy_exit_trade_vwap_by_code(orders, trades),
+        "sells": _broker_sell_totals(normalize_broker_trades(trades)),
+        "volumes": None if positions is None else _broker_volumes(normalize_broker_positions(positions)),
+        "source": "QMT接口当天成交",
+    }
+
+
+def _stored_sell_evidence(sell_date: str) -> dict[str, Any] | None:
+    """卖出那天启动对账时存下的券商接口快照（取当天最晚、有成交的一份）；没有就返回None。"""
+    from src.daemon.state import _trade_intent_store
+
+    day_start = datetime.datetime.strptime(sell_date, "%Y%m%d").replace(tzinfo=BEIJING_TZ)
+    since = day_start.astimezone(datetime.timezone.utc).isoformat()
+    for snapshot in _trade_intent_store().list_recovery_snapshots(started_since_utc=since):
+        try:
+            started = datetime.datetime.fromisoformat(snapshot["started_at"]).astimezone(BEIJING_TZ)
+        except (TypeError, ValueError):
+            continue
+        if started.strftime("%Y%m%d") != sell_date or not snapshot["trades"]:
+            continue
+        return {
+            "system": {},
+            "sells": _broker_sell_totals(snapshot["trades"]),
+            "volumes": _broker_volumes(snapshot["positions"]),
+            "source": "%s启动对账存下的券商接口快照" % started.strftime("%m-%d %H:%M"),
+        }
+    return None
+
+
+def _match_backfill_price(
+    *, need: int, applied_qty: int, applied_amount: float, system_fill: tuple[int, float] | None,
+    broker_sell: tuple[int, float, list[str]] | None, broker_volume: int | None,
+) -> tuple[float, str]:
+    """按券商成交核对待补仓的卖出价：返回(价格, 来源)；对不上返回(0, 原因)。绝不用收盘价或委托价代替。
+
+    先看本系统卖单（盘中止盈、平仓、POV、看门狗补挂）还没记账的成交；对不上再看券商当天这只股票的
+    全部卖出成交（含用户手动卖出），要求券商已无这只股票、扣掉本地已记账部分后股数正好相等。
+    """
+
+    sys_qty, sys_vwap = system_fill or (0, 0.0)
+    if need > 0 and sys_vwap > 0 and sys_qty - applied_qty == need:
+        return sys_vwap, "QMT当天系统卖单成交（逐票同步关仓后补价）"
+    all_qty, all_amount, _ids = broker_sell or (0, 0.0, [])
+    counts = "券商卖出成交%d股（其中系统卖单%d股）、本地已记账%d股、待补%d股" % (all_qty, sys_qty, applied_qty, need)
+    if broker_volume is None:
+        return 0.0, "券商持仓查不到，不能确认已卖光（%s）" % counts
+    if broker_volume > 0:
+        return 0.0, "券商仍有%d股，不按卖光补价（%s）" % (broker_volume, counts)
+    rest_qty, rest_amount = all_qty - applied_qty, all_amount - applied_amount
+    if need <= 0 or rest_qty != need or rest_amount <= 0 or (applied_qty > 0 and applied_amount <= 0):
+        return 0.0, "股数对不上（%s）" % counts
+    return rest_amount / need, "券商当天全部卖出成交（含手动卖出），接口核对股数一致且券商已无持仓"
+
+
+def _backfill_ghost_cleared_sell_prices(broker_cfg: dict, log: Any) -> int:
+    """给被逐票同步按“手动卖出”关掉、卖出价是0的策略仓补上券商真实成交价（2026-11-19扬子新材；
+    2026-12-16 扩到用户手动卖出）。
+
+    本地对不上就调券商接口查、去对照：先用本系统卖单的成交，对不上再用券商当天这只股票的全部卖出成交
+    （含手动卖出），券商已无持仓、股数正好相等才补；仍对不上不动、推送请人工核对，绝不用收盘价或委托价
+    代替。只补成交明细和卖出价（供执行对账、实盘统计和净值账本用），不改股数和状态，不影响任何开仓。
+    QMT只给当天成交：当天的在收盘核对和启动时用接口数据补；过去10天内的用那天启动对账存下的券商快照补。
+    """
+    today_str = today_beijing().strftime("%Y%m%d")
+    dates = {_ghost_closed_sell_date_without_price(pos, today_str) for pos in load_positions()} - {""}
+    if not dates:
+        return 0
+    evidence: dict[str, dict[str, Any] | None] = {}
+    for sell_date in sorted(dates):
+        evidence[sell_date] = (
+            _live_sell_evidence(broker_cfg, log) if sell_date == today_str else _stored_sell_evidence(sell_date)
+        )
     filled: list[str] = []
+    mismatched: list[str] = []
     with _positions_file_lock:
         positions = load_positions()
-        rows_by_code: dict[str, list[dict[str, Any]]] = {}
+        rows_by_key: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for pos in positions:
-            if _ghost_closed_today_without_price(pos, today_str):
+            sell_date = _ghost_closed_sell_date_without_price(pos, today_str)
+            if sell_date:
                 short = str(pos.get("ts_code", "")).upper().split(".")[0]
-                rows_by_code.setdefault(short, []).append(pos)
-        for short, rows in rows_by_code.items():
-            trade_qty, vwap = vwap_by_code.get(short, (0, 0.0))
-            applied_today = sum(
-                _position_exit_filled_qty_on(pos, today_str)
-                for pos in positions
-                if str(pos.get("ts_code", "")).upper().split(".")[0] == short
-            )
-            need = sum(max(int(pos.get("shares", 0) or 0), 0) for pos in rows)
-            unapplied = int(trade_qty) - applied_today
-            if need <= 0 or vwap <= 0 or unapplied != need:
-                log.warning(
-                    "[卖出价补全] %s 今天系统卖单成交%d股、已记账%d股，与待补仓%d股对不上，"
-                    "不自动补价（请人工核对券商成交）。",
-                    short, trade_qty, applied_today, need,
-                )
+                rows_by_key.setdefault((short, sell_date), []).append(pos)
+        now_text = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+        for (short, sell_date), rows in sorted(rows_by_key.items()):
+            found = evidence.get(sell_date)
+            if found is None:
+                log.warning("[卖出价补全] %s %s 没有那天的券商成交数据（当天未重启、接口只给当天），不补价。",
+                            short, sell_date)
                 continue
-            now_text = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
+            same_code = [p for p in positions if str(p.get("ts_code", "")).upper().split(".")[0] == short]
+            need = sum(max(int(pos.get("shares", 0) or 0), 0) for pos in rows)
+            applied_qty = sum(_position_exit_filled_qty_on(p, sell_date) for p in same_code)
+            volumes = found["volumes"]
+            price, source = _match_backfill_price(
+                need=need, applied_qty=applied_qty,
+                applied_amount=sum(_position_exit_filled_amount_on(p, sell_date) for p in same_code),
+                system_fill=found["system"].get(short), broker_sell=found["sells"].get(short),
+                broker_volume=None if volumes is None else volumes.get(short, 0),
+            )
+            label = f"{rows[0].get('ts_code', short)} {rows[0].get('name', '')}"
+            if price <= 0:
+                log.warning("[卖出价补全] %s %s：%s，不自动补价（请人工核对券商成交）。", label, sell_date, source)
+                mismatched.append(f"{label}（{sell_date}）：{source}")
+                continue
+            sell = found["sells"].get(short) or (0, 0.0, [])
             for pos in rows:
                 qty = max(int(pos.get("shares", 0) or 0), 0)
-                _append_exit_fill_ledger(pos, fill_date=today_str, filled_qty=qty, fill_price=vwap)
+                _append_exit_fill_ledger(pos, fill_date=sell_date, filled_qty=qty, fill_price=price)
                 pos["sell_price"] = _recover_sell_price_from_fills(pos)
-                pos["sell_price_source"] = "QMT当天系统卖单成交（逐票同步关仓后补价）"
+                pos["sell_price_source"] = source
                 pos["sell_price_backfilled_at"] = now_text
-            filled.append(
-                f"{rows[0].get('ts_code', short)} {rows[0].get('name', '')} {need}股@{vwap:.2f}"
-            )
+                pos["sell_price_evidence"] = {
+                    "data": found["source"], "broker_sell_qty": sell[0], "broker_sell_amount": round(sell[1], 2),
+                    "broker_order_ids": sell[2][:20], "local_applied_qty_before": applied_qty,
+                }
+            filled.append(("" if sell_date == today_str else sell_date + " ") + f"{label} {need}股@{price:.2f}")
         if filled:
             save_positions(positions)
     if filled:
@@ -851,8 +990,14 @@ def _backfill_ghost_cleared_sell_prices(broker_cfg: dict, log: Any) -> int:
         log.warning("✅ [卖出价补全] %s", "；".join(filled))
         _notify(
             "sell_result", "🧾 卖出价已补全",
-            "；".join(filled) + "。这几笔已经卖出，但系统先按手动卖出关了仓、没记卖出价，"
-            "现按QMT当天成交补记，执行对账和实盘统计会用这个价。",
+            "；".join(filled) + "。这几笔已经卖出（含手动卖出），系统先按手动卖出关了仓、没记卖出价，"
+            "现已调券商接口核对成交并补记，执行对账和实盘统计会用这个价。",
+            level="timeSensitive",
+        )
+    if mismatched:
+        _notify_once_per(
+            "sell_price_backfill_mismatch_" + today_str, 6 * 3600, "⚠️ 卖出价对不上，请人工核对",
+            "；".join(mismatched[:5]) + "。已查券商当天全部卖出成交仍对不上，卖出价暂不补；不影响开仓和其他交易。",
             level="timeSensitive",
         )
     return len(filled)

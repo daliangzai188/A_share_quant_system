@@ -403,19 +403,110 @@ class TradeRecoveryCoordinatorTests(unittest.TestCase):
             TradeRecoveryCoordinator._intent_age_seconds({"created_at": "2026-08-17T05:30:00+00:00"}, now), 1800.0
         )
 
-    def test_unknown_sell_without_order_id_never_expires(self) -> None:
-        """卖出没有 T+1 这条证据，跨日规则只管买入。"""
+    def _unknown_sell(self, store: TradeIntentStore, key: str) -> dict:
+        spec = make_spec(key)
+        spec = replace(spec, side="SELL", purpose="CLOSE",
+                       idempotency_key=spec.idempotency_key + "-sell")
+        row = store.create_intent(spec)
+        for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING, STATUS_RECOVERY_REQUIRED):
+            row = store.transition_intent(str(row["intent_id"]), status)
+        return row
+
+    def test_unknown_sell_never_expires_while_broker_still_holds_the_stock(self) -> None:
+        """卖出没有 T+1 这条证据：券商仍有这只股票时，跨日也不结案。"""
 
         with tempfile.TemporaryDirectory() as temporary:
             store = TradeIntentStore(Path(temporary) / "events.sqlite3")
-            spec = make_spec("unknown-sell")
-            spec = replace(spec, side="SELL", purpose="CLOSE",
-                           idempotency_key=spec.idempotency_key + "-sell")
-            row = store.create_intent(spec)
-            for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING, STATUS_RECOVERY_REQUIRED):
-                row = store.transition_intent(str(row["intent_id"]), status)
-            result = self._recover(store, "20260818")
+            row = self._unknown_sell(store, "unknown-sell")
+            result = self._recover(store, "20260818", positions=[{"stock_code": "000001.SZ", "volume": 400}])
             self.assertEqual(result.status, "BLOCKED")
+            self.assertEqual(store.get_intent(str(row["intent_id"]))["status"], STATUS_RECOVERY_REQUIRED)
+
+    def test_unknown_sell_same_day_stays_quarantined(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            self._unknown_sell(store, "unknown-sell")
+            self.assertEqual(self._recover(store, "20260817").status, "BLOCKED")
+
+    def test_cross_day_sell_closes_when_broker_no_longer_holds_the_stock(self) -> None:
+        """2026-12-16：用户手动卖光后撤掉系统止盈单；A股委托当日有效，次日券商无持仓即结案，不再隔离。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            row = self._unknown_sell(store, "unknown-sell")
+            for positions in ([], [{"stock_code": "000001.SZ", "volume": 0}]):
+                with self.subTest(positions=positions):
+                    result = self._recover(store, "20260818", positions=positions)
+                    self.assertEqual(result.status, "PASS")
+            closed = store.get_intent(str(row["intent_id"]))
+            self.assertEqual(closed["status"], STATUS_CANCELLED)
+            self.assertTrue(closed["metadata"]["expired_cross_day"])
+            self.assertTrue(closed["metadata"]["fill_unknown"])
+
+    def test_cross_day_sell_ignores_reused_contract_number_today(self) -> None:
+        """券商合同号可能跨日重复：昨天的卖单不能认领今天同号的委托。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            spec = make_spec("sell-reused")
+            spec = replace(spec, side="SELL", purpose="CLOSE", idempotency_key=spec.idempotency_key + "-sell")
+            row = store.create_intent(spec)
+            for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING):
+                row = store.transition_intent(str(row["intent_id"]), status)
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTED, broker_order_id="635004546")
+            today_order = {"order_id": "635004546", "stock_code": "600519.SH", "order_type": 23,
+                           "order_volume": 100, "traded_volume": 100, "traded_price": 1500, "order_status": 56}
+            result = self._recover(store, "20260818", orders=[today_order])
+            self.assertEqual(result.status, "PASS")
+            closed = store.get_intent(str(row["intent_id"]))
+            self.assertEqual(closed["status"], STATUS_CANCELLED)
+            self.assertEqual(int(closed["filled_qty"] or 0), 0)
+
+    def test_same_day_order_found_by_contract_number_when_qmt_returns_internal_reference(self) -> None:
+        """2026-12-16 换版：意图记交易所合同号；重启后QMT这张单备注为空，引擎用内部引用号作order_id。
+        两种编号都要能对上，人工撤掉的止盈单按“已撤”结案，不能判成核实不了。"""
+
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            spec = make_spec("takeprofit")
+            spec = replace(spec, side="SELL", purpose="CLOSE", idempotency_key=spec.idempotency_key + "-sell")
+            row = store.create_intent(spec)
+            for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING):
+                row = store.transition_intent(str(row["intent_id"]), status)
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTED, broker_order_id="635004546")
+            order = {"order_id": "1654537919938092470", "order_sysid": "635004546", "m_strOrderRef": "1654537919938092470",
+                     "stock_code": "000001.SZ", "order_type": 24, "order_volume": 1000, "traded_volume": 0,
+                     "order_status": 54, "order_remark": ""}
+            result = self._recover(store, "20260817", orders=[order])
+            self.assertEqual(result.status, "PASS")
+            self.assertEqual(store.get_intent(str(row["intent_id"]))["status"], STATUS_CANCELLED)
+
+    def test_trade_found_by_contract_number_when_qmt_returns_internal_reference(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            store = TradeIntentStore(Path(temporary) / "events.sqlite3")
+            spec = make_spec("sell-filled")
+            spec = replace(spec, side="SELL", purpose="CLOSE", idempotency_key=spec.idempotency_key + "-sell")
+            row = store.create_intent(spec)
+            for status in (STATUS_VALIDATED, STATUS_PREPARED, STATUS_SUBMITTING):
+                row = store.transition_intent(str(row["intent_id"]), status)
+            row = store.transition_intent(str(row["intent_id"]), STATUS_SUBMITTED, broker_order_id="635004546")
+            trade = {"order_id": "1654537919938092470", "order_sysid": "635004546", "stock_code": "000001.SZ",
+                     "order_type": 24, "traded_volume": 1000, "traded_price": 10.5}
+            result = self._recover(store, "20260817", trades=[trade])
+            self.assertEqual(result.status, "PASS")
+            filled = store.get_intent(str(row["intent_id"]))
+            self.assertEqual(filled["status"], STATUS_FILLED)
+            self.assertEqual(int(filled["filled_qty"]), 1000)
+
+    def test_alias_shared_by_two_orders_is_not_used(self) -> None:
+        from src.trade_recovery import _index_by_aliases
+
+        first = {"order_id": "A1", "order_ids": ["A1", "X"]}
+        second = {"order_id": "B1", "order_ids": ["B1", "X"]}
+        index = _index_by_aliases([first, second])
+        self.assertIs(index["A1"], first)
+        self.assertIs(index["B1"], second)
+        self.assertNotIn("X", index)
 
     def test_position_alone_never_guesses_intent_attribution(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

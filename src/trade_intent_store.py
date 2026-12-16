@@ -914,6 +914,37 @@ class TradeIntentStore:
         result["details"] = json.loads(str(result.pop("details_json", "{}") or "{}"))
         return result
 
+    def list_recovery_snapshots(self, *, started_since_utc: str) -> list[dict[str, Any]]:
+        """某时刻以后开始的恢复批次连同当时存下的券商仓位/委托/成交快照，新的在前（只读）。
+
+        QMT接口只给当天成交；用户手动卖出的那天如果重启过，这里存着当天的券商接口数据，
+        收盘或次日启动时据此补记卖出价（2026-12-16）。
+        """
+        kinds = {"POSITION": "positions", "ORDER": "orders", "TRADE": "trades"}
+        result: list[dict[str, Any]] = []
+        with self._lock, self._connection() as connection:
+            runs = connection.execute(
+                "SELECT recovery_id,started_at FROM trade_recovery_runs WHERE started_at>=? "
+                "ORDER BY started_at DESC",
+                (str(started_since_utc),),
+            ).fetchall()
+            for run in runs:
+                snapshot: dict[str, Any] = {
+                    "recovery_id": str(run["recovery_id"]),
+                    "started_at": str(run["started_at"]),
+                    "positions": [],
+                    "orders": [],
+                    "trades": [],
+                }
+                for row in connection.execute(
+                    "SELECT object_kind,payload_json FROM broker_recovery_objects WHERE recovery_id=? "
+                    "ORDER BY object_kind,object_key",
+                    (str(run["recovery_id"]),),
+                ).fetchall():
+                    snapshot[kinds[str(row["object_kind"])]].append(json.loads(str(row["payload_json"])))
+                result.append(snapshot)
+        return result
+
     def transition_history(self, intent_id: str) -> list[dict[str, Any]]:
         with self._lock, self._connection() as connection:
             rows = connection.execute(

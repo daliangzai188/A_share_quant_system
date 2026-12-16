@@ -2222,6 +2222,7 @@ def _quarantine_unresolved_intents(outcome: RecoveryOutcome) -> None:
 
     store = _trade_intent_store()
     items = []
+    buy_count = 0
     for item in outcome.unresolved:
         intent_id = str(item.get("intent_id", "") or "")
         current = store.get_intent(intent_id) if intent_id else None
@@ -2233,15 +2234,23 @@ def _quarantine_unresolved_intents(outcome: RecoveryOutcome) -> None:
                                         metadata_patch={"caller_gave_up": True})
             except Exception as exc:
                 logger().warning("隔离意图%s时补记标记失败（不影响隔离）：%s", intent_id, exc)
-            side = "买入" if str(current.get("side", "")).upper() == "BUY" else "卖出"
-            items.append(f"{current.get('strategy_leg', '')} {current.get('ts_code', '')} {side}")
+            is_buy = str(current.get("side", "")).upper() == "BUY"
+            buy_count += int(is_buy)
+            items.append(f"{current.get('strategy_leg', '')} {current.get('ts_code', '')} {'买入' if is_buy else '卖出'}")
         logger().warning("⚠️ [交易恢复] 隔离核实不了的意图 %s %s：%s", item.get("ts_code", ""), intent_id,
                          item.get("reason", ""))
     write_broker_health("trade_recovery_quarantined", error="；".join(items[:3]))
+    # 2026-12-16：卖单隔离不挡任何买入（统一下单入口只拿未终态的“买入”意图做同族互斥），
+    # 旧文案一律写“所在策略核实前不再买入”，让人误以为明天不能开仓。按买卖分开说明。
+    if buy_count:
+        effect = ("其中买单所在资金族（ACE/M/L）核实前不再买入；卖单不影响任何开仓，"
+                  "卖出照常，其余策略照常交易")
+    else:
+        effect = "都是卖单，不影响任何开仓和买入，卖出照常、交易照常"
     _notify_once_per(
         "trade_recovery_quarantined", 1800, "⚠️ 有委托结果未知，已隔离，其余交易照常",
-        f"{len(items)}笔委托在券商查不到唯一对应（{'；'.join(items[:5])}）。这几笔所在策略核实前不再买入、"
-        "卖出照常，其余策略照常交易；后台每30秒查一次券商当日委托，核实后再推送。",
+        f"{len(items)}笔委托在券商查不到唯一对应（{'；'.join(items[:5])}）。{effect}；"
+        "后台每30秒查一次券商当日委托，核实后再推送。",
         level="timeSensitive",
     )
 

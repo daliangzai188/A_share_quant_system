@@ -195,6 +195,47 @@ def _takeprofit_settle_active_order(
     return False, None
 
 
+def _settle_manual_cancelled_takeprofit(cancelled_orders, settled, due_by_short, broker_cfg, log, today_str):
+    """14:45前自家止盈单变成已撤/部撤＝人工撤的：向券商确认这张单的最终成交并结案（2026-12-16）。
+
+    旧做法只记一行日志，统一执行通道里的卖出意图一直停在“已提交”；换版重启对账时就被判成
+    “核实不了”、隔离并推送“所在策略核实前不再买入”，把用户的正常手动操作当成异常。
+    这里用查成交确认（走统一执行通道，终态会把意图记成已撤）结案；撤前有部分成交、
+    且能按意图唯一对应本地到期仓时，照实回写本地持仓，其余卖出价由收盘核对按券商成交补记。
+    """
+    for short, recs in cancelled_orders.items():
+        for rec in recs:
+            oid = str(rec.get("order_id", "") or "")
+            if not oid or oid in settled:
+                continue
+            fill = _confirm_fill(broker_cfg, oid, int(rec.get("ordered_qty", 0) or 0), "止盈单人工撤销确认",
+                                 timeout_sec=8)
+            if not fill.is_terminal:
+                continue  # 券商还没给终态，下一轮再确认
+            settled.add(oid)
+            filled = max(int(fill.filled_qty or 0), 0)
+            try:
+                intent = _exit_intent_by_broker_order_id(oid)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[盘中止盈] %s 撤单确认时读本地卖出意图失败：%s", oid, exc)
+                intent = None
+            pos = next((p for p in due_by_short.get(short, [])
+                        if intent is not None
+                        and str(intent.get("local_order_id", "")) == str(p.get("order_id", ""))), None)
+            if filled > 0 and pos is not None and float(fill.avg_price or 0.0) > 0:
+                _apply_known_exit_fill(
+                    str(pos.get("order_id", "")), broker_order_id=oid,
+                    current_shares=int(pos.get("shares", 0) or 0), filled_qty=filled,
+                    fill_price=float(fill.avg_price), fill_date=today_str,
+                )
+            elif filled > 0:
+                log.warning("[盘中止盈] %s 止盈单人工撤销前成交%d股，对不上唯一本地仓，不改本地持仓；"
+                            "收盘核对按券商成交补记。", short, filled)
+            _resolve_exit_intent_by_broker_order_id(oid, filled_qty=filled, terminal_known=True)
+            log.info("[盘中止盈] %s 止盈单%s已被人工撤销，券商确认撤前成交%d股，已结案；14:55收盘平仓仍生效。",
+                     short, oid, filled)
+
+
 def _takeprofit_handle_position(
     cancel_window, cancelled_codes, MAX_PLACE_TRIES, _polite_qmt, place_tries, active, handled_active_orders,
     can_place, offset, OrderRequest, pos, broker_cfg, log, object_to_dict, today_str, to_int, _order_status,
@@ -214,7 +255,7 @@ def _takeprofit_handle_position(
         return   # 14:45后/非交易时段（午休、竞价静默期）不发新委托
     if short in cancelled_codes:
         # 14:45前出现已撤单只可能是人工撤的 → 尊重人工干预不补挂；
-        # 若撤前有部分成交，本地持仓不会自动扣减，请人工核对。
+        # 撤前成交已由 _settle_manual_cancelled_takeprofit 向券商确认并结案。
         log.info("[盘中止盈] %s %s 止盈单已被撤销（疑人工干预），不再补挂；14:55收盘平仓仍生效。", ts_code, name_s)
         return
     if place_tries.get(short, 0) >= MAX_PLACE_TRIES:
@@ -396,6 +437,7 @@ def _intraday_takeprofit_monitor() -> None:
     log = logger()
     REMARK_PREFIX = "盘中止盈"
     place_tries: dict[str, int] = {}   # 当日每标的发单次数（熔断用）
+    settled_cancelled: set[str] = set()   # 当日已确认结案的人工撤销止盈单
     tries_day = ""
     MAX_PLACE_TRIES = 5
     qmt_stall = {"n": 0, "alerted": False}   # 当日QMT调用超时计数（通道卡滞监测）
@@ -420,7 +462,7 @@ def _intraday_takeprofit_monitor() -> None:
             broker_cfg = config.get("broker", {})
             today_str = today_beijing().strftime("%Y%m%d")
             if tries_day != today_str:
-                place_tries.clear(); tries_day = today_str
+                place_tries.clear(); settled_cancelled.clear(); tries_day = today_str
                 qmt_stall.update(n=0, alerted=False)
             due = [p for p in load_positions()
                    if str(p.get("status", "")).lower() == "open"
@@ -472,6 +514,7 @@ def _intraday_takeprofit_monitor() -> None:
             # 自家活单会自动走下方补挂分支——交易时间内重启即接管）
             active: dict[str, list[dict[str, Any]]] = {}
             cancelled_codes: set[str] = set()
+            cancelled_orders: dict[str, list[dict[str, Any]]] = {}
             orders_raw = _polite_qmt("query_orders")
             if orders_raw is None:
                 time.sleep(60); continue
@@ -486,7 +529,13 @@ def _intraday_takeprofit_monitor() -> None:
                 oid = str(first_present(od, ["order_id", "m_nOrderID"], ""))
                 short_c = code.split(".")[0]
                 if status in (53, 54):   # 部撤/已撤：死单不占坑，单独记录（区分人工撤单）
-                    cancelled_codes.add(short_c); continue
+                    cancelled_codes.add(short_c)
+                    cancelled_orders.setdefault(short_c, []).append({
+                        "order_id": oid,
+                        "ordered_qty": max(to_int(first_present(
+                            od, ["order_volume", "m_nOrderVolume", "volume", "order_qty"], 0), 0), 0),
+                    })
+                    continue
                 if status == 57:         # 废单：不占坑 → 下面走补挂重试
                     continue
                 ordered_qty = max(to_int(first_present(
@@ -527,6 +576,9 @@ def _intraday_takeprofit_monitor() -> None:
                 due_by_short.setdefault(
                     str(due_pos.get("ts_code", "")).split(".")[0], []
                 ).append(due_pos)
+            if not cancel_window:
+                _settle_manual_cancelled_takeprofit(
+                    cancelled_orders, settled_cancelled, due_by_short, broker_cfg, log, today_str)
             handled_active_orders: set[str] = set()
             for pos in due:
                 _takeprofit_handle_position(
