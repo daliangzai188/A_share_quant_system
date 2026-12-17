@@ -226,7 +226,7 @@ def build_m_candidates(
     for code in lu20:
         bar = today[code]
         if below_face_value(bar["close"]):
-            reject("face_value")   # 低于 1 元面值线：取消候选
+            reject("face_value")   # 低于 1.2 元低价线：取消候选
             continue
         amt20 = sum(idx[d][code]["amount"] if code in idx[d] else 0.0 for d in window) / float(AMT20_WINDOW)
         if not (amt20 >= AMT20_MIN_THOUSAND):

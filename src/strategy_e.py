@@ -245,7 +245,7 @@ def apply_live_base_filters(pool: pd.DataFrame, spec: dict[str, Any]) -> pd.Data
 
     from src.market_rules import keep_face_value
 
-    result = keep_face_value(pool)   # 所有策略：信号日收盘低于 1 元取消候选
+    result = keep_face_value(pool)   # 所有策略：信号日收盘低于 1.2 元取消候选
     result = result[result["limit_data_quality"].fillna("").astype(str).eq("full")]
     result = result[_bool_series(result, "strategy_compatible", False)]
     result = result[_bool_series(result, "allow_buy_reliable", False)]

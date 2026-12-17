@@ -206,7 +206,7 @@ def select_l_candidates(inp: LInputs) -> tuple[pd.DataFrame, dict[str, Any]]:
             reject("st")
             continue
         if below_face_value(bar["close"]):
-            reject("face_value")   # 低于 1 元面值线：取消候选
+            reject("face_value")   # 低于 1.2 元低价线：取消候选
             continue
         ld = listing_day_number(inp.list_dates.get(code, ""), t, days)
         if ld is None or ld < MIN_LISTING_DAY:

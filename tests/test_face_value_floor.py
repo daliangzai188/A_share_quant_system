@@ -1,4 +1,4 @@
-"""所有策略：信号日未复权收盘价低于 1 元（面值退市线）取消候选和开仓计划。
+"""所有策略：信号日未复权收盘价低于 1.2 元（面值退市线 1 元之上留 0.2 元缓冲）取消候选和开仓计划。
 
 规则只写在 src/market_rules.py（below_face_value / keep_face_value），A/C、E、M、L 的候选生成都引用它。
 """
@@ -18,51 +18,52 @@ from tests.test_strategy_l import _bar, _board_row, _inputs, _seats
 
 
 @pytest.mark.parametrize("close,expected", [
-    (0.99, True), (0.5, True), ("0.95", True), (1.0, False), (1.01, False), (12.3, False),
+    (0.99, True), (0.5, True), ("0.95", True), (1.0, True), (1.19, True), ("1.19", True),
+    (1.2, False), ("1.20", False), (1.21, False), (12.3, False),
     (None, False), ("", False), ("x", False), (0, False), (-1, False), (float("nan"), False),
 ])
 def test_below_face_value_boundary(close, expected):
-    assert FACE_VALUE_FLOOR == 1.0
+    assert FACE_VALUE_FLOOR == 1.2
     assert below_face_value(close) is expected
 
 
 def test_keep_face_value_uses_close_then_limit_close_and_refuses_missing_column():
-    frame = pd.DataFrame({"ts_code": ["A", "B", "C"], "close": [0.95, 1.0, 3.2]})
-    assert list(keep_face_value(frame).ts_code) == ["B", "C"]
-    limit_only = pd.DataFrame({"ts_code": ["A", "B"], "limit_close": [0.8, 2.0]})
+    frame = pd.DataFrame({"ts_code": ["A", "B", "C", "D"], "close": [0.95, 1.19, 1.2, 3.2]})
+    assert list(keep_face_value(frame).ts_code) == ["C", "D"]
+    limit_only = pd.DataFrame({"ts_code": ["A", "B"], "limit_close": [1.1, 2.0]})
     assert list(keep_face_value(limit_only).ts_code) == ["B"]
-    with pytest.raises(RuntimeError, match="1 元面值"):
+    with pytest.raises(RuntimeError, match="1.2 元低价过滤"):
         keep_face_value(pd.DataFrame({"ts_code": ["A"]}))
 
 
 def _ac_rows():
     return pd.DataFrame([
-        {"ts_code": "000001.SZ", "name": "低价股", "close": 0.96, "is_st": False, "market_segment": "sz_main"},
-        {"ts_code": "000002.SZ", "name": "正常股", "close": 1.00, "is_st": False, "market_segment": "sz_main"},
+        {"ts_code": "000001.SZ", "name": "低价股", "close": 1.19, "is_st": False, "market_segment": "sz_main"},
+        {"ts_code": "000002.SZ", "name": "正常股", "close": 1.20, "is_st": False, "market_segment": "sz_main"},
     ])
 
 
-def test_ac_candidate_universe_drops_below_one_yuan():
+def test_ac_candidate_universe_drops_below_floor():
     generator = object.__new__(PaperCandidateGenerator)
     generator.config = {"universe": {"exclude_st": True}}
     assert list(generator.apply_universe_filters(_ac_rows()).ts_code) == ["000002.SZ"]
 
 
-def test_live_limit_pool_drops_below_one_yuan():
+def test_live_limit_pool_drops_below_floor():
     assert list(live_pool.apply_universe_filters(_ac_rows(), {"universe": {}}).ts_code) == ["000002.SZ"]
 
 
-def test_e_base_filter_drops_below_one_yuan():
+def test_e_base_filter_drops_below_floor():
     common = dict(limit_data_quality="full", strategy_compatible=True, allow_buy_reliable=True,
                   is_fill_score_reliable=True, is_fd_amount_abnormal=False, is_st=False, name="正常股")
-    pool = pd.DataFrame([dict(common, ts_code="300001.SZ", close=0.98), dict(common, ts_code="300002.SZ", close=5.0)])
+    pool = pd.DataFrame([dict(common, ts_code="300001.SZ", close=1.15), dict(common, ts_code="300002.SZ", close=5.0)])
     assert list(apply_live_base_filters(pool, {}).ts_code) == ["300002.SZ"]
 
 
-def test_l_candidate_below_one_yuan_is_cancelled():
+def test_l_candidate_below_floor_is_cancelled():
     reason = "日振幅值达到15%的前5只证券"
     seats = _seats("300001.SZ", reason, [90, 5, 5], ["甲", "乙", "丙"])
-    low = _bar(pre=0.90, hi=1.00, lo=0.80, cl=0.95)
+    low = _bar(pre=1.00, hi=1.19, lo=0.98, cl=1.15)
     out, diag = SL.select_l_candidates(_inputs(None, board=[_board_row("300001.SZ")], seats=seats,
                                                bars_t={"300001.SZ": low}, total_share={"300001.SZ": 5e4}))
     assert out.empty and diag["rejects"] == {"face_value": 1}
@@ -98,8 +99,10 @@ def _m_run(scale):
     return SM.build_m_candidates(t, dates, daily, limit_today, basic, list_dates, lambda code, day: False)
 
 
-def test_m_candidate_below_one_yuan_is_cancelled():
+def test_m_candidate_below_floor_is_cancelled():
     cands, diag = _m_run(1.0)
     assert list(cands.ts_code) == ["300100.SZ"] and "face_value" not in diag["rejects"]
     cands, diag = _m_run(0.08)     # 信号日收盘 0.96 元，其余条件与上面相同
+    assert cands.empty and diag["rejects"].get("face_value") == 1
+    cands, diag = _m_run(0.095)    # 信号日收盘 1.14 元：1 元以上、1.2 元以下，同样取消
     assert cands.empty and diag["rejects"].get("face_value") == 1

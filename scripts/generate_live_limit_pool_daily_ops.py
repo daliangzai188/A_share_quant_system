@@ -160,7 +160,7 @@ def assert_safe_runtime(runtime_config: dict[str, Any], strategy_config: dict[st
 def apply_universe_filters(data: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
     from src.market_rules import keep_face_value
 
-    result = keep_face_value(data)   # 所有策略：信号日收盘低于 1 元取消候选
+    result = keep_face_value(data)   # 所有策略：信号日收盘低于 1.2 元取消候选
     universe = config.get("universe", {})
     if bool(universe.get("exclude_st", True)):
         names = result.get("name", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()

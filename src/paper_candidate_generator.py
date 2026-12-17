@@ -293,7 +293,7 @@ class PaperCandidateGenerator:
     def apply_universe_filters(self, candidates: pd.DataFrame) -> pd.DataFrame:
         from src.market_rules import keep_face_value
 
-        result = keep_face_value(candidates)   # 所有策略：信号日收盘低于 1 元取消候选
+        result = keep_face_value(candidates)   # 所有策略：信号日收盘低于 1.2 元取消候选
         universe = self.config.get("universe", {})
         if bool(universe.get("exclude_st", False)) or bool(universe.get("exclude_delisting_risk", False)):
             name = result.get("name", pd.Series("", index=result.index)).fillna("").astype(str).str.upper()
