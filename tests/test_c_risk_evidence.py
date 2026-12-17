@@ -243,5 +243,46 @@ class SourceTest(unittest.TestCase):
                     self.source.tushare("test", required, ts_code=CODE)
 
 
+class RenzhiDecisionRegistryTest(unittest.TestCase):
+    """仁智股份 2024-12-03 晚的处罚决定书已核正文（浙江局〔2024〕37号、38号）。
+
+    认定关联交易未及时披露、相关定期报告重大遗漏，未认定虚假记载，登记为其他处罚。
+    以后再成为 C 候选时按 2017 年报虚假记载前案和其后的标准年审限仓，不再因这份决定书待核。
+    冻结历史表 2024-12-05 仍按当时未核记待核，不受核对表影响。
+    """
+
+    CODE = "002629.SZ"
+    DAY = "20261216"
+    DECISION = "AN202412031641164670"
+
+    def calculate(self, registry):
+        public = ([name("20110101", "仁智股份")], [annual(2025), annual(2024), annual(2023)], [],
+                  sessions(self.DAY))
+        records = [
+            notice("ST仁智:关于收到《行政处罚决定书》及《市场禁入决定书》的公告", "20200922",
+                   "AN202009211415469977"),
+            notice("仁智股份:关于收到中国证券监督管理委员会立案告知书的公告", "20240326", "AN202403251630000001"),
+            notice("仁智股份:关于收到《行政处罚事先告知书》的公告", "20241008", "AN202410071640181577"),
+            notice("仁智股份:关于收到行政处罚决定书的公告", "20241204", self.DECISION),
+            notice("仁智股份:关于召开临时股东大会的通知", "20261120", "AN202611201630000001"),
+        ]
+        return risk._judge(self.CODE, self.DAY, public, records, registry)
+
+    def test_registered_decision_resolves_to_prior_misstatement_limit(self):
+        table = risk._registry()
+        row = table[self.DECISION]
+        self.assertEqual((row["code"], row["fact"], row["published"]), (self.CODE, "OTHER_DECISION", "20241204"))
+        out = self.calculate(table)
+        self.assertEqual(out["decision"], "LIMIT")
+        self.assertIn("财报失实后已连续至少两次标准年审", out["reason"])
+        self.assertEqual(out["facts"]["standard_after_penalty"], 3)
+
+    def test_without_body_review_the_decision_stays_unknown(self):
+        table = {k: v for k, v in risk._registry().items() if k != self.DECISION}
+        out = self.calculate(table)
+        self.assertEqual(out["decision"], "UNKNOWN")
+        self.assertIn(self.DECISION, out["reason"])
+
+
 if __name__ == "__main__":
     unittest.main()

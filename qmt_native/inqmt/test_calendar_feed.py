@@ -66,11 +66,14 @@ def boot(path, feed, today=None):
 def main():
     global TODAY
     path = sys.argv[1]
-    TODAY = datetime.date.today().strftime('%Y%m%d')
+    # Beijing date, as qn_host._bj_now() uses. The host clock may lag (UTC+7 Mac: 00:00-01:00 Beijing
+    # is still yesterday), which made item 5 compare against the wrong next action day (12-17 00:21).
+    bj_today = datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).date()
+    TODAY = bj_today.strftime('%Y%m%d')
     feed = ['']
     ns, host = boot(path, feed)
     shipped = calendar(ns)
-    first = datetime.date.today() - datetime.timedelta(days=90)
+    first = bj_today - datetime.timedelta(days=90)
     last = datetime.date(2027, 12, 10)
     feed[0] = make_feed(shipped, first, last)
     host._merge_calendar_feed()
