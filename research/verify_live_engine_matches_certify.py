@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""核对A>C>E生产计划选择与方案甲认证口径一致。
+"""核对A>C生产计划选择与方案甲认证口径一致。
 
 本脚本不连接券商、不生成文件、不提交委托。它从当前正式严格候选重建每个
-action_date的A/C/E计划，把同日候选交给CombinedLiveEngine，再验证：
+action_date的A/C计划，把同日候选交给CombinedLiveEngine，再验证：
 
-1. A优先C、C优先E；
+1. 只有A和C参与，A优先C；
 2. 只生成唯一静态BUY；
 3. 无候选日不买入，并比对方案甲原有证书的计划签名、停手日和净值指标。
 
@@ -37,7 +37,7 @@ from src.combined_live_engine import CombinedLiveEngine  # noqa: E402
 from src.utils.config import load_json_config  # noqa: E402
 
 
-EXPECTED_PRIORITY = ("A", "C", "E")
+EXPECTED_PRIORITY = ("A", "C")
 
 
 def make_engine() -> CombinedLiveEngine:
@@ -49,18 +49,13 @@ def make_engine() -> CombinedLiveEngine:
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C"},
+        "portfolio_framework": certifier.FRAMEWORK_ACE_M_L,
     }
     engine.load_positions = lambda: []
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E"
+    engine.active_strategy_name = lambda: "A_C"
     engine.is_b_strategy_removed = lambda: True
-    engine.load_today_e_signal = lambda _today: None
-    engine.compute_e_preview = lambda _today: {
-        "has_candidate": False,
-        "has_scored_data": True,
-        "neutral_segs": [],
-    }
     return engine
 
 
@@ -80,21 +75,13 @@ def ac_order(row: dict[str, Any], action_date: str) -> dict[str, Any]:
     }
 
 
-def e_signal(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "signal_date": str(row.get("signal_date", "")),
-        "ts_code": str(row["ts_code"]),
-        "name": str(row.get("name", "")),
-        "limit_close": 10.0,
-        "exit_offset": int(row.get("hold_offset", 2) or 2),
-    }
-
-
 def verify_daily_plan_selection(
     legs: dict[str, pd.DataFrame],
     *,
     research_action_dates: list[str],
 ) -> dict[str, int]:
+    if set(legs) != set(EXPECTED_PRIORITY):
+        raise RuntimeError(f"方案甲只接受 A、C 两组计划，实际收到 {sorted(legs)}")
     maps = {
         leg: strict.action_candidate_map(legs[leg], leg)
         for leg in EXPECTED_PRIORITY
@@ -110,7 +97,7 @@ def verify_daily_plan_selection(
     for action_date in action_dates:
         ac_rows = [
             ac_order(maps[leg][action_date], action_date)
-            for leg in ("A", "C")
+            for leg in EXPECTED_PRIORITY
             if action_date in maps[leg]
         ]
         ac_frame = pd.DataFrame(ac_rows)
@@ -118,13 +105,6 @@ def verify_daily_plan_selection(
             PROJECT_ROOT / "reports" / "verification" / "synthetic_ac_orders.csv",
             frame.copy(),
         )
-        e_payload = (
-            e_signal(maps["E"][action_date])
-            if action_date in maps["E"]
-            else None
-        )
-        engine.load_yesterday_e_signal = lambda _today, payload=e_payload: payload
-
         _state, _decisions, orders = engine.build_mode1_plan(action_date)
         buys = (
             orders[orders["side"].astype(str).str.upper().eq("BUY")].copy()
@@ -132,7 +112,7 @@ def verify_daily_plan_selection(
             else pd.DataFrame()
         )
         expected_leg = next(
-            (leg for leg in ("A", "C", "E") if action_date in maps[leg]),
+            (leg for leg in EXPECTED_PRIORITY if action_date in maps[leg]),
             "",
         )
         if expected_leg:
@@ -162,9 +142,9 @@ def main() -> int:
     actual_priority = tuple(
         config.get("portfolio_certification", {}).get("strategy_priority_order", [])
     )
-    if actual_priority != EXPECTED_PRIORITY:
+    if actual_priority != EXPECTED_PRIORITY or certifier.FIXED_PRIORITY != EXPECTED_PRIORITY:
         raise RuntimeError(
-            f"配置腿序漂移：actual={actual_priority} expected={EXPECTED_PRIORITY}"
+            f"配置腿序漂移：配置={actual_priority} 认证={certifier.FIXED_PRIORITY} 预期={EXPECTED_PRIORITY}"
         )
 
     monthly = load_monthly_config(
@@ -191,7 +171,7 @@ def main() -> int:
         legs,
         research_action_dates=list(context["action_dates"]),
     )
-    print("A>C>E生产计划与方案甲认证核对通过")
+    print("A>C生产计划与方案甲认证核对通过")
     print(
         f"{int(metrics['trade_count'])}笔 | {float(metrics['equity_multiple']):.12f}倍 | "
         f"回撤{float(metrics['max_drawdown']):.4%} | 分腿{actual_counts}"

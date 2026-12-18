@@ -18,7 +18,6 @@ WANT = (
     r'^data/state/[^/]+\.json$',
     r'^qn_state/equity_stop/state\.json$',
     r'^reports/account_risk_shadow/',
-    r'^reports/strategy_e/[^/]+\.json$',
     r'^reports/execution_tracking/[^/]+\.(csv|json)$',
     r'^reports/live_trade/combined/combined_(decisions|planned_orders|state)_[0-9]{8}\.csv$',
     r'^reports/live_trade/qmt_live_order_submitted_orders\.csv$',

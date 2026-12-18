@@ -12,20 +12,6 @@
   },
   "c_risk_enabled": "bool",
   "portfolio_framework": "string",
-  "strategy_e": {
-    "file_role": "string",
-    "strategy_leg": "string",
-    "strategy_variant": "string",
-    "strategy_version": "string",
-    "ranking_config_path": "string",
-    "legacy_read_aliases": "list",
-    "live_order_enabled": "bool",
-    "complete_sample_path": "string",
-    "pre_gate_sample_path": "string",
-    "full_sample_gate_noninferiority_passed": "bool",
-    "full_sample_gate_risk_accepted": "bool",
-    "full_sample_gate_risk_acceptance_note": "string"
-  },
   "close_data_check": {
     "note": "string",
     "enabled": "bool",
@@ -78,8 +64,7 @@
     "min_month_samples": "number",
     "lines": {
       "A": "number",
-      "C": "number",
-      "E": "number"
+      "C": "number"
     },
     "line_note": "string",
     "forward_note": "string"
@@ -104,19 +89,16 @@
     "escalate_open_days": "number",
     "signal_gap_days": "number",
     "middle": {
-      "E": "number",
       "M": "number",
       "combo_drawdown": "number"
     },
     "final": {
       "A": "number",
       "C": "number",
-      "E": "number",
       "shadow_drawdown": "number",
       "combo_drawdown": "number"
     },
     "reference": {
-      "middle_E": "string",
       "middle_M": "string",
       "relative_history": "string"
     },
@@ -131,7 +113,6 @@
       "signal_gap_days": "number",
       "relative_days": "number",
       "middle": {
-        "E": "number",
         "M": "number",
         "L": "number",
         "combo_drawdown": "number"
@@ -139,12 +120,10 @@
       "final": {
         "A": "number",
         "C": "number",
-        "E": "number",
         "shadow_drawdown": "number",
         "combo_drawdown": "number"
       },
       "reference": {
-        "middle_E": "string",
         "middle_M": "string",
         "middle_L": "string",
         "relative_history": "string"
@@ -183,6 +162,7 @@
     "acknowledged_note": "string",
     "acknowledged": "list",
     "ace_m_l_start_date": "string",
+    "ac_start_date": "string",
     "l_slippage_trades": "number",
     "l_slippage_limit_pct": "number"
   },
@@ -390,14 +370,8 @@
     "exit_stale_quote_bypass_seconds": "number",
     "exit_stale_quote_bypass_note": "string",
     "max_single_order_amount_note": "string",
-    "e_auction_participation_ratio": "number",
-    "e_auction_fallback_amount": "number",
     "intraday_takeprofit_enabled": "bool",
     "intraday_takeprofit_offset": "number",
-    "e_enabled": "bool",
-    "e_capacity_alert_clamp_ratio": "number",
-    "e_capacity_alert_window": "number",
-    "e_capacity_alert_min_hits": "number",
     "limit_price_tolerance": "number",
     "enforce_trading_time": "bool",
     "reject_limit_up_buy": "bool",

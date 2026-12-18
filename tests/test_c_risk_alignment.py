@@ -9,7 +9,7 @@ from src.live_alignment import run_alignment
 
 DAYS = ["20261216", "20261217", "20261218", "20261221", "20261222"]
 SIGNAL, DAY, NEXT, EXIT, LAST = DAYS
-C, E, A, OTHER = "300123.SZ", "300345.SZ", "600111.SH", "300222.SZ"
+C, L_ONLY, A, OTHER = "300123.SZ", "300345.SZ", "600111.SH", "300222.SZ"
 
 
 def _archive(root, decision="BLOCK", *, code=C, day=DAY):
@@ -32,9 +32,9 @@ def _order(code, day=DAY, until=EXIT):
                 outcome_observable=True, exit_date=until, position_open_until=until, position_scale=1.)
 
 
-def _shadow(*, a=(), c=None, e=()):
+def _shadow(*, a=(), c=None):
     return dict(nav=pd.Series(1., index=DAYS), action_dates=DAYS, execution={"initial_cash": 100000.},
-                legs={"A": pd.DataFrame(a), "C": pd.DataFrame([_order(C)] if c is None else c), "E": pd.DataFrame(e)})
+                legs={"A": pd.DataFrame(a), "C": pd.DataFrame([_order(C)] if c is None else c)})
 
 
 def _buy(leg, code, day=DAY):
@@ -58,16 +58,16 @@ def _run(root, shadow, *rows, start=DAY, l_first=None):
 
 
 @pytest.mark.parametrize("decision", ["BLOCK", "UNKNOWN"])
-def test_c_rejected_before_cash_replay_does_not_substitute_e_or_occupy_next_day(tmp_path, decision):
+def test_c_rejected_before_cash_replay_does_not_occupy_next_day(tmp_path, decision):
     _archive(tmp_path, decision)
-    before = _shadow(e=[_order(E), _order(OTHER, NEXT, LAST)])
+    before = _shadow(a=[_order(OTHER, NEXT, LAST)])
     with patch("src.live_alignment.alignment_triggers", return_value=[]) as final:
         _run(tmp_path, before)
     replay = final.call_args.args[0]
     assert list(replay[replay.position_opened.eq(True)].ts_code) == [OTHER]
-    assert final.call_args.kwargs["ace_plan_codes"] == {DAY: {C, E}, NEXT: {OTHER}}
+    assert final.call_args.kwargs["ace_plan_codes"] == {DAY: {C}, NEXT: {OTHER}}
     assert list(before["legs"]["C"].ts_code) == [C]
-    assert list(before["legs"]["E"].ts_code) == [E, OTHER]
+    assert list(before["legs"]["A"].ts_code) == [OTHER]
     assert [t.key for t in _run(tmp_path, before, start=NEXT)] == [f"alignment:missing:{NEXT}:{OTHER}"]
     assert _run(tmp_path, _shadow()) == []  # 整窗只有受阻 C，不应产生空表列错误。
 
@@ -87,7 +87,7 @@ def test_without_exact_negative_receipt_c_omission_stays_visible(tmp_path, proof
     elif proof in ("LIMIT", "NORMAL"):
         _archive(tmp_path, proof)
     with patch("src.c_risk_history.replay_risks", side_effect=AssertionError("不能使用历史研究标签")):
-        found = _run(root, _shadow(e=[_order(E)]))
+        found = _run(root, _shadow())
     assert f"alignment:missing:{DAY}:{C}" in {t.key for t in found}
     assert any(t.key.startswith("check_failed:") for t in found) == (proof == "corrupt")
 
@@ -111,10 +111,10 @@ def test_same_stock_normalization_and_other_date(tmp_path):
 
 def test_rejected_c_allows_different_m_keeps_l_code_exclusion_and_preserves_ace_priority(tmp_path):
     _archive(tmp_path)
-    assert _run(tmp_path, _shadow(e=[_order(E)]), _buy("M", OTHER), l_first=C) == []
-    assert _run(tmp_path, _shadow(e=[_order(E)]), _buy("L", OTHER), l_first=OTHER) == []
-    # C受阻且E不能递补，单独可买的L仍要查漏单。
-    assert [t.key for t in _run(tmp_path, _shadow(e=[_order(E)]), l_first=E)] == [f"alignment:l_missing:{DAY}:{E}"]
+    assert _run(tmp_path, _shadow(), _buy("M", OTHER), l_first=C) == []
+    assert _run(tmp_path, _shadow(), _buy("L", OTHER), l_first=OTHER) == []
+    # C受阻、ACE当天不开仓，单独可买的L仍要查漏单。
+    assert [t.key for t in _run(tmp_path, _shadow(), l_first=L_ONLY)] == [f"alignment:l_missing:{DAY}:{L_ONLY}"]
     assert [t.key for t in _run(tmp_path, _shadow(a=[_order(A)]))] == [f"alignment:missing:{DAY}:{A}"]
     assert _run(tmp_path, _shadow(a=[_order(A)]), _buy("A", A)) == []
 

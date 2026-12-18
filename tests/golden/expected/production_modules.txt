@@ -21,7 +21,6 @@ scripts.qmt_win32_login
 scripts.report_rolling_live_performance
 scripts.run_combined_live_plan
 scripts.run_paper_ab_filtered_daily_ops
-scripts.run_strategy_e_signal
 scripts.run_strategy_l_signal
 scripts.run_strategy_m_signal
 scripts.score_limit_up_fill_probability
@@ -76,7 +75,6 @@ src.daily_report
 src.data_cleaner
 src.data_collector
 src.data_source
-src.e_signal_inputs
 src.equity_curve_stop
 src.equity_curve_stop_history
 src.execution_completion_tracker
@@ -119,7 +117,6 @@ src.runtime_stop_state
 src.secret_config
 src.shadow_candidate_ledger
 src.strategy_c_exit
-src.strategy_e
 src.strategy_equity_ledger
 src.strategy_identity
 src.strategy_l

@@ -9,7 +9,7 @@ def _run(proof, plans=None, picks=None, m=None):
     def fill(*args):
         return D2, 10., 0.
     _, trades = replay_ace_m_l(
-        DAYS, {D1: plans or [_plan("C", A), _plan("E", OTHER)]}, {}, {D1: m or []}, fill,
+        DAYS, {D1: plans or [_plan("C", A)]}, {}, {D1: m or []}, fill,
         {D1: picks or []}, fill, {}, c_risks=proof, reference_out=book,
         cash0=1_000_000., commission_rate=0., minimum_commission=0., transfer_rate=0.)
     return trades, book

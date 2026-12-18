@@ -27,17 +27,5 @@
   "samples": 192,
   "triggered": false,
   "value": "0.016656858570970708"
- },
- "E": {
-  "as_of": "202611",
-  "branches_total": 40,
-  "branches_used": 40,
-  "line": "-0.0071186617149196912",
-  "months": [],
-  "months_below": 0,
-  "need_months": 2,
-  "samples": 606,
-  "triggered": false,
-  "value": "0.012854973338673277"
  }
 }

@@ -1,8 +1,8 @@
 """买入的行情过时兜底（2026-12-11起，用户要求：行情落后时买入要有真正的兜底，不能只推送）。
 
 12-07~12-10 QMT行情线路连续几天落后。卖出已在14:55行情过时时改走收盘集合竞价（12-09起），买入原来不看行情时间：
-ACE/M/L开盘补仓、E延迟开仓都直接按实时价挂单或判断。现在按实时价挂买单前先看行情时间，
-连续竞价时段内超过30秒没更新就不按旧价挂单，等行情恢复再补（补仓仍到10:30收口，E仍到13:30截止）；
+ACE/M/L开盘补仓都直接按实时价挂单或判断（E延迟开仓已随E于2026-12-18删除）。现在按实时价挂买单前先看行情时间，
+连续竞价时段内超过30秒没更新就不按旧价挂单，等行情恢复再补（补仓仍到10:30收口）；
 当天每个(路径, 股票)第一次推送，收口推送写跳过了几次。
 """
 from __future__ import annotations
@@ -12,7 +12,6 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-import pandas as pd
 import pytest
 
 from tests.daemon_testing import patch_daemon
@@ -447,150 +446,3 @@ def test_l_checks_only_confirmed_auction_open_at_0926(tick, expected_done):
         buy_l._l_check_auction_open(item, {})
     assert bool(item.get("done")) is expected_done
     assert bool(item.get("open_checked")) is expected_done
-
-
-# ---------- E延迟开仓 ----------
-
-def test_e_delayed_loop_waits_for_fresh_quotes_instead_of_giving_up():
-    decisions = pd.DataFrame([{"action": "ALLOW_E_BUY", "ts_code": "600000.SH", "name": "浦发银行",
-                               "quantity": 1000, "signal_date": "20261210", "strategy_leg": "E"}])
-    adapter = Mock()
-    adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59))}
-    loop_times = iter([at(10, 0), at(13, 31)])
-    price_ok, resolved = Mock(return_value=False), Mock()
-    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
-         patch_daemon("_notify", return_value=True) as notify, \
-         patch.object(buy, "now_beijing", side_effect=lambda: next(loop_times)), \
-         patch.object(buy.time, "sleep"), \
-         patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "load_json_config", return_value={"broker_adapter_enabled": True, "qmt_enabled": True}), \
-         patch.object(buy, "_get_e_buy_ts_codes", return_value=["600000.SH"]), \
-         patch.object(buy, "has_position_bought_today", return_value=False), \
-         patch.object(buy, "market_is_open", return_value=True), \
-         patch.object(buy, "_e_open_price_ok", price_ok), \
-         patch.object(buy, "_mark_e_retry_resolved", resolved):
-        buy._e_delayed_buy_loop(None, decisions)
-    # 行情过时那一轮不查价格（查价格不通过会当成涨幅超限、当天放弃E），等到13:30截止才结束
-    price_ok.assert_not_called()
-    resolved.assert_called_once()
-    assert "13:30" in resolved.call_args.args[0]
-    assert len(_pauses(notify)) == 1 and "E延迟开仓 600000.SH 浦发银行" in _pauses(notify)[0]
-
-
-def test_e_fresh_quotes_returns_the_snapshot_that_was_checked():
-    adapter = Mock()
-    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
-         patch_daemon("_notify", return_value=True), patch.object(buy, "_qmt_get", return_value=adapter):
-        fresh = {"600000.SH": quote(ms(9, 59, 50), last_price=10.15, open_price=10.0)}
-        adapter.get_full_tick.return_value = fresh
-        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is fresh
-        assert buy._e_open_price_ok("600000.SH", fresh["600000.SH"]) is True
-        adapter.get_full_tick.return_value = {"600000.SH": quote(ms(9, 59))}
-        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is None
-        adapter.get_full_tick.side_effect = RuntimeError("行情未返回")
-        assert buy._e_fresh_quotes(["600000.SH"], {}, {}) is None
-
-
-def test_e_fresh_but_unusable_open_is_not_a_terminal_chase_rejection():
-    assert buy._e_open_price_ok("600000.SH", quote(ms(9, 59, 50), last_price=10.15)) is None
-    assert buy._e_open_price_ok("600000.SH", quote(ms(9, 59, 50), last_price=10.5, open_price=10.0)) is False
-
-
-@pytest.mark.parametrize("last, expected_price", [(10.15, 10.20), (10.25, None)])
-def test_e_delayed_submit_checks_the_new_snapshot_and_caps_the_limit(last, expected_price):
-    from src.portfolio_ace_m import GATE_FULL
-
-    adapter = Mock()
-    adapter.query_account.return_value = SimpleNamespace(total_asset=100_000, available_cash=100_000)
-    adapter.query_positions.return_value = []
-    adapter.get_full_tick.return_value = {
-        "600000.SH": quote(ms(9, 59, 58), last_price=last, open_price=10.0,
-                           ask_prices=[10.31, 10.32, 10.33, 10.34, 10.35])
-    }
-    adapter.place_order.return_value = SimpleNamespace(accepted=False, message="模拟停止")
-    with patch_daemon("now_beijing", return_value=at(10, 0)), patch_daemon("today_beijing", return_value=DAY), \
-         patch("src.live_order_gateway.LiveOrderGateway", autospec=True), \
-         patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "st_open_forbidden", return_value=False), \
-         patch.object(buy, "_ace_gate_mode_for", return_value=GATE_FULL), \
-         patch.object(buy, "loss_streak_multiplier_for", return_value=1.0):
-        buy._e_place_order_direct("600000.SH", "浦发银行", 1000, "20261210", "E", 1, {"live_trade": {}}, {}, "")
-    if expected_price is None:
-        adapter.place_order.assert_not_called()
-    else:
-        adapter.place_order.assert_called_once()
-        request = adapter.place_order.call_args.args[0]
-        assert request.price == expected_price
-        assert request.submit_deadline == "13:30:00"
-
-
-@pytest.mark.parametrize("tick, expected_source, expected_cap", [
-    (ms(14, 55) - 86_400_000, "fallback", 5_000),
-    (None, "fallback", 5_000),
-    (ms(9, 23), "fallback", 5_000),
-    (ms(9, 24), "auction", 15_000),
-])
-def test_e_auction_sizes_only_from_current_indicative_data(tick, expected_source, expected_cap):
-    market_quote = quote(tick, amount=150_000, volume=1_500, last_price=10.0, upper_limit=11.0)
-    adapter = Mock()
-    adapter.get_full_tick.return_value = {"600000.SH": market_quote}
-    row = {"ts_code": "600000.SH", "name": "浦发银行", "round_lot_shares": 2000,
-           "reference_price": 10.0, "live_hard_cap_amount": 22_000,
-           "signal_date": "20261210", "planned_exit_date": "20261214"}
-    capacity = []
-    with patch_daemon("now_beijing", return_value=at(9, 24, 10)), \
-         patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "_premarket_buy_price", return_value=(11.0, "涨停价")) as order_price, \
-         patch.object(buy, "_track_execution"), \
-         patch.object(buy, "st_open_forbidden", return_value=False), \
-         patch.object(buy, "_e_auction_submit") as submit:
-        buy._e_auction_buy_one({}, "20261211", False, False, None, row, 5_000,
-                               capacity, Mock(), [], 0.10, [], [])
-    assert capacity[0]["source"] == expected_source and capacity[0]["cap"] == expected_cap
-    assert order_price.call_args.args[0] is (market_quote if expected_source == "auction" else None)
-    submit.assert_called_once()
-
-
-def _run_e_delayed_fill(orders_path):
-    decisions = pd.DataFrame([{"action": "ALLOW_E_BUY", "ts_code": "600000.SH", "name": "浦发银行",
-                               "quantity": 1000, "signal_date": "20261210", "strategy_leg": "E"}])
-    adapter = Mock()
-    adapter.get_full_tick.return_value = {"600000.SH": quote(ms(10, 0, 50))}
-    place, resolved = Mock(return_value=True), Mock()
-    with patch_daemon("now_beijing", return_value=at(10, 1)), patch_daemon("today_beijing", return_value=DAY), \
-         patch_daemon("_notify", return_value=True), \
-         patch.object(buy, "now_beijing", return_value=at(10, 1)), \
-         patch.object(buy.time, "sleep"), \
-         patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "load_json_config", return_value={"broker_adapter_enabled": True, "qmt_enabled": True}), \
-         patch.object(buy, "_get_e_buy_ts_codes", return_value=["600000.SH"]), \
-         patch.object(buy, "has_position_bought_today", return_value=False), \
-         patch.object(buy, "market_is_open", return_value=True), \
-         patch.object(buy, "_e_open_price_ok", return_value=True), \
-         patch.object(buy, "_e_place_order_direct", place), \
-         patch.object(buy, "_mark_e_retry_resolved", resolved):
-        buy._e_delayed_buy_loop(orders_path, decisions)
-    return place, resolved
-
-
-@pytest.mark.parametrize("frozen", ["1", "2"])
-def test_e_delayed_fill_keeps_planned_holding_days(tmp_path, frozen):
-    """T+3 规则（计划持有2天）经延迟重试成交后，持仓仍按计划日卖出，与回放一致。"""
-    path = tmp_path / "orders.csv"
-    pd.DataFrame([dict(ts_code="600000.SH", strategy_leg="E", exit_n_days=frozen),
-                  dict(ts_code="600001.SH", strategy_leg="A", exit_n_days="1")]).to_csv(path, index=False)
-    place, resolved = _run_e_delayed_fill(path)
-    assert place.call_args.kwargs["exit_n_days"] == int(frozen)
-    resolved.assert_not_called()
-
-
-@pytest.mark.parametrize("rows", [None, [], [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days="")],
-                                  [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days="3")],
-                                  [dict(ts_code="600000.SH", strategy_leg="E", exit_n_days=n) for n in ("1", "2")]])
-def test_e_delayed_fill_without_frozen_holding_days_stops(tmp_path, rows):
-    path = tmp_path / "orders.csv"
-    if rows is not None:
-        pd.DataFrame(rows, columns=["ts_code", "strategy_leg", "exit_n_days"]).to_csv(path, index=False)
-    place, resolved = _run_e_delayed_fill(path)
-    place.assert_not_called()
-    assert "持有天数" in resolved.call_args.args[0]

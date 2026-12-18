@@ -716,7 +716,7 @@ def _execute_orders_drop_t2_close_sells(tag, allow_t2_close_sell_now, planned_or
                 action_text.eq("PLAN_SELL_T2_CLOSE")
                 | action_text.eq("PLAN_SELL_D_T2_CLOSE")  # 旧版卖单也须经过收盘平仓门禁
                 | action_text.eq("PLAN_SELL_L_T2_CLOSE")
-                | risk_text.str.contains("E_SELL_T2_CLOSE", na=False)
+                | risk_text.str.contains("E_SELL_T2_CLOSE", na=False)  # 旧版E卖单（E 2026-12-18删除）同样只走收盘平仓
                 | risk_text.str.contains("L_SELL_T2_CLOSE", na=False)
             )
         )
@@ -754,20 +754,6 @@ def _combined_action_rows(decisions, action: str):
     return decisions[matches]
 
 
-def _e_frozen_exit_days(combined_orders_path, ts_code: str) -> int | None:
-    """E 延迟开仓沿用当天计划单冻结的持有天数（T+2 为 1，T+3 为 2）；读不到或有分歧返回 None，不猜默认值。"""
-    import pandas as pd
-
-    try:
-        orders = pd.read_csv(combined_orders_path, dtype=str, keep_default_na=False)
-        mine = orders[orders["ts_code"].str.strip().eq(str(ts_code).strip())
-                      & orders["strategy_leg"].str.strip().str.upper().eq("E")]
-        values = {float(v) for v in mine["exit_n_days"]}
-    except (OSError, ValueError, KeyError, TypeError, pd.errors.ParserError):
-        return None
-    return int(values.pop()) if len(values) == 1 and values <= {1.0, 2.0} else None
-
-
 def has_combined_action(decisions, action: str) -> bool:
     if decisions is None or decisions.empty or "action" not in decisions.columns:
         return False
@@ -776,7 +762,6 @@ def has_combined_action(decisions, action: str) -> bool:
 
 MODE1_OPEN_ACTION_PRIORITY = (
     "ALLOW_ABC_BUY_PREVIEW",
-    "ALLOW_E_BUY",
 )
 
 
@@ -784,7 +769,7 @@ def _combined_open_action_for_current_mode(decisions) -> str:
     """返回当前模式唯一可执行的正式开仓动作，供09:20与09:30共同使用。
 
     决策表异常地同时出现多条ALLOW时仍只取腿序最前的一条，避免同一资金被
-    多个执行入口重复消费。当前固定按A>C>E；C与A共用
+    多个执行入口重复消费。当前固定按A>C；C与A共用
     ALLOW_ABC_BUY_PREVIEW动作和同一计划单执行通道。
     """
 
@@ -796,7 +781,6 @@ def _combined_open_action_for_current_mode(decisions) -> str:
 
 OPEN_ACTION_LEG_PRIORITY: dict[str, tuple[str, ...]] = {
     "ALLOW_ABC_BUY_PREVIEW": AC_LEGS,
-    "ALLOW_E_BUY": ("E",),
 }
 
 
@@ -886,7 +870,7 @@ def _select_unique_buy_order_for_action(
 
 
 def has_open_local_position(family: str | None = None) -> bool:
-    """family=None 含全部策略（含M）；"ACE" 只看A/C/E（历史仓位也受保护）；"M" 只看M。"""
+    """family=None 含全部策略（含M）；"ACE" 只看A/C（E、D等历史仓位也受保护）；"M" 只看M。"""
     return any(
         str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, family)
         for p in load_positions()
@@ -981,26 +965,6 @@ def _estimate_limit_up_price(quote: Any, ts_code: str, name: str = "") -> float:
     if pre_close <= 0:
         return 0.0
     return _round_stock_price(pre_close * (1 + _limit_up_pct_for_stock(ts_code, name)))
-
-
-def _load_e_signal_for_signal_date(signal_date: str) -> dict[str, Any] | None:
-    """读取 e_signals_recent.json 中对应 signal_date 的入选信号。"""
-    try:
-        import json
-
-        path = PROJECT_ROOT / "reports" / "strategy_e" / "e_signals_recent.json"
-        if not path.exists():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
-        signals = data.get("signals", [])
-        if not isinstance(signals, list):
-            return None
-        for signal in reversed(signals):
-            if str(signal.get("signal_date", "")) == str(signal_date):
-                return signal
-    except Exception as exc:
-        logger().debug("读取E信号失败：%s", exc)
-    return None
 
 
 def _latest_planned_orders_signal_date() -> str:

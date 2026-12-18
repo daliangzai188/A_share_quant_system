@@ -44,7 +44,7 @@ def close_ace_plan(path, signal_date, buy_date):
                     match = ACE_BUY.match(line)
                     if match:
                         code, split = match[2], split if match[1] == split else ''
-                    elif line.startswith(('┃ ★ 明日A/C/E均无开仓计划', '┃ ★ 不开新仓：')):
+                    elif line.startswith(('┃ ★ 明日A/C/E均无开仓计划', '┃ ★ 明日A/C均无开仓计划', '┃ ★ 不开新仓：')):
                         code = ''
                     matching = final = False
     except OSError:

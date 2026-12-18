@@ -6,7 +6,8 @@
 [新电脑重建与迁移](docs/new_mac_rebuild_migration.md)。Git 克隆包含代码、模板和随代码发布的参考表（交易日历、股票基本表、成交概率模型表等）；行情数据 2026-11-14 起不进 git，新机从旧机或虚拟机用 Syncthing 同步 `data/`，再用 `python3 tools/market_data_backup.py audit --end-date <最后收盘日>` 检查是否完整。真实凭据和运行账本另行迁移。当前正式配置可能为 `live`，新环境先只读验收，不直接启动交易。
 2026-10 已验证的新机配置见 [配置清单](config/tools/new_machine_profile.json) 和重建说明第八节，包含 Fusion/Windows、QMT 内置接口、凭据重建、网页同步入口、通知及允许锁屏的防休眠安装命令。
 
-> 2026-12-15 起组合只保留 A、C、E、M、L。ACE 按真实开仓日以 A>C>E 互斥，三者都没有计划时不再启动盘中兜底。M、L 的资金分配、同票与持仓限制按 [组合规则](docs/strategy_l.md) 执行。
+> 2026-12-18 起删除 E（用户决定，E 没有预测性）：组合只保留 A、C、M、L，ACE 按真实开仓日以 A>C 互斥，两者都没有计划时 ACE 不开仓；E 的旧持仓只做核对、恢复和到期平仓。
+> 2026-12-15 起已删除 D（不再启动盘中兜底）。M、L 的资金分配、同票与持仓限制按 [组合规则](docs/strategy_l.md) 执行。
 > 已归档的旧组合回测只供追溯，不作为当前版本的收益依据。发布前在隔离副本核验原有策略的候选、买单、仓位和停手判定。
 
 系统当前核心分层、资金状态机、安全不变量、已知短板和后续优化顺序，统一记录在
@@ -19,7 +20,7 @@
 
 > 当前策略研究目标自2026-09-01起改为“收益高优先”：候选只要因子规则完全可量化、
 > 数据与严格时点检查通过、A股真实约束回测成功且可复现、研究/回测/模拟/拟发布逻辑
-> 完全对齐，就进入固定`A>C>E`全组合排名，最近3年期末复利最高者为唯一机械胜者。
+> 完全对齐，就进入固定`A>C`全组合排名，最近3年期末复利最高者为唯一机械胜者。
 > 样本、回撤、盈亏比、收益集中、压力测试、容量、过拟合和`STRICT_DISCOVERY`必须完整
 > 披露，但不再提前否决或改排收益冠军；只有它们证明数据、回测或逻辑实际有错时才排除。
 > 机械胜者经用户审核和独立重算认证后属于“可以落地的策略”，可进入正式配置和模拟/
@@ -379,7 +380,7 @@ a_strict_plus_c_leader_union_hold3
 原则：
 
 1. 月中不根据新盈亏临时改策略；每个自然月结束后按最新滚动3年进行一次正式研究，预测下个月。
-2. A、C各自生成审计候选，正式计划保留A无候选才由C补位；最终单账户资金按真实开仓日`A>C>E`统一裁决，B不再参与。
+2. A、C各自生成审计候选，正式计划保留A无候选才由C补位；最终单账户资金按真实开仓日`A>C`统一裁决，B不再参与（E 于 2026-12-18 删除）。
 3. 删除 B 后必须先完成全链路重新回测，再建立新的月度滚动发布验证基线。
 4. 只有发布验证通过，才考虑进入下一阶段模拟或小资金人工确认。
 5. C 补位策略当前不强制分钟 K 验收；最低验收口径是涨停排队买不到、跌停排队卖不出的日线保守成交验证。
@@ -410,7 +411,7 @@ a_strict_plus_c_leader_union_hold3
 | 14:56 | 盘中收盘平仓（最高优先，不被组合刷新/取数/超时阻塞）→ 14:57 撤未成交买单（只撤买单，卖单不撤） |
 | 15:10 | 收盘后：完整数据流水线 + A/C 信号生成 |
 
-收盘流水线七步：
+收盘流水线主要步骤（2026-12-18 删除 E 后去掉原第⑦步“E 信号生成”）：
 
 ```
 ① collect_all_data.py                   采集日线 + 涨停池
@@ -419,12 +420,11 @@ a_strict_plus_c_leader_union_hold3
 ④ score_limit_up_fill_probability.py    涨停成交概率打分
 ⑤ analyze_next_day_premium.py           次日溢价因子
 ⑥ run_paper_ab_filtered_daily_ops.py    A/C 信号生成（B已删除）
-⑦ run_strategy_e_signal.py             E 信号生成（板块neutral+双因子等权分位评分，A/C空闲时才触发）
 ```
 
 其中 ①、②、④ 是关键步骤。关键步骤第一次失败会自动等待 10 秒重试一次；仍失败则停止本次收盘流水线，不生成计划单，避免继续使用旧信号。
 
-全部步骤结束后，守护进程会额外输出一次“收盘流水线候选产物统计”：A/C/E只读
+全部步骤结束后，守护进程会额外输出一次“收盘流水线候选产物统计”：A/C、M、L只读
 当日候选CSV。该统计不会重跑策略、改变腿序、
 生成委托或参与下单；产物缺失时显示“未知”，不会误报成“候选0只”。
 
@@ -521,31 +521,9 @@ from src.utils.time_utils import now_beijing, today_beijing, yesterday_beijing
 
 `paper_candidate_generator.py` 使用 `require_complete_exit=False`，确保今日涨停池当天就能生成明日候选信号。
 
-### 策略 E（板块neutral+换手率/成交额倍率双因子）集成
+### 策略 E（已删除）
 
-E 策略在 A/C 均未占用资金、且不存在仅人工退出的历史 B 仓时触发，每日收盘后运行信号脚本。
-
-**触发条件：**
-- 板块今日处于中性回撤状态（`segment_retreat_state_bucket = neutral`）
-- 候选股：非 ST、成交概率可靠（`allow_buy_reliable=True`、`is_fill_score_reliable=True`）
-- 40条R1规则各取信号日第一名后合并去重
-- 对`turnover_rate`高值优先和`amount_ratio_1d`低值优先分别计算同日候选分位，两个因子各占50%
-- 最终按综合分降序取第一；并列时按`scenario_rank`、`ts_code`升序
-- 第一名落入13:30～14:30首次涨停门禁时当日空仓，不回补第二名
-
-**买卖时机：**
-- T+1 开盘买入（82.5%目标仓位），按命中R1规则在T+2或T+3收盘卖出
-
-**每日运行：**
-```bash
-python scripts/run_strategy_e_signal.py
-```
-
-输出：
-- `reports/strategy_e/e_signals_recent.json` — 最近10个交易日的E信号
-- `reports/strategy_e/e_signal_YYYYMMDD_candidates.csv` — 所有候选
-
-详细设计见 `docs/strategy_e.md`。
+策略 E 于 2026-12-18 删除（用户决定，E 没有预测性），信号脚本、规则文件和每日输出一并去掉。E 的旧持仓只做核对、恢复和到期平仓。
 
 ### 备用 cron 脚本
 
@@ -565,7 +543,7 @@ python scripts/run_strategy_e_signal.py
 [月度最近三年数据更新规范](docs/monthly_three_year_data_update.md)自动计算截至上月末的
 36个完整自然月，补齐数据并执行质量门禁；是否继续优化ACE以用户当次指令为准。
 
-数据通过后，候选登记、逐腿回测、`A>C>E`全部候选组合真实资金回放、策略C专项回归、唯一胜者
+数据通过后，候选登记、逐腿回测、`A>C`全部候选组合真实资金回放、策略C专项回归、唯一胜者
 选择和独立认证，统一执行
 [ACE月度数据更新、策略优化与精确回测标准流程](docs/monthly_acde_optimization_sop.md)。
 研究胜者产生后必须先展示新旧规则、`OLD_ON_OLD/OLD_ON_NEW/NEW_ON_NEW`收益与样本
@@ -575,7 +553,7 @@ python scripts/run_strategy_e_signal.py
 当前月度入口为`research/optimize_acde_monthly.py`；兼容入口
 `research/optimize_acde_rolling_three_year.py`读取schema_version=2配置时会自动转交月度
 执行器。`config/acde_rolling_optimization.json`已冻结36个完整自然月、真实
-`action_date`、A>C>E、精确现金/申报股数和最低佣金。现有执行器中的旧样本、回撤和
+`action_date`、A>C、精确现金/申报股数和最低佣金。现有执行器中的旧样本、回撤和
 单腿增益门槛尚待按收益高优先标准改造；在此之前旧`eligible_winner`只作风险诊断，
 全候选组合期末复利第一名才是研究机械胜者。旧半年函数只供历史证书审计。研究结果仍
 不会自动覆盖正式策略或实盘配置。

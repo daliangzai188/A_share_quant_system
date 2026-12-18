@@ -1,4 +1,4 @@
-"""A>C>E 历史计划生成的唯一入口：影子账、停手判定、逐笔对账、三级警告、认证和研究共用。
+"""A>C 历史计划生成的唯一入口：影子账、停手判定、逐笔对账、三级警告、认证和研究共用。
 
 内容：计划上下文（交易日、上一交易日市场门禁、严格信号池）、正式基线规则集合、
 按规则生成各腿计划、按固定腿序做单账户现金回放所用的执行参数。
@@ -17,9 +17,7 @@ from src.acde_rolling_candidates import (
     a_variants,
     build_a_picks,
     build_c_picks,
-    build_e_picks,
     c_variants,
-    e_variants,
     previous_close_market_gate,
     static_plan_outcomes,
     strict_signal_pool,
@@ -31,7 +29,6 @@ from src.acde_rolling_framework import (
     open_dates,
     replay_action_date_cash_portfolio,
 )
-from src.strategy_e import load_e_spec
 from src.utils.config import load_json_config
 
 
@@ -48,7 +45,7 @@ def load_monthly_config(path: Path) -> dict[str, Any]:
     ):
         raise ValueError("月度ACE必须保持research_only且禁止自动落地")
     if tuple(payload.get("priority", [])) != FIXED_PRIORITY:
-        raise ValueError("月度ACE腿序必须固定为A>C>E")
+        raise ValueError("月度ACE腿序必须固定为A>C")
     if payload.get("schedule", {}).get("frequency") != "monthly":
         raise ValueError("月度ACE配置不得继续使用半年节点")
     windows = payload.get("windows", {})
@@ -112,11 +109,9 @@ def plan_context(
 
 def variant_sets() -> tuple[dict[str, VariantDefinition], dict[str, list[VariantDefinition]]]:
     base_config = load_json_config(ROOT / "config/strategy_config.json")
-    e_spec = load_e_spec(ROOT)
     pairs = (
         a_variants(base_config),
         c_variants(base_config),
-        e_variants(e_spec),
     )
     baselines = {pair[0].strategy_leg: pair[0] for pair in pairs}
     candidates = {pair[0].strategy_leg: pair[1] for pair in pairs}
@@ -177,14 +172,6 @@ def build_variant_plan(
             leg="C",
             cutoff=cutoff,
             cache=outcome_cache,
-        )
-    elif leg == "E":
-        frame = static_plan_outcomes(
-            build_e_picks(signal_pool, variant.payload),
-            leg="E",
-            cutoff=cutoff,
-            cache=outcome_cache,
-            e_spec=variant.payload,
         )
     else:
         raise ValueError(f"未知策略腿：{leg}")

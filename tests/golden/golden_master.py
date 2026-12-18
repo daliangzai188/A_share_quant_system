@@ -6,13 +6,13 @@
 
 0. 研究池：用当前代码从冻结原始行情重建严格研究池和市场情绪表（数据清洗、情绪、成交概率、严格特征都在这一段），
    后面各项都用重建出来的研究池，所以是从原始行情一路锁到计划和日报；
-1. 影子账：每日净值、A/C/E每条计划（停手判定、逐笔对账、三级警告共用的那条链）；
+1. 影子账：每日净值、A/C每条计划（停手判定、逐笔对账、三级警告共用的那条链）；
 2. 停手判定：每个行动日是否允许开仓（60日均线、滞后6日）；
 3. 实盘组合状态机：同一批候选交给 CombinedLiveEngine，每个行动日下哪一笔单；
    实盘收盘流水线⑥的A/C选股函数逐日跑同一份研究池，选出的股票必须和影子账计划逐日相同；
 4. M候选单（QMT外重算，src.strategy_m_reference）：check时抽查约十分之一的日子加最近30天，--full 全部重算；
 5. 三级警告用到的全部数值（ACE+M按现行规则和仓位的回放、各腿近12个月、回撤、信号断流）和推出来的警告；
-6. 因子健康（A/C/E）；
+6. 因子健康（A/C；E于2026-12-18删除）；
 7. 策略日报全文（按冻结数据，没有实盘成交）：截止日一份，另外最近 DAILY_REPORT_DAYS 个行动日每天一份
    （当天的三级警告、研究池覆盖率、影子账3/6个月变化、正常行情连续不赚钱、复核登记；因子健康用截止日那份）；
 8. 实盘仓位规则（src.portfolio_ace_m）在各种情形下给出的目标仓位和M可用金额。
@@ -187,9 +187,9 @@ def require_new_replay(triggers, metrics: dict, *, day: str) -> None:
 
 
 def action_candidate_map(frame, leg: str) -> dict:
-    """把候选映射到真实资金开仓日：A/C/E 在 buy_date 开盘执行。"""
+    """把候选映射到真实资金开仓日：A/C 在 buy_date 开盘执行。"""
     normalized_leg = str(leg).strip().upper()
-    if normalized_leg not in {"A", "C", "E"}:
+    if normalized_leg not in {"A", "C"}:
         raise ValueError(f"未知策略腿：{leg}")
     valid = frame[frame["status"].astype(str).eq("OK")].copy()
     if valid.empty:
@@ -216,16 +216,14 @@ def make_engine(project_root: Path, framework: str = "ace_m"):
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C"},
     }
     if framework == "ace_m_l":
         engine.config["portfolio_framework"] = framework
     engine.load_positions = lambda: []
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E"
+    engine.active_strategy_name = lambda: "A_C"
     engine.is_b_strategy_removed = lambda: True
-    engine.load_today_e_signal = lambda _today: None
-    engine.compute_e_preview = lambda _today: {"has_candidate": False, "has_scored_data": True, "neutral_segs": []}
     return engine
 
 
@@ -245,30 +243,18 @@ def ac_order(row: dict, action_date: str) -> dict:
     }
 
 
-def e_signal(row: dict) -> dict:
-    return {
-        "signal_date": str(row.get("signal_date", "")),
-        "ts_code": str(row["ts_code"]),
-        "name": str(row.get("name", "")),
-        "limit_close": 10.0,
-        "exit_offset": int(row.get("hold_offset", 2) or 2),
-    }
-
-
 def live_engine_rows(legs, action_dates, *, framework: str = "ace_m", l_picks: dict | None = None) -> list[dict]:
     """同一批候选交给实盘组合状态机（与 research/verify_live_engine_matches_certify.py 同一做法），记录每日决定。"""
     import pandas as pd
 
     maps = {leg: (action_candidate_map(legs[leg], leg) if legs.get(leg) is not None and len(legs[leg]) else {})
-            for leg in ("A", "C", "E")}
+            for leg in ("A", "C")}
     dates = sorted(set(str(d) for d in action_dates) | {d for m in maps.values() for d in m})
     engine = make_engine(Path(os.getcwd()), framework)
     rows = []
     for action_date in dates:
         ac = pd.DataFrame([ac_order(maps[leg][action_date], action_date) for leg in ("A", "C") if action_date in maps[leg]])
         engine.load_latest_abc_orders = lambda frame=ac: (REPO / "reports" / "verification" / "synthetic_ac_orders.csv", frame.copy())
-        payload = e_signal(maps["E"][action_date]) if action_date in maps["E"] else None
-        engine.load_yesterday_e_signal = lambda _today, p=payload: p
         _state, decisions, orders = engine.build_mode1_plan(action_date)
         actions = sorted(set(decisions.get("action", pd.Series(dtype=str)).astype(str))) if len(decisions) else []
         buys = orders[orders["side"].astype(str).str.upper().eq("BUY")] if len(orders) and "side" in orders else []
@@ -414,7 +400,7 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
                                       start=settings.history_start, end=END, work_dir=tmp / "work")
     nav = shadow["nav"]
     out["shadow_nav.csv"] = table([{"date": str(d), "nav": float(v)} for d, v in nav.items()], ["date", "nav"])
-    for leg in ("A", "C", "E"):
+    for leg in ("A", "C"):
         out["plans_%s.csv" % leg] = frame_text(shadow["legs"].get(leg), PLAN_COLUMNS, sort=["action_date", "ts_code"])
     if framework == "ace_m_l":
         flags = ace_confirmed_flags(list(nav.index), nav.to_numpy(), shadow["detail"],

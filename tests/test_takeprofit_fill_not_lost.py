@@ -55,6 +55,11 @@ def ghost_closed_e():
                       broker_confirmed_absent=True)
 
 
+def ghost_closed_a():
+    # 执行对账只统计在役腿（E 于2026-12-18删除）：用同一笔成交、换成 A 腿测对账口径
+    return dict(ghost_closed_e(), order_id="A1", strategy_leg="A")
+
+
 def m_lot(order_id, shares, buy, sell):
     return {"order_id": order_id, "ts_code": "301288.SZ", "name": "清研环境", "strategy_leg": "M",
             "buy_date": "20261118", "planned_exit_date": "20261119", "shares": 0, "entry_shares": shares,
@@ -237,7 +242,7 @@ class AuditPushTests(unittest.TestCase):
     def test_two_lots_of_one_trade_become_one_clear_line(self):
         today = datetime.date.today().strftime("%Y%m%d")
         lots = [m_lot("M1", 400, 20.92, 19.59), m_lot("M2", 100, 20.94, 19.58)]
-        missing = ghost_closed_e()
+        missing = ghost_closed_a()
         for row in lots + [missing]:
             row.update(sell_date=today, planned_exit_date=today)
         pushes, rows, header = self.run_audit(lots + [missing], days={"20261118": DAY_1118, today: DAY_1119})
@@ -245,18 +250,18 @@ class AuditPushTests(unittest.TestCase):
         self.assertEqual(title, "🧾 执行对账：清研环境（M）比规则好1.26%，另有1笔缺卖出价")
         self.assertIn("清研环境（M）500股：比规则好1.26%｜买入均价20.924（开盘价20.92，多花0.02%）｜"
                       "卖出均价19.588（收盘价19.34，多卖1.28%）", body)
-        self.assertIn("扬子新材（E）3000股：缺卖出成交价", body)
+        self.assertIn("扬子新材（A）3000股：缺卖出成交价", body)
         self.assertEqual(body.count("清研环境"), 1)                         # 两片合并成一行
         self.assertEqual(header, ",".join(audit.FIELDS))
         self.assertEqual({r["sell_bench_rule"] for r in rows}, {"收盘价"})
 
     def test_takeprofit_fill_is_compared_with_takeprofit_price(self):
         # 11-19实例：止盈单4.70成交，收盘4.40。按规则（含止盈）只差买入多花的0.68%，止盈多卖的6.82%单独写
-        e_row = ghost_closed_e()
-        e_row.update(sell_price=4.70, exit_fills_by_date={"20261119": {"qty": 3000, "amount": 14100.0}})
-        pushes, rows, _header = self.run_audit([e_row])
+        a_row = ghost_closed_a()
+        a_row.update(sell_price=4.70, exit_fills_by_date={"20261119": {"qty": 3000, "amount": 14100.0}})
+        pushes, rows, _header = self.run_audit([a_row])
         title, body = pushes[0]
-        self.assertEqual(title, "🧾 执行对账：扬子新材（E）比规则差0.68%（止盈成交，比收盘多卖6.82%）")
+        self.assertEqual(title, "🧾 执行对账：扬子新材（A）比规则差0.68%（止盈成交，比收盘多卖6.82%）")
         self.assertIn("买入均价4.43（开盘价4.40，多花0.68%）｜卖出均价4.70（止盈价4.70，持平；收盘价4.40，止盈比收盘多卖6.82%）",
                       body)
         self.assertIn("计划卖出日最高价摸到涨停价−0.01时按止盈价卖", body)
@@ -265,18 +270,25 @@ class AuditPushTests(unittest.TestCase):
 
     def test_old_row_is_recomputed_quietly(self):
         # 换版前已按收盘价入账（比回测好6.14%）的那一笔：重算成止盈口径，不再重复推送，入账时间不变
-        e_row = ghost_closed_e()
-        e_row.update(sell_price=4.70)
+        a_row = ghost_closed_a()
+        a_row.update(sell_price=4.70)
         old_fields = audit.FIELDS[:14]
         previous = ",".join(old_fields) + "\n" + ",".join([
-            "E1", "002652.SZ", "扬子新材", "E", "20261118", "20261119", "4.43", "4.4", "0.6818", "4.7", "4.4",
+            "A1", "002652.SZ", "扬子新材", "A", "20261118", "20261119", "4.43", "4.4", "0.6818", "4.7", "4.4",
             "-6.8182", "-6.1364", "2026-11-19 19:01:40"]) + "\n"
-        pushes, rows, header = self.run_audit([e_row], previous=previous)
+        pushes, rows, header = self.run_audit([a_row], previous=previous)
         self.assertEqual(pushes, [])
         self.assertEqual(header, ",".join(audit.FIELDS))
         self.assertEqual((rows[0]["bench_close"], rows[0]["sell_bench_rule"], rows[0]["recorded_at"]),
                          ("4.7", "止盈价", "2026-11-19 19:01:40"))
         self.assertAlmostEqual(float(rows[0]["total_slip_pct"]), 0.6818, places=4)
+
+    def test_retired_e_trade_is_not_audited(self):
+        # E 于2026-12-18删除：E 旧仓平仓照常，但不再记执行对账、不再推送（同 D）
+        e_row = ghost_closed_e()
+        e_row.update(sell_price=4.70, exit_fills_by_date={"20261119": {"qty": 3000, "amount": 14100.0}})
+        pushes, rows, _header = self.run_audit([e_row])
+        self.assertEqual((pushes, rows), ([], []))
 
     def test_row_kept_when_market_data_is_gone(self):
         previous = ",".join(audit.FIELDS[:14]) + "\nX1,600000.SH,浦发银行,A,20260701,20260703,10,10,0,10,10,0,0,2026-07-03 19:00:00\n"
@@ -287,28 +299,28 @@ class AuditPushTests(unittest.TestCase):
         self.assertEqual([(r["order_id"], r["bench_close"], r["sell_bench_rule"]) for r in rows], [("X1", "10", "")])
 
     def test_no_takeprofit_when_not_on_planned_day_or_disabled(self):
-        e_row = ghost_closed_e()
-        e_row.update(sell_price=4.70)
-        early = dict(e_row, planned_exit_date="20991231")                 # 计划卖出日之前就卖了：那天不会挂止盈
-        manual = dict(e_row, manual_exit_only=True)                        # 人工退出仓不挂止盈
-        for row, config in ((early, None), (manual, None), (e_row, {"live_trade": {"intraday_takeprofit_enabled": False}})):
+        a_row = ghost_closed_a()
+        a_row.update(sell_price=4.70)
+        early = dict(a_row, planned_exit_date="20991231")                 # 计划卖出日之前就卖了：那天不会挂止盈
+        manual = dict(a_row, manual_exit_only=True)                        # 人工退出仓不挂止盈
+        for row, config in ((early, None), (manual, None), (a_row, {"live_trade": {"intraday_takeprofit_enabled": False}})):
             _pushes, rows, _header = self.run_audit([row], config=config)
             self.assertEqual((rows[0]["bench_close"], rows[0]["sell_bench_rule"]), ("4.4", "收盘价"))
 
     def test_delayed_exit_still_uses_planned_day_takeprofit(self):
         # 计划卖出日摸到止盈价、实盘却拖到下一天才卖：按规则那天就该止盈成交，基准仍是止盈价
-        e_row = ghost_closed_e()
-        e_row.update(sell_date="20261120", sell_price=4.30)
+        a_row = ghost_closed_a()
+        a_row.update(sell_date="20261120", sell_price=4.30)
         days = {"20261118": DAY_1118, "20261119": DAY_1119, "20261120": {"002652.SZ": (4.35, 4.40, 4.20, 4.30, 4.40)}}
-        pushes, rows, _header = self.run_audit([e_row], days=days)
+        pushes, rows, _header = self.run_audit([a_row], days=days)
         self.assertEqual((rows[0]["bench_close"], rows[0]["sell_bench_rule"], rows[0]["exit_close"]), ("4.7", "止盈价", "4.3"))
         self.assertIn("11/20平仓，比规则差9.19%", pushes[0][1])
 
     def test_waits_for_planned_day_data(self):
-        e_row = ghost_closed_e()
-        e_row.update(sell_date="20261120", sell_price=4.30)
+        a_row = ghost_closed_a()
+        a_row.update(sell_date="20261120", sell_price=4.30)
         days = {"20261118": DAY_1118, "20261120": {"002652.SZ": (4.35, 4.40, 4.20, 4.30, 4.40)}}
-        pushes, rows, _header = self.run_audit([e_row], days=days)
+        pushes, rows, _header = self.run_audit([a_row], days=days)
         self.assertEqual((pushes, rows), ([], []))                         # 计划卖出日行情没有就先不算，下次再算
 
 

@@ -46,20 +46,22 @@ def test_thresholds_match_frozen_production_replay(reference):
                        ("l_recent", reference["family_L"]["early"]), ("m_solo_recent", reference["m_solo"])]:
         assert metrics[key]["trades"] == stats["trades"]
         assert metrics[key]["max_loss_streak"] == stats["max_loss_streak"]
-    # C 分级后最差窗口止于 8 月 14 日，最近窗口止于 8 月 19 日。分别锁定，不能用其一代替另一项。
-    assert reference["family_M"]["early"]["worst_window_return"] == ["20260814", -0.2914497306574638]
+    # 删除 E 后组合 M 最差窗口止于 4 月 17 日，最近窗口止于 8 月 19 日。分别锁定，不能用其一代替另一项。
+    assert reference["family_M"]["early"]["worst_window_return"] == ["20260417", -0.07842926654584603]
     assert float(metrics["m_recent"]["worst_window_return"]) == reference["family_M"]["early"]["worst_window_return"][1]
-    assert float(metrics["m_recent"]["window_return"]) == -0.23197702940111342
+    assert float(metrics["m_recent"]["window_return"]) == -0.07411509202659705
     assert metrics["m_recent"]["as_of"] == "20260819"
     flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str})
     assert (~flags.loc[flags.date.between(*reference["window"]), "allowed"]).sum() == reference["stop_days"]
 
 
 def test_individual_legs_reproduce_frozen_extremes_from_plan_files(reference):
-    frames = {leg: pd.read_csv(GOLDEN / f"plans_{leg}.csv", dtype=str, keep_default_na=False) for leg in "ACE"}
+    assert "leg_E" not in reference
+    assert not (GOLDEN / "plans_E.csv").exists()
+    frames = {leg: pd.read_csv(GOLDEN / f"plans_{leg}.csv", dtype=str, keep_default_na=False) for leg in "AC"}
     trades = leg_trades(frames, cost=CONFIG["strategy_warnings"]["trade_cost"])
     start, end = reference["window"]
-    for leg in "ACE":
+    for leg in "AC":
         data = [(day, ret) for day, ret in trades[leg] if start <= day <= end]
         series = trailing_series(data)
         baseline = reference["leg_" + leg]

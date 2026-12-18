@@ -44,7 +44,7 @@ class Session:
                      planned_order_date=DAY, signal_date=PREV, reference_price=10.0, round_lot_shares=100)
         order.update(changes)
         pd.DataFrame([order] * copies).to_csv(self.orders_path, index=False)
-        self.decisions = pd.DataFrame([dict(order, action="ALLOW_E_BUY" if leg == "E" else "ALLOW_ABC_BUY_PREVIEW")])
+        self.decisions = pd.DataFrame([dict(order, action="ALLOW_ABC_BUY_PREVIEW")])
 
     def confirm_normal_c(self, monkeypatch):
         """本组验证分仓，给正式 C 单配上同日同票正常核验结果，仍走真实凭据校验。"""
@@ -192,8 +192,8 @@ def test_previous_l_position_still_occupies_cash_without_a_new_split(session):
     assert not session.adapter.orders
 
 
-@pytest.mark.parametrize("leg", ["C", "E"])
-def test_c_short_history_and_e_preserve_existing_targets(session, leg, monkeypatch):
+@pytest.mark.parametrize("leg", ["C"])  # E 于2026-12-18删除
+def test_c_short_history_preserves_existing_targets(session, leg, monkeypatch):
     if leg == "C":
         session.signal(cl_reference=dict(version=CL_REFERENCE_VERSION, signal_date=PREV, planned_buy_date=DAY,
                                          C_count=0, C=[], L_count=0, L=[], preference=""))
@@ -226,7 +226,7 @@ def test_old_m_on_same_symbol_blocks_l_without_reducing_a_target(session):
     assert not session.adapter.orders
 
 
-@pytest.mark.parametrize("old_leg,plan_leg", [("C", "A"), ("E", "C"), ("A", "E")])
+@pytest.mark.parametrize("old_leg,plan_leg", [("C", "A"), ("E", "C"), ("A", "C")])  # E 旧仓仍算ACE持仓
 def test_old_ace_blocks_splitting_without_reserving_an_unexecutable_plan(session, old_leg, plan_leg):
     session.hold(old_leg, M, 40_000, PREV)
     session.plan(leg=plan_leg)
@@ -261,7 +261,7 @@ def test_old_ace_still_blocks_l_on_the_same_stock(session):
     assert not session.adapter.orders
 
 
-@pytest.mark.parametrize("leg", ["C", "E"])
+@pytest.mark.parametrize("leg", ["C"])  # E 于2026-12-18删除
 def test_same_day_partial_ace_fill_keeps_remaining_reserve_once(session, leg):
     # 4 万已成交，16.5 万目标尚余 12.5 万。L 最多使用 19.9 - 4 - 12.5 = 3.4 万。
     if leg == "C":

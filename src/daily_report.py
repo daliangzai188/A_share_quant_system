@@ -245,7 +245,7 @@ def strategy_health_details(values: Mapping[str, Any]) -> list[str]:
             if gap:
                 line = line.rstrip("。") + "；" + gap + "，健康状态未知。"
         lines.append(line)
-    lines.append("口径：A/C/E各腿独立规则回放，%s，均非实盘成交收益。"
+    lines.append("口径：A/C各腿独立规则回放，%s，均非实盘成交收益。"
                  "本项供复核，不自动调整仓位。" % (
                      "M、L为ACE+M+L组合内回放" if _new_framework(warnings) else "M为ACE+M组合内回放"))
     return lines
@@ -264,7 +264,7 @@ def value_lines(values: Mapping[str, Any]) -> list[str]:
         parts.append("逐笔对账%d处不一致" % len(values["alignment"]))
     else:
         parts.append("逐笔对账一致")
-    slippage_keys = (("M", "m_slippage"), ("A/C/E", "ace_slippage"))
+    slippage_keys = (("M", "m_slippage"), ("A/C", "ace_slippage"))
     if "l_slippage" in values or "l_slippage_error" in values:   # 只有ACE+M+L新框架才有这一项
         slippage_keys += (("L", "l_slippage"),)
     for name, key in slippage_keys:
@@ -295,9 +295,8 @@ def value_lines(values: Mapping[str, Any]) -> list[str]:
     signals = values.get("signals") or {}
     if signals.get("gap") is not None:
         last = signals.get("last") or {}
-        legs_text = "A %s、C %s、E %s、M %s" % (
-            _mmdd(last.get("A")) or "无", _mmdd(last.get("C")) or "无", _mmdd(last.get("E")) or "无",
-            _mmdd(last.get("M")) or "无")
+        legs_text = "A %s、C %s、M %s" % (
+            _mmdd(last.get("A")) or "无", _mmdd(last.get("C")) or "无", _mmdd(last.get("M")) or "无")
         if L_LEG in last:
             legs_text += "、L %s" % (_mmdd(last.get(L_LEG)) or "无")
         parts.append("最近一次选出股票%s（%s），之后%d个行动日没有新的（超过%d天报警）" % (

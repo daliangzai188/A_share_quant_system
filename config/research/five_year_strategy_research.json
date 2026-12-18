@@ -68,40 +68,6 @@
       "rank_columns": ["circ_mv", "ts_code"], "rank_ascending": [true, true]
     },
 
-    {"id": "E_CURRENT_BASELINE", "leg": "E", "selector": "current_e", "eligible_for_optimization": false, "entry_model": "t1_open", "hold": 2},
-    {
-      "id": "E_NEUTRAL_LOWHEAT_CHAIN8_15_T2",
-      "leg": "E", "selector": "generic", "entry_model": "t1_open", "hold": 2,
-      "conditions": {"segment_retreat_state_bucket": ["neutral"], "segment_limit_up_count_bucket": ["lt_5"], "market_chain_count_bucket": ["8_15"], "fd_ratio_bucket": ["0_5pct_1pct"]},
-      "excludes": {"amount_ratio_bucket": ["0_8_1_2"]},
-      "rank_columns": ["circ_mv", "ts_code"], "rank_ascending": [true, true],
-      "post_gate_excludes": {"first_time_detail_bucket": ["1330_1430"]}
-    },
-    {
-      "id": "E_NEUTRAL_LOWHEAT_CHAIN8_15_T3",
-      "leg": "E", "selector": "generic", "entry_model": "t1_open", "hold": 3,
-      "conditions": {"segment_retreat_state_bucket": ["neutral"], "segment_limit_up_count_bucket": ["lt_5"], "market_chain_count_bucket": ["8_15"], "fd_ratio_bucket": ["0_5pct_1pct"]},
-      "excludes": {"amount_ratio_bucket": ["0_8_1_2"]},
-      "rank_columns": ["circ_mv", "ts_code"], "rank_ascending": [true, true],
-      "post_gate_excludes": {"first_time_detail_bucket": ["1330_1430"]}
-    },
-    {
-      "id": "E_NEUTRAL_CHAIN3_8_MIXED_T2",
-      "leg": "E", "selector": "generic", "entry_model": "t1_open", "hold": 2,
-      "conditions": {"segment_retreat_state_bucket": ["neutral"], "market_chain_count_bucket": ["3_8"], "market_emotion_state_bucket": ["mixed"]},
-      "excludes": {"amount_ratio_bucket": ["0_8_1_2"]},
-      "rank_columns": ["amount", "circ_mv", "ts_code"], "rank_ascending": [false, true, true],
-      "post_gate_excludes": {"first_time_detail_bucket": ["1330_1430"]}
-    },
-    {
-      "id": "E_NEUTRAL_CHAIN8_15_TURNOVER_T2",
-      "leg": "E", "selector": "generic", "entry_model": "t1_open", "hold": 2,
-      "conditions": {"segment_retreat_state_bucket": ["neutral"], "market_chain_count_bucket": ["8_15"], "fd_ratio_bucket": ["0_5pct_1pct"]},
-      "excludes": {"amount_ratio_bucket": ["0_8_1_2"]},
-      "rank_columns": ["turnover_rate", "ts_code"], "rank_ascending": [false, true],
-      "post_gate_excludes": {"first_time_detail_bucket": ["1330_1430"]}
-    },
-
     {"id": "C_CURRENT_BASELINE", "leg": "C", "selector": "current_c", "eligible_for_optimization": false, "entry_model": "t1_open", "hold": 3},
     {
       "id": "C_CHAIN15_30_SEG40_80_T3",

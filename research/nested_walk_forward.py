@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-"""四腿嵌套 walk-forward 研究引擎。
+"""A/C 嵌套 walk-forward 研究引擎（E于2026-12-18删除，D于2026-12-15删除）。
 
 选择规则只读取外层测试年之前的交易。外层测试结果永远不参与当年版本选择；
 所有输出均为研究产物，不修改实盘策略或发布状态。
@@ -32,22 +32,15 @@ from src.market_rules import (
 )
 from src.mechanical_compound import mechanical_compound
 from src.paper_candidate_generator import PaperCandidateGenerator
-from src.strategy_e import (
-    build_r1_universe_from_pool,
-    load_e_spec,
-    resolve_exit_offset as resolve_e_exit_offset,
-    select_e_daily_picks,
-)
 from src.strict_asof import assert_selection_columns_strict
 from src.trading_fees import account_return_after_fees
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 
 
-LEGS = ("A", "C", "E")
+LEGS = ("A", "C")
 DAILY_PRIORITY = LEGS
 BASELINE_VARIANT = {
     "A": "A_CURRENT_BASELINE",
-    "E": "E_CURRENT_BASELINE",
     "C": "C_CURRENT_BASELINE",
 }
 EXPECTED_FILL_METHOD = "asof_turnover_space_proxy_v2"
@@ -410,7 +403,7 @@ class NestedWalkForwardResearch:
         if len(ids) != len(set(ids)):
             raise ValueError("五年研究版本ID重复")
         if any(item["leg"] not in LEGS or item["entry_model"] != "t1_open" for item in self.variants):
-            raise ValueError("研究配置只接受 A/C/E 收盘计划与次日开盘入场")
+            raise ValueError("研究配置只接受 A/C 收盘计划与次日开盘入场")
         for leg in LEGS:
             if BASELINE_VARIANT[leg] not in ids:
                 raise ValueError(f"{leg}缺少当前基准版本")
@@ -550,17 +543,6 @@ class NestedWalkForwardResearch:
             picks = self.select_current_a_or_c(pool, "A")
         elif selector == "current_c":
             picks = self.select_current_a_or_c(pool, "C")
-        elif selector == "current_e":
-            spec = load_e_spec(self.root)
-            universe = build_r1_universe_from_pool(
-                self.apply_common_filters(pool), spec, audit_readiness=True
-            )
-            picks = select_e_daily_picks(universe, spec)
-            if not picks.empty:
-                picks = picks.copy()
-                picks["_resolved_hold"] = picks["exit_rule"].map(
-                    lambda value: resolve_e_exit_offset(spec, str(value))
-                )
         else:
             raise ValueError(f"未知selector：{selector}")
         if picks.empty:
@@ -838,7 +820,7 @@ class NestedWalkForwardResearch:
     ) -> pd.DataFrame:
         enabled = set(LEGS) if enabled is None else set(enabled)
         if not enabled.issubset(LEGS) or (not trades.empty and not trades["strategy_leg"].isin(LEGS).all()):
-            raise ValueError("组合研究只接受 A/C/E 候选，旧结果请重新生成")
+            raise ValueError("组合研究只接受 A/C 候选，旧结果请重新生成")
         start = f"{min(self.outer_years)}0101"
         raw_last = max(path.stem for path in (self.root / "data/raw/daily").glob("*.csv"))
         dates = [date for date in self.execution.trade_dates if start <= date <= raw_last]
@@ -923,7 +905,7 @@ class NestedWalkForwardResearch:
             metrics = return_metrics(
                 sample.get("account_return", pd.Series(dtype=float)),
                 bootstrap=True,
-                seed={"A": 20260821, "C": 20260823, "E": 20260822}[leg],  # 原有逐腿抽样种子。
+                seed={"A": 20260821, "C": 20260823}[leg],  # 原有逐腿抽样种子。
             )
             yearly = self.yearly_stability(sample) if not sample.empty else self.yearly_stability(pd.DataFrame(columns=["status", "trade_date", "account_return"]))
             statistical_reasons: list[str] = []

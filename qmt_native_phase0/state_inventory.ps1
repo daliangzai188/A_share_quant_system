@@ -5,7 +5,7 @@ $root = 'C:\A_System'
 $out = Join-Path $env:TEMP 'as_state_inventory'
 Remove-Item -Recurse -Force $out -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Path $out | Out-Null
-$dirs = @('data\state', 'data\processed', 'data\live', 'reports\strategy_e', 'reports\account_risk_shadow',
+$dirs = @('data\state', 'data\processed', 'data\live', 'reports\account_risk_shadow',
           'reports\live_trade', 'reports\equity_curve_stop', 'reports\execution_tracking', 'logs')
 $rows = @()
 foreach ($d in $dirs) {

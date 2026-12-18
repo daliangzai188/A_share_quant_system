@@ -1,5 +1,5 @@
 """卖出状态机：限价与价格笼子、退出批次与保护底线、委托意图（PREPARED→SUBMITTED）、在途覆盖计算、
-A/C/E/M/L 直接卖出（含尾盘待确认登记）。
+A/C/M/L（及退役E等旧仓）直接卖出（含尾盘待确认登记）。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
 """
@@ -332,7 +332,7 @@ def _abc_place_sell_order_direct(
     ts_code: str, name: str, shares: int, order_id: str,
     confirm: str, config: dict, broker_cfg: dict, strategy_leg: str = ""
 ) -> bool:
-    """串行化A/C/E/M/L整段卖出生命周期；RLock允许14:55主任务重入。"""
+    """串行化A/C/M/L（及退役腿旧仓）整段卖出生命周期；RLock允许14:55主任务重入。"""
     resolved_leg = str(strategy_leg or "").upper()
     if not resolved_leg:
         for row in load_positions():
@@ -483,7 +483,7 @@ def _abc_place_sell_order_direct_locked(
     ts_code: str, name: str, shares: int, order_id: str,
     confirm: str, config: dict, broker_cfg: dict, strategy_leg: str = ""
 ) -> bool:
-    """A/C/E/M/L按交易阶段有效限价卖实际余仓，不走旧CSV卖出数量。
+    """A/C/M/L（及退役腿旧仓）按交易阶段有效限价卖实际余仓，不走旧CSV卖出数量。
 
     超过交易所单笔股数上限时先拆成多张委托；成交按所有子单聚合，全成回写
     closed，部成只回写真实剩余股数。返回True仅表示本轮已全部成交。

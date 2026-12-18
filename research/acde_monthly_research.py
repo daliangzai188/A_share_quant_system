@@ -701,7 +701,7 @@ def _anomaly_review(
         "window_effect_ratio": window_ratio,
         "top3_positive_log_gain_share": top3_share,
         "top5_removed_ratio_vs_baseline": top5_ratio,
-        "explanation": "所有变化均来自冻结候选规则、窗口滚动和A>C>E让路账本；命中阈值时仍需用户逐笔审核。",
+        "explanation": "所有变化均来自冻结候选规则、窗口滚动和A>C让路账本；命中阈值时仍需用户逐笔审核。",
     }
 
 

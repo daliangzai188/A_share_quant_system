@@ -4,7 +4,7 @@
 的 ``simulate``）逐项一致；用研究的输入重放能逐位复现研究结果（全期295,345.59倍）：
 
 - 每个行动日先把卖出日已过的持仓按卖出所得入账；当日可用基数=现金+在持仓位成本；
-- ACE：当天A>C>E的第一条计划；方案甲允许时目标82.5%，停手日按 ``ace_halted_weight``
+- ACE：当天A>C的第一条计划；方案甲允许时目标82.5%，停手日按 ``ace_halted_weight``
   （现行20%；“只用ACE”即甲v1为0，停手日不开），且不超过99.5%−M占用；账户里已有ACE仓位
   （含计划成立但买不进、仍按规则占位的）时不开新的；
 - M：账户里没有M时，按候选单排名买第一只开盘买得进的，跳过ACE持有的股票；
@@ -64,7 +64,7 @@ M_IDLE_WEIGHT = M_PCT_WHEN_ACE_IDLE
 M_BESIDE_ACE_WEIGHT = M_PCT_BESIDE_ACE
 TOTAL_WEIGHT_CAP = TOTAL_POSITION_CAP_PCT
 M_SLIPPAGE = 0.001
-ACE_LEGS = ACE_STATIC_LEGS  # 只回放收盘计划的三条腿
+ACE_LEGS = ACE_STATIC_LEGS  # 只回放收盘计划的 A、C 两条腿
 
 
 def _truthy(value: Any) -> bool:
@@ -102,7 +102,7 @@ def _buy_terms(outcome: Any) -> tuple[float, float | None, str]:
 
 
 def ace_plans_by_day(legs: Mapping[str, pd.DataFrame], order: Sequence[str] = ACE_LEGS) -> dict[str, list[dict]]:
-    """影子账各腿计划按行动日归并，同一天按A>C>E排列（与研究回放同序）。"""
+    """影子账各腿计划按行动日归并，同一天按A>C排列（与研究回放同序）。"""
 
     by_day: dict[str, list[dict]] = {}
     for leg in order:
@@ -572,7 +572,7 @@ def _replay_ace_m_l(
             risk = c_risks.get((day, code), "UNKNOWN")
             if risk not in ("NORMAL", "LIMIT"):
                 banned = ticker(code)
-                plans = []  # 排除后不递补 E；L 不另选，M 沿原次序避开同一股票。
+                plans = []  # 排除后 ACE 当天不开仓；L 不另选，M 沿原次序避开同一股票。
                 m_today = [c for c in m_today if ticker(c) != banned]
         ace_today = bool(plans)
         first = plans[0] if ace_today and not holds("ACE") else None

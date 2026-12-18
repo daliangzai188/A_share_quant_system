@@ -4,9 +4,9 @@ from __future__ import annotations
 
 与研究回测（~/A_System_复核/2026-11-11_M大法研究/scripts/m14_verify.py）逐条一致：
 
-ACE（A > C > E，选股与退出不变）
+ACE（A > C，选股与退出不变；E 2026-12-18 用户确认删除：没有预测性，判为过拟合）
 - 方案甲允许开仓：目标仓位 82.5%；
-- 方案甲停手（判定文件有效且明确停手）：目标仓位 20%，照常执行 A > C > E 计划；
+- 方案甲停手（判定文件有效且明确停手）：目标仓位 20%，照常执行 A > C 计划；
 - 判定缺失、过期、版本不符等 fail-closed 情形：不开新仓（与原来相同）；
 - 任何时候 ACE 目标不超过 99.5% − M 当前持仓占比；单票硬顶 = 目标 + 2.5 个百分点（同受 99.5% 约束）。
 
@@ -31,11 +31,14 @@ from datetime import date
 from typing import Any, Callable, Mapping, Sequence
 
 # ── 策略腿（2026-11-15 起唯一出处，其它模块引用这里的名字，不再自己写字母组合）──────────────
-# 固定腿序 A>C>E（AGENTS.md 第二十五节）：实盘组合状态机按它依次尝试开仓，影子账、停手判定和认证回放按它裁决。
-ACE_LEG_PRIORITY = ("A", "C", "E")
+# 固定腿序 A>C（AGENTS.md 第二十五节）：实盘组合状态机按它依次尝试开仓，影子账、停手判定和认证回放按它裁决。
+# 2026-12-18 用户确认删除 E（研究判定没有预测性、过拟合），影子账和停手判定也不再含 E。
+ACE_LEG_PRIORITY = ("A", "C")
 ACE_LEGS = ACE_LEG_PRIORITY                                               # ACE 家族
 ACE_STATIC_LEGS = ACE_LEG_PRIORITY                                        # 收盘后冻结计划的腿
-AC_LEGS = tuple(leg for leg in ACE_STATIC_LEGS if leg != "E")             # 收盘流水线⑥出计划、共用“ABC开仓”动作
+AC_LEGS = ACE_STATIC_LEGS                                                 # 收盘流水线⑥出计划、共用“ABC开仓”动作
+# 已退役的腿：不再开仓、不进新统计；只保留旧持仓、旧委托的核对、恢复和按原计划退出（D 2026-12-15 移除，E 2026-12-18 删除）。
+EXIT_ONLY_LEGS = ("D", "E")
 M_LEG = "M"
 L_LEG = "L"
 CL_LEGS = ("C", L_LEG)
@@ -64,7 +67,8 @@ L_PCT_WHEN_ACE_NORMAL = 0.25          # 未触发 A/L 同日分仓的正常期
 AL_A_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.40
 AL_L_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.60
 CL_HISTORY = 3
-CL_REFERENCE_VERSION = "ace3_al60_l25_pre_clml_v1"
+# 删除 E 会改变历史占资路径，不能沿用含 E 的 C/L 基准交易。
+CL_REFERENCE_VERSION = "ac3_al60_l25_pre_clml_v2"
 CL_HIGH_PCT = TOTAL_POSITION_CAP_PCT * 0.60
 CL_LOW_PCT = TOTAL_POSITION_CAP_PCT * 0.40
 ML_M_TARGET_PCT = TOTAL_POSITION_CAP_PCT * 0.45
@@ -81,7 +85,7 @@ GATE_BLOCKED = "BLOCKED"
 
 
 def first_leg_to_open(openers: Mapping[str, Callable[[], bool]]) -> str | None:
-    """按固定腿序 A>C>E 依次调用各腿的开仓函数（返回是否开仓），返回第一条开成的腿；之后的腿不再调用。
+    """按固定腿序 A>C 依次调用各腿的开仓函数（返回是否开仓），返回第一条开成的腿；之后的腿不再调用。
 
     没有给出开仓函数的腿跳过。
     """
@@ -113,7 +117,7 @@ def is_l_position(position: Mapping[str, Any]) -> bool:
 
 
 def fund_family(leg: Any) -> str:
-    """策略腿所属资金族：M、L 各自一族，其余（A/C/E 及历史腿）都是 ACE。三族资金分开定仓（L 只在新框架下开仓）。"""
+    """策略腿所属资金族：M、L 各自一族，其余（A/C 及退役的 E、D 等历史腿）都是 ACE。三族资金分开定仓（L 只在新框架下开仓）。"""
 
     if is_m_leg(leg):
         return M_LEG
@@ -123,7 +127,7 @@ def fund_family(leg: Any) -> str:
 
 
 def position_in_family(position: Mapping[str, Any], family: str | None) -> bool:
-    """family=None 全部；"ACE" 只看 A/C/E 及历史腿；"M" 只看 M；"L" 只看 L。"""
+    """family=None 全部；"ACE" 只看 A/C 及历史腿（含退役的 E、D）；"M" 只看 M；"L" 只看 L。"""
 
     if family is None:
         return True

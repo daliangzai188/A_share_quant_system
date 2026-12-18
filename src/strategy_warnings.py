@@ -5,12 +5,12 @@
 - 终极（建议停止交易、优化策略）：比历史上最差还差，或现行版本已不满足自己的上线硬门槛，
   或中级警告60个交易日没有处理。只推送和在终端打印，**不自动停止任何程序**，停不停由用户决定。
 
-每条警告写明范围：某个策略（A/C/E腿、M）、全部策略（两个及以上策略同时变差，或ACE选股整体）、
+每条警告写明范围：某个策略（A/C腿、M、L）、全部策略（两个及以上策略同时变差，或ACE选股整体）、
 整体组合（仓位分配与ACE+M的组合方式）。所有判定都用规则回放（不受实盘成交影响）；阈值在
 config/config.json 的 strategy_warnings，由2019-12-02~2026-11-10的回放算出后冻结
 （方法见docs/equity_curve_stop.md第九节第8小节），换版时按新版本重算。
 
-另外只有这里同时拿得到A/C/E计划和M候选，所以“信号断流”（初级，src.review_triggers.signal_drought_triggers）
+另外只有这里同时拿得到A/C计划和M候选，所以“信号断流”（初级，src.review_triggers.signal_drought_triggers）
 也在这里算：不管停不停手，规则连续多少个行动日没有选出一只股票。
 M早期提醒（初级，2026-11-24用户要求，src.review_triggers.m_early_triggers）也在这里算：ACE+M回放里M
 按规则连亏超过上线前最长、或最近10笔连乘低于上线前最差（strategy_warnings.m_early），只推送，不影响交易。
@@ -30,7 +30,6 @@ from typing import Any, Callable, Mapping, Sequence
 import pandas as pd
 
 from src.portfolio_ace_m import (
-    AC_LEGS,
     ACE_STATIC_LEGS,
     FRAMEWORK_ACE_M,
     FRAMEWORK_ACE_M_L,
@@ -54,7 +53,7 @@ TIER_MIDDLE = 2
 TIER_FINAL = 3
 LEGS = ACE_STATIC_LEGS
 FACTOR_HEALTH_LEGS = ACE_STATIC_LEGS  # M的候选一年只有几十只，按因子健康的样本要求一个月都判不了，不算
-SCOPE_NAMES = {"A": "A腿", "C": "C腿", "E": "E腿", "M": "M", "L": "L", "ALL": "全部策略", "COMBO": "整体组合"}
+SCOPE_NAMES = {"A": "A腿", "C": "C腿", "M": "M", "L": "L", "ALL": "全部策略", "COMBO": "整体组合"}
 COMBO_NAMES = {FRAMEWORK_ACE_M: "ACE+M", FRAMEWORK_ACE_M_L: "ACE+M+L"}
 # ACE+M+L 新框架（2026-11-26）的阈值放在 strategy_warnings.ace_m_l，按新框架的生产回放算出后冻结（换版时重算）；
 # 这几项覆盖上一层的同名项。新框架打开而这一段没配置时三级警告报“没算成”，不拿现行框架的阈值凑合。
@@ -62,9 +61,9 @@ FRAMEWORK_OVERRIDE_KEYS = ("middle", "final", "reference", "m_early", "l_early",
                            "relative_days",
                            "replay_start")
 FRAMEWORK_REQUIRED_FIELDS = {
-    "middle": ("E", "M", "L", "combo_drawdown"),
-    "final": ("A", "C", "E", "shadow_drawdown", "combo_drawdown"),
-    "reference": ("middle_E", "middle_M", "middle_L", "relative_history"),
+    "middle": ("M", "L", "combo_drawdown"),
+    "final": ("A", "C", "shadow_drawdown", "combo_drawdown"),
+    "reference": ("middle_M", "middle_L", "relative_history"),
     "m_early": ("window_trades", "max_loss_streak", "worst_window_return"),
     "l_early": ("window_trades", "max_loss_streak", "worst_window_return"),
     "m_solo_early": ("window_trades", "max_loss_streak", "worst_window_return"),
@@ -149,7 +148,7 @@ def _truthy(value: Any) -> bool:
 
 
 def leg_trades(legs: Mapping[str, pd.DataFrame], *, cost: float) -> dict[str, list[tuple[str, float]]]:
-    """A/C/E各腿单独按规则做（每个成立、结果已知的计划都做，不管别的腿占不占用），每笔扣cost。"""
+    """A/C各腿单独按规则做（每个成立、结果已知的计划都做，不管别的腿占不占用），每笔扣cost。"""
 
     result: dict[str, list[tuple[str, float]]] = {}
     for leg in LEGS:
@@ -374,7 +373,7 @@ def compute_metrics(
 
 def signal_activity(legs: Mapping[str, pd.DataFrame], m_candidates: Mapping[str, Sequence[str]],
                     days: Sequence[str], l_picks: Mapping[str, Sequence[str]] | None = None) -> dict[str, Any]:
-    """A/C/E计划与M候选（新框架再加L首选）最近一次出现的行动日，和最近一次之后又过了几个行动日（不管停不停手）。"""
+    """A/C计划与M候选（新框架再加L首选）最近一次出现的行动日，和最近一次之后又过了几个行动日（不管停不停手）。"""
 
     days = [str(d) for d in days]
     last: dict[str, str] = {}
@@ -417,8 +416,8 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
         item = metrics["factor_health"].get(leg) or {"months_below": 0}
         if item["months_below"] >= settings.factor_health_months:
             middle_scopes.append(leg)
-            # A、C沿用warn2:leg:A/C（已登记复核用的就是这个键）；E另有收益中级线warn2:leg:E，因子健康单独一个键
-            key = "warn2:leg:%s" % leg if leg in AC_LEGS else "warn2:leg:%s:health" % leg
+            # A、C沿用warn2:leg:A/C（已登记复核用的就是这个键）
+            key = "warn2:leg:%s" % leg
             triggers.append(_trigger(TIER_MIDDLE, leg, key,
                 "%s腿选股条件的优势已连续%d个月低于冻结线（中级线：连续%d个月；临时复核是2个月）" % (
                     leg, item["months_below"], settings.factor_health_months)))
@@ -455,7 +454,7 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
     if (shadow["value"] is not None and "shadow_drawdown" in final
             and below_historical_line(shadow["value"], final["shadow_drawdown"])):
         triggers.append(_trigger(TIER_FINAL, "ALL", "warn3:all:shadow",
-            "ACE影子账（A/C/E选股、从不停手）自%s回撤%s，超过历史最深%s" % (
+            "ACE影子账（A/C选股、从不停手）自%s回撤%s，超过历史最深%s" % (
                 shadow["peak"], _pct(shadow["value"]), _pct(final["shadow_drawdown"]))))
     combo = metrics["combo_drawdown"]
     if combo["value"] is not None:

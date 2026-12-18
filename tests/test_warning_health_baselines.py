@@ -23,13 +23,13 @@ def test_shadow_lines_use_oos_endpoints_and_completed_stops():
     settings = load_weekly_report_settings(CONFIG)
     stats = _shadow_stats(nav, flags.to_dict(), settings)
     assert stats["windows"] == 793
-    assert stats["shadow_3m_fail"] == pytest.approx(-0.2438428618214057)
-    assert stats["shadow_6m_fail"] == pytest.approx(-0.2422892502403094)
-    assert stats["stop_episodes"] == 9
-    assert stats["worst_stop"]["end"] == "20221206"
-    assert stats["worst_stop_missed_gain"] == pytest.approx(0.2307028002715692)
-    assert stats["peak_stop"]["as_of"] == "20221202"
-    assert stats["peak_stop"]["gain"] == pytest.approx(0.36185130631187534)
+    assert stats["shadow_3m_fail"] == pytest.approx(-0.24997862235977764)
+    assert stats["shadow_6m_fail"] == pytest.approx(-0.21508495157726917)
+    assert stats["stop_episodes"] == 11
+    assert stats["worst_stop"]["end"] == "20221201"
+    assert stats["worst_stop_missed_gain"] == pytest.approx(0.27850720607130963)
+    assert stats["peak_stop"]["as_of"] == "20221129"
+    assert stats["peak_stop"]["gain"] == pytest.approx(0.27850720607130963)
     # 未结束的最后一段即使涨幅更大也不能顶替历史完整段。
     nav.iloc[-1] *= 10
     assert _shadow_stats(nav, flags.to_dict(), settings)["peak_stop"] == stats["peak_stop"]
@@ -80,11 +80,11 @@ def test_missing_adjustment_cannot_silently_use_one(tmp_path):
 
 
 def test_slippage_half_point_with_frozen_plans_and_three_trade_confirmation():
-    legs = {leg: pd.read_csv(GOLDEN / f"plans_{leg}.csv", dtype=str, keep_default_na=False) for leg in "ACE"}
+    legs = {leg: pd.read_csv(GOLDEN / f"plans_{leg}.csv", dtype=str, keep_default_na=False) for leg in "AC"}
     flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str}).set_index("date").allowed
     result = _ace_slippage(CONFIG, legs, flags.to_dict(), flags.index)
-    assert (result["trades"], result["oos_trades"], result["oos_days"]) == (277, 106, 955)
-    assert result["base_monthly"] == pytest.approx(.0385619467166427)
-    assert result["limit_pct"] == 1.2
-    assert result["limit_monthly"] == pytest.approx(.01860841393041901)
+    assert (result["trades"], result["oos_trades"], result["oos_days"]) == (249, 103, 955)
+    assert result["base_monthly"] == pytest.approx(.032759064272829264)
+    assert result["limit_pct"] == 1.0
+    assert result["limit_monthly"] == pytest.approx(.017312064161162377)
     assert result["bracket"][0][1] > result["half_monthly"] > result["bracket"][1][1]

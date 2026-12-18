@@ -41,7 +41,7 @@ def with_c(notice, tmp_path, monkeypatch):
         "logger": Mock(return_value=notice.log), "next_n_trade_days": lambda *_: date(2026, 11, 18),
         "today_beijing": lambda: notice.now.date(), "_equity_curve_stop_block_reason": lambda *_: "",
         "_ordinary_open_plan_expired": lambda *_: False, "_new_buy_execution_gate": lambda: (True, ""),
-        "_load_e_signal_for_signal_date": lambda *_: None, "_LIVE_SIZING_CACHE": {}, "_last_final_plan": None,
+        "_LIVE_SIZING_CACHE": {}, "_last_final_plan": None,
     }.items():
         monkeypatch.setattr(reports, key, value)
     return notice
@@ -54,7 +54,7 @@ def test_unavailable_or_blocked_only_reports_candidate(with_c, level, expected):
         env.issue(level)
     plan = reports._log_decision_chain_summary("20261117")
     assert plan["final_buy"] is None and plan["live_sizing"] is None
-    assert expected in str(env.log.info.call_args) and "E不递补" in str(env.log.info.call_args)
+    assert expected in str(env.log.info.call_args) and "E不递补" not in str(env.log.info.call_args)
     reports._log_final_decision_summary("20261117", "20261118", pd.DataFrame([env.row]))
     assert expected in str(env.log.info.call_args) and "准备下单时间" not in str(env.log.info.call_args)
     title, body, _ = reports._render_open_plan_notice(plan, "收盘")

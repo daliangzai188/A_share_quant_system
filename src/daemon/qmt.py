@@ -1241,7 +1241,7 @@ def _strategy_only_market_value(
     识别规则:QMT持仓代码能匹配本地策略持仓(open/sell_pending)=策略仓;
     其余(申购中签/人工/理财)=外部持仓,不计入仓位口径,防止其市值挤占
     total_position_cap 的策略额度。本地持仓文件只由策略成交写入(record_buy),
-    因此"在本地"是策略身份的唯一判据，覆盖 A/C/E/M/L，并保留历史持仓的身份识别。
+    因此"在本地"是策略身份的唯一判据，覆盖 A/C/M/L，并保留历史持仓（含退役的E、D）的身份识别。
 
     exclude_due_today/as_of_date 仅为兼容旧调用签名保留，现已不再排除到期仓。
     新口径要求旧策略仓实际清空前禁止新开仓，因此今日到期、逾期、sell_pending
@@ -2091,7 +2091,7 @@ def _account_broker_online(account: Any) -> bool:
 
 
 def _recovered_buy_exit_n_days(intent: dict[str, Any]) -> int:
-    """恢复冻结退出周期；旧E竞价意图必须有原POV证据，不能套用两天默认值。"""
+    """恢复冻结退出周期；旧E竞价意图（E 2026-12-18删除，只剩历史意图）必须有原POV证据，不能套用两天默认值。"""
     metadata = dict(intent.get("metadata") or {})
     raw = metadata.get("exit_n_days")
     if raw is None and not intent.get("planned_exit_date") and str(intent.get("strategy_leg", "")).upper() == "E":

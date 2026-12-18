@@ -197,6 +197,7 @@ def test_valid_empty_short_tied_and_unequal_history(c, l, expected):
     lambda p, r: p.update(signal_date=OPEN),
     lambda p, r: p.update(planned_buy_date=SIGNAL),
     lambda p, r: r.update(version="old"),
+    lambda p, r: r.update(version="ace3_al60_l25_pre_clml_v1"),  # 旧版含 E 的基准
     lambda p, r: r.update(signal_date=DAYS[4]),
     lambda p, r: r.update(planned_buy_date=NEXT),
     lambda p, r: r.update(C_count=True),

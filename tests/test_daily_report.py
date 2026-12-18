@@ -9,7 +9,7 @@ from src.review_triggers import FINAL_STANDARD, ReviewTrigger
 ACTION = "请在Claude发送：甲·临时复核"
 
 
-def first(key="signal_drought", detail="A/C/E和M已连续23个行动日没有选出一只股票（最近一次20261009，历史最长22天）"):
+def first(key="signal_drought", detail="A/C和M已连续23个行动日没有选出一只股票（最近一次20261009，历史最长22天）"):
     return ReviewTrigger(key, "数据", detail)
 
 
@@ -77,23 +77,22 @@ class ValueLineTests(unittest.TestCase):
             "live_loss": {"months": 0, "need": 3},
             "coverage": {"pool_rows": 84, "limit_up_count": 93.0, "min_ratio": 0.3},
             "signals": {"gap": 0, "line": 22, "last_any": "20261110",
-                        "last": {"A": "20261110", "C": "20261009", "E": "20261102", "M": "20261028"}},
+                        "last": {"A": "20261110", "C": "20261009", "M": "20261028"}},
             "health": {"A": {"value": 0.000521, "line": 0.00539, "months_below": 4},
-                       "C": {"value": 0.01666, "line": -0.00474, "months_below": 0},
-                       "E": {"value": 0.01285, "line": -0.00712, "months_below": 0}},
-            "warnings": {"legs": {"A": {"value": 1.385}, "C": {"value": 3.519}, "E": {"value": None}, "M": {"value": 1.815}},
+                       "C": {"value": 0.01666, "line": -0.00474, "months_below": 0}},
+            "warnings": {"legs": {"A": {"value": 1.385}, "C": {"value": 3.519}, "M": {"value": 1.815}},
                          "combo_drawdown": {"value": -0.227}, "combo_relative": {"value": 0.209}},
             "thresholds": {"combo_middle": -0.315, "combo_final": -0.5},
             "shadow": {"r3": -0.337, "r6": -0.12, "fail_3m": -0.241, "fail_6m": -0.194},
             "stall": {"streak": 1, "need_months": 3},
         })
         self.assertEqual(lines, [
-            "实盘：逐笔对账一致；M滑点：还没有已平仓的；A/C/E滑点：已平仓4笔，平均双边+0.35%（满10笔判断，线1.2%）；"
+            "实盘：逐笔对账一致；M滑点：还没有已平仓的；A/C滑点：已平仓4笔，平均双边+0.35%（满10笔判断，线1.2%）；"
             "账户连续亏损0个月（3个月报警）",
-            "数据：研究池覆盖率90%（84/93只，低于30%报警）；最近一次选出股票11-10（A 11-10、C 10-09、E 11-02、M 10-28），"
+            "数据：研究池覆盖率90%（84/93只，低于30%报警）；最近一次选出股票11-10（A 11-10、C 10-09、M 10-28），"
             "之后0个行动日没有新的（超过22天报警）",
-            "因子健康：A +0.05%（线+0.54%，连续4个月在线下）；C +1.67%（线-0.47%）；E +1.29%（线-0.71%）",
-            "各腿近12个月（按规则）：A +138.5%、C +351.9%、E 不足10笔、M +181.5%",
+            "因子健康：A +0.05%（线+0.54%，连续4个月在线下）；C +1.67%（线-0.47%）",
+            "各腿近12个月（按规则）：A +138.5%、C +351.9%、M +181.5%",
             "组合（按规则）：ACE+M回撤-22.7%（中级-31.5%、终极-50.0%）；近12个月比只用ACE+20.9%",
             "ACE影子账：近3个月-33.7%（线-24.1%）、近6个月-12.0%（线-19.4%）；正常行情连续不赚钱1/3个月",
         ])

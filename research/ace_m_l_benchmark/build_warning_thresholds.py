@@ -10,12 +10,13 @@
 新框架默认使用 20261110_ace_m_l 内配套的 L 历史首选和名称变更记录。
 
 计算内容（全部用生产函数，不另写一套规则）：
-- A/C/E 各腿单独按规则（每笔扣 0.2%）最近 12 个月收益：以每一笔为终点逐个算，取最差（终极线）和 5% 分位（E 的中级线）；
+- A/C 各腿单独按规则（每笔扣 0.2%）最近 12 个月收益：以每一笔为终点逐个算，取最差（终极线）和 5% 分位（参考）；
+  E 于 2026-12-18 删除，不再有 E 的中级、终极线；
 - M、L：组合回放里按规则最近 12 个月收益的最低值（M 中级线固定为 0，L 中级线取第 5 百分位）；
 - 早期提醒：M、L 按规则最长连亏笔数、最近 10 笔逐笔连乘的最差值；
 - M 单独按规则（2026-12-10 加）：不管 ACE、L 占不占用、按 M 自己的规则单独走（src.strategy_warnings.m_solo_trades），
   同样取最长连亏笔数和最近 10 笔逐笔连乘的最差值（strategy_warnings.ace_m_l.m_solo_early）；
-- 组合（按成本记账）历史最深回撤（中级线）；影子账（A/C/E，不停手）历史最深回撤（终极线）；
+- 组合（按成本记账）历史最深回撤（中级线）；影子账（A/C，不停手）历史最深回撤（终极线）；
 - 组合最近 12 个月比只用 ACE 落后的最长连续交易日数（参考）；信号断流：2020-04-21 以后最长连续没有任何信号的行动日数；
 - 新框架另核对：生产算出的方案甲停手日与研究回放输入（--research-inputs，可选）逐日对照。
 
@@ -169,13 +170,13 @@ def check_baselines(config, result):
             "factor_health_months": 4, "escalate_open_days": 60,
             "ace_m_l": {
                 "signal_gap_days": result["longest_signal_gap"], "relative_days": 43,
-                "middle": {"M": 0.0, "E": result["leg_E"]["p05_12m"], "L": result["family_L"]["p05_12m"],
+                "middle": {"M": 0.0, "L": result["family_L"]["p05_12m"],
                            "combo_drawdown": result["combo_drawdown"]["value"]},
-                "final": {**{leg: result["leg_" + leg]["worst_12m"][1] for leg in "ACE"},
+                "final": {**{leg: result["leg_" + leg]["worst_12m"][1] for leg in "AC"},
                           "shadow_drawdown": result["shadow_drawdown"]["value"], "combo_drawdown": -0.50},
             },
         },
-        "factor_health": {"enabled": True, "lines": {leg: health["factor_health"][leg]["line"] for leg in "ACE"},
+        "factor_health": {"enabled": True, "lines": {leg: health["factor_health"][leg]["line"] for leg in "AC"},
                           "window_months": 12, "min_periods": 10, "min_samples": 60, "min_month_samples": 3,
                           "consecutive_months": 2},
         "equity_curve_stop": {"weekly_report": {
@@ -280,12 +281,10 @@ def compute(args, root: Path, tmp: Path) -> dict:
     warning = load_warning_settings(config)
     raw = root / "data" / "raw"
     ds = args.data / "dataset"
-    # 对账模拟跨越新旧框架，切换日前要有旧 E 参照。基准复算仍只读主影子账。
     with_alignment = args.framework == "ace_m_l" and args.smoke
     shadow = prod.build_shadow_replay(project_root=root, feature_path=ds / "strict_feature_pool.csv",
                                       sentiment_path=ds / "market_sentiment.csv", calendar_path=raw / "trade_calendar.csv",
-                                      start=settings.history_start, end=args.end, work_dir=tmp / "work",
-                                      include_legacy_alignment=with_alignment)
+                                      start=settings.history_start, end=args.end, work_dir=tmp / "work")
     nav = shadow["nav"]
     gate = dict(ma_window=settings.ma_window, lag=settings.lag_trading_days)
     if args.framework == "ace_m_l":
@@ -325,7 +324,7 @@ def compute(args, root: Path, tmp: Path) -> dict:
     out = {"framework": args.framework, "window": [days[0], days[-1]], "m_reference_error_days": len(errors),
            "combo_multiple": float(live.iloc[-1] / live.iloc[0]), "ace_only_multiple": float(ace_only.iloc[-1] / ace_only.iloc[0]),
            "trades": {fam: int((trades["family"] == fam).sum()) for fam in sorted(set(trades["family"]))}}
-    for leg in ("A", "C", "E"):
+    for leg in ("A", "C"):
         rows = [(d, r) for d, r in legs[leg] if warning.replay_start <= d <= args.end]
         series = trailing_series(rows, **window)
         worst = min(series, key=lambda x: x[1]) if series else None
@@ -349,7 +348,7 @@ def compute(args, root: Path, tmp: Path) -> dict:
     out["combo_drawdown"] = deepest_drawdown(live)
     out["shadow_drawdown"] = deepest_drawdown(nav[[str(d) >= warning.replay_start for d in nav.index]])
     out["longest_behind_ace_only"] = longest_behind(live, ace_only, warning.relative_window)
-    leg_days = {leg: {str(d) for d in shadow["legs"][leg]["action_date"]} for leg in ("A", "C", "E")
+    leg_days = {leg: {str(d) for d in shadow["legs"][leg]["action_date"]} for leg in ("A", "C")
                 if shadow["legs"].get(leg) is not None and not shadow["legs"][leg].empty}
     out["longest_signal_gap"] = longest_gap(days, lambda d: any(d in s for s in leg_days.values())
                                             or bool(candidates.get(d)) or bool((l_picks or {}).get(d)))

@@ -2,7 +2,7 @@
 
 同一份定义供研究、认证和实盘三处调用，禁止在别处另写一份判定逻辑。
 
-1. 影子账：正式A/C/E规则（从不停手）在严格as-of研究池上做A>C>E
+1. 影子账：正式A/C规则（从不停手；E 2026-12-18 删除）在严格as-of研究池上做A>C
    单账户回放，按action_date记录账户净值。逐笔收益记在开仓日，与认证回放
    完全同源（``replay_action_date_cash_portfolio``）。
 2. 行动日序列第i天，取第 ``i - lag`` 天的影子净值 v，与截至该天（含）的
@@ -281,7 +281,7 @@ def decision_for_next_action_date(
             f"影子净值{dates[lagged]}={lag_nav:.4f}，不低于其{ma_window}日均线{lag_ma:.4f}，正常开仓"
             if allowed
             else f"影子净值{dates[lagged]}={lag_nav:.4f}，低于其{ma_window}日均线{lag_ma:.4f}，"
-            "方案甲停手：A/C/E今日都不开新仓"
+            "方案甲停手：A/C今日都不开新仓"
         ),
     )
     return payload
@@ -329,7 +329,7 @@ def build_shadow_nav(
     end: str,
     work_dir: Path,
 ) -> pd.Series:
-    """在给定严格as-of研究池上计算影子净值（正式A/C/E、不停手）。"""
+    """在给定严格as-of研究池上计算影子净值（正式A/C、不停手）。"""
 
     return build_shadow_replay(
         project_root=project_root,
@@ -348,7 +348,7 @@ def gated_replay(
 ) -> pd.DataFrame:
     """按停手判定剔除停手日计划后重放，即实盘账户按正式规则应有的逐笔开平仓。
 
-    ungated_from：ACE+M生效的第一个行动日。从这天起停手日A/C/E仍按小仓照常开仓
+    ungated_from：ACE+M生效的第一个行动日。从这天起停手日A/C仍按小仓照常开仓
     （只是仓位变小，哪天开哪一笔不变），所以这天及之后的计划不再剔除；
     留空则全程剔除停手日计划（ACE+M之前的口径）。
     allowed_dates_override：仅供实盘历史分段对账传入各版本独立计算的允许日；默认仍使用本影子净值。
@@ -369,21 +369,6 @@ def gated_replay(
     )
 
 
-def _apply_framework_to_baselines(baselines: dict[str, Any], project_root: Path) -> dict[str, Any]:
-    """新框架（portfolio_framework=ace_m_l）下影子账的 E 加修复环境过滤，与实盘 E 同一份定义；现行框架原样返回。"""
-
-    import dataclasses
-
-    from src.strategy_e import e_repair_filter_enabled, e_repair_filter_spec
-
-    if not e_repair_filter_enabled(project_root) or "E" not in baselines:
-        return baselines
-    e = baselines["E"]
-    payload = dict(e.payload)
-    payload["rolling_research_style_filter_any"] = e_repair_filter_spec()
-    return {**baselines, "E": dataclasses.replace(e, payload=payload)}
-
-
 def build_shadow_replay(
     *,
     project_root: Path,
@@ -393,9 +378,8 @@ def build_shadow_replay(
     start: str,
     end: str,
     work_dir: Path,
-    include_legacy_alignment: bool = False,
 ) -> dict[str, Any]:
-    """影子账完整回放；可选复用数据另建旧E影子账，仅供上线前实盘对账，不改主回放。"""
+    """影子账完整回放（正式A/C规则，从不停手；E 2026-12-18 删除）。"""
 
     from src.acde_plan import (
         build_variant_plan,
@@ -430,8 +414,6 @@ def build_shadow_replay(
         minimum_limit_up_count=int(monthly["market_controller"]["minimum_limit_up_count"]),
     )
     baselines, _candidates = variant_sets()
-    legacy_baselines = baselines
-    baselines = _apply_framework_to_baselines(baselines, project_root)
     cache = StaticOutcomeCache()
     legs = {
         leg: build_variant_plan(
@@ -461,22 +443,6 @@ def build_shadow_replay(
         "execution": execution,
         "detail": detail,
     }
-    if include_legacy_alignment and baselines is not legacy_baselines:
-        # 同一严格研究池、A/C计划和结果缓存只读复用，仅重建未加新过滤的旧E计划。
-        legacy_legs = dict(legs)
-        legacy_legs["E"] = build_variant_plan(
-            legacy_baselines["E"], signal_pool=context["signal_pool"],
-            cutoff=str(end), outcome_cache=cache,
-        )
-        legacy_detail = replay_action_date_cash_portfolio(
-            legacy_legs, action_dates=context["action_dates"], priority=FIXED_PRIORITY, **execution,
-        )
-        result["legacy_alignment_shadow"] = {
-            "nav": shadow_nav_from_detail(legacy_detail, context["action_dates"],
-                                          initial_cash=float(execution["initial_cash"])),
-            "legs": legacy_legs, "action_dates": list(context["action_dates"]),
-            "execution": execution, "detail": legacy_detail,
-        }
     return result
 
 

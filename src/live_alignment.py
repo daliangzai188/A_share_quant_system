@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import datetime as dt
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -14,12 +13,12 @@ import pandas as pd
 
 from src.equity_curve_stop import allowed_flags, gated_replay
 from src.portfolio_ace_m import ACE_LEG_PRIORITY
-from src.review_triggers import ReviewTrigger, alignment_triggers, check_failure_trigger
+from src.review_triggers import ReviewTrigger, alignment_triggers, check_failure_trigger, retired_leg_held_dates
 from src.strategy_m_reference import MReference
 
 
 def plan_codes_by_date(legs: Mapping[str, pd.DataFrame], start: str, end: str) -> dict[str, set[str]]:
-    """每个行动日A/C/E各腿计划过的全部股票（不管最后选了哪条腿、成没成交）。"""
+    """每个行动日A/C各腿计划过的全部股票（不管最后选了哪条腿、成没成交）。"""
 
     result: dict[str, set[str]] = {}
     for frame in legs.values():
@@ -32,62 +31,49 @@ def plan_codes_by_date(legs: Mapping[str, pd.DataFrame], start: str, end: str) -
     return result
 
 
-def _alignment_inputs(shadow: Mapping[str, Any], *, transition: str, ma_window: int, lag: int):
-    """仅对账按生效日拼计划和停手，保持跨切换日资金占用连续；不改正式新影子净值。"""
+def _alignment_inputs(shadow: Mapping[str, Any], *, ma_window: int, lag: int):
+    """停手日按正式影子净值（A/C）计算；E 2026-12-18 删除后不再拼旧 E 计划和旧停手参照。"""
 
     nav = shadow["nav"]
     flags = allowed_flags(nav.to_numpy(), ma_window=ma_window, lag=lag)
     stops = {str(day) for day, allowed in zip(nav.index, flags) if not allowed}
-    if not transition:
-        return shadow, stops, None
-    try:
-        if dt.datetime.strptime(transition, "%Y%m%d").strftime("%Y%m%d") != transition:
-            raise ValueError("日期必须为YYYYMMDD")
-    except ValueError as exc:
-        raise ValueError("ACE+M+L对账生效日无效：%s" % transition) from exc
-    dates = [str(day) for day in shadow["action_dates"]]
-    if not any(day < transition for day in dates):
-        return shadow, stops, None
-    legacy = shadow.get("legacy_alignment_shadow")
-    if legacy is None:
-        raise ValueError("历史对账缺少旧E计划和停手参照，请用include_legacy_alignment=True构建影子账")
-    old_dates = [str(day) for day in legacy["action_dates"]]
-    if (dates != sorted(set(dates)) or dates != old_dates or list(nav.index.astype(str)) != dates
-            or list(legacy["nav"].index.astype(str)) != dates):
-        raise ValueError("历史对账新旧影子账日期轴不一致，拒绝混用")
-    if set(shadow["legs"]) != set(legacy["legs"]) or "E" not in legacy["legs"]:
-        raise ValueError("历史对账新旧策略腿不完整，拒绝混用")
-    if dict(shadow["execution"]) != dict(legacy["execution"]):
-        raise ValueError("历史对账新旧执行参数不一致，拒绝混用")
-    old_flags = allowed_flags(legacy["nav"].to_numpy(), ma_window=ma_window, lag=lag)
-    allowed = {day for day, old_ok, new_ok in zip(dates, old_flags, flags)
-               if (old_ok if day < transition else new_ok)}
+    return shadow, stops
+
+
+def alignment_window_start(start: str, ac_start: str = "", ace_m_l_start: str = "") -> str:
+    """逐笔对账的起始行动日。
+
+    E 2026-12-18 删除（配置 review_triggers.ac_start_date=删除后第一个行动日）：回放里不再有 E，
+    此前实盘的 E 成交和占资对不上，所以对账从删除生效日起；起始日也不得早于 ACE+M+L 生效日
+    （新框架之前的 M 排序和停手口径已不再保留）。
+    """
+
+    effective = max(str(start or ""), str(ac_start or ""))
+    transition = str(ace_m_l_start or "")
+    if transition and effective < transition:
+        raise ValueError("逐笔对账起始日%s早于ACE+M+L生效日%s：删除E后不再保留旧口径，请把ac_start_date设为删除E生效日"
+                         % (effective, transition))
+    return effective
+
+
+def _without_plans_on(shadow: Mapping[str, Any], days: set[str]) -> Mapping[str, Any]:
+    """去掉这些行动日的A/C计划：实盘开盘时还拿着已删除腿（E、D）旧仓，这些天ACE不开新仓。"""
+
+    if not days:
+        return shadow
     legs = {}
-    for leg in dict.fromkeys([*legacy["legs"], *shadow["legs"]]):
-        pieces = []
-        for source, before in ((legacy, True), (shadow, False)):
-            frame = source["legs"].get(leg)
-            if frame is not None and not frame.empty:
-                if "action_date" not in frame.columns:
-                    raise ValueError("历史对账%s计划缺少行动日" % leg)
-                mask = frame["action_date"].astype(str).lt(transition)
-                pieces.append(frame.loc[mask if before else ~mask])
-        legs[leg] = pd.concat(pieces, ignore_index=True) if pieces else pd.DataFrame()
-    return {**shadow, "legs": legs}, set(dates) - allowed, allowed
+    for leg, frame in shadow["legs"].items():
+        if frame is not None and not frame.empty and "action_date" in frame.columns:
+            frame = frame.loc[~frame["action_date"].astype(str).isin(days)].copy()
+        legs[leg] = frame
+    return {**shadow, "legs": legs}
 
 
-def _m_reference(raw_dir: Path | str | None, *, enabled: bool, sort_by: str, transition: str):
+def _m_reference(raw_dir: Path | str | None, *, enabled: bool, sort_by: str):
+    # 对账起点不早于ACE+M+L生效日（见 alignment_window_start），不再需要生效日前的成交额排序参照。
     if not enabled or raw_dir is None:
         return None
-    current = MReference(raw_dir, sort_by=sort_by)
-    if not transition or sort_by == "amount":
-        return current
-    legacy = MReference(raw_dir, sort_by="amount")
-
-    def by_action_date(day):
-        return (legacy if str(day) < transition else current)(day)
-
-    return by_action_date
+    return MReference(raw_dir, sort_by=sort_by)
 
 
 def _c_archive_inputs(shadow, project_root):
@@ -142,6 +128,7 @@ def run_alignment(
     m_sort_by: str = "amount",
     ace_m_l_start: str = "",
     project_root: Path | str | None = None,
+    ac_start: str = "",
 ) -> list[ReviewTrigger]:
     """把实盘真实买入与正式规则逐笔对照，返回对不上的每一条。
 
@@ -150,20 +137,21 @@ def run_alignment(
     留空则全程按ACE+M之前的口径；raw_dir：原始数据目录，用来重算M候选单。
     ace_m_l_start：ACE+M+L生效的第一个行动日（配置 review_triggers.ace_m_l_start_date，2026-11-26），
     留空不做L的检查。project_root 用于读取 L 历史首选和 reports/c_risk 下逐日实盘凭据。
-    有旧日期时shadow须附带legacy_alignment_shadow；旧M排序/旧E计划与停手只用于生效日前的实盘对账。
+    ac_start：删除 E 后第一个行动日（配置 review_triggers.ac_start_date，见 ``alignment_window_start``），
+    对账从 start 与它较晚的一天开始。实盘开盘时还拿着E、D旧仓的日子，回放里的A/C计划一并去掉
+    （``_without_plans_on``），和实盘“ACE旧仓清空前不开新仓”一致。
     """
 
     rule_start = str(ace_m_start or "")
     transition = str(ace_m_l_start or "")
-    aligned_shadow, stops, allowed = _alignment_inputs(
-        shadow, transition=transition, ma_window=ma_window, lag=lag,
-    )
-    replay_options = {"allowed_dates_override": allowed} if allowed is not None else {}
-    replay_shadow, risk_options, failed = _c_archive_inputs(aligned_shadow, project_root)
-    replay = gated_replay(replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start, **replay_options)
-    if (risk_options.get("excluded_c_dates") and "position_opened" not in replay
+    start = alignment_window_start(start, ac_start, transition)
+    aligned_shadow, stops = _alignment_inputs(shadow, ma_window=ma_window, lag=lag)
+    retired_days = retired_leg_held_dates(live, aligned_shadow["action_dates"])
+    replay_shadow, risk_options, failed = _c_archive_inputs(_without_plans_on(aligned_shadow, retired_days), project_root)
+    replay = gated_replay(replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start)
+    if ((risk_options.get("excluded_c_dates") or retired_days) and "position_opened" not in replay
             and replay["status"].isin(["NO_PLAN", "SKIP_OCCUPIED"]).all()):
-        # 全窗口仅有的计划被排除时，现金账不会生成 position_opened 列。
+        # 全窗口仅有的计划被排除时（C受阻，或退役腿旧仓占着），现金账不会生成 position_opened 列。
         replay = replay.assign(position_opened=False)
     return failed + alignment_triggers(
         replay,
@@ -172,7 +160,7 @@ def run_alignment(
         start=str(start),
         end=str(end),
         ace_m_start=rule_start,
-        m_reference=_m_reference(raw_dir, enabled=bool(rule_start), sort_by=m_sort_by, transition=transition),
+        m_reference=_m_reference(raw_dir, enabled=bool(rule_start), sort_by=m_sort_by),
         ace_plan_codes=plan_codes_by_date(aligned_shadow["legs"], rule_start, str(end)) if rule_start else None,
         ace_m_l_start=transition,
         l_reference=_l_reference(ace_m_l_start, project_root, raw_dir),

@@ -82,8 +82,8 @@ def test_stale_skip_open_retry_is_opt_in_and_never_bypasses_the_freshness_rule()
     item: dict = {}
     with patch_daemon("now_beijing", return_value=at(9, 30, 10)), \
          patch_daemon("today_beijing", return_value=DAY), patch_daemon("_notify", return_value=True) as notify:
-        # 不开open_retry的路径（E延迟开仓）照旧：推送、计跳过
-        plain = qmt.buy_quote_stale_skip("E延迟开仓", "301210.SZ", "金杨精密", snapshot, "下一分钟重查", {})
+        # 不开open_retry时（默认值；现在生产调用都开了）照旧：推送、计跳过
+        plain = qmt.buy_quote_stale_skip("ACE开盘补仓", "300518.SZ", "新迅达", snapshot, "下一分钟重查", {})
         assert plain is not None and not plain.retry_soon and notify.call_count == 1
         notify.reset_mock()
         block = qmt.buy_quote_stale_skip("L开盘补仓", "688651.SH", "盛邦安全", snapshot, "下一片接着补", item,

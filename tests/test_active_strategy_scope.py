@@ -7,21 +7,27 @@ import pytest
 
 from src.broker_adapter import OrderRequest
 from src.broker_execution_service import IntentBrokerExecutionService
-from src.portfolio_ace_m import ACE_LEG_PRIORITY, ALL_LEGS
+from src.portfolio_ace_m import ACE_LEG_PRIORITY, ALL_LEGS, EXIT_ONLY_LEGS
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_production_and_replay_use_the_same_active_legs():
     cfg = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
-    assert ACE_LEG_PRIORITY == ("A", "C", "E")
-    assert ALL_LEGS == ("A", "C", "E", "M", "L")
+    assert ACE_LEG_PRIORITY == ("A", "C")
+    assert ALL_LEGS == ("A", "C", "M", "L")
+    assert set(EXIT_ONLY_LEGS) == {"D", "E"}
     assert tuple(cfg["portfolio_certification"]["strategy_priority_order"]) == ACE_LEG_PRIORITY
     assert tuple(cfg["live_performance_report"]["active_legs"]) == ALL_LEGS
     assert "strategy_d" not in cfg
     assert not any(k.startswith("d_relay_") for k in cfg["live_trade"])
     assert not (ROOT / "scripts/monitor_strategy_d_intraday.py").exists()
     assert not list((ROOT / "src").glob("strategy_d*.py"))
+    # E 2026-12-18 删除：规则、信号脚本、迁移工具都不再保留，只留旧持仓旧委托的识别与退出。
+    assert "strategy_e" not in cfg
+    assert not (ROOT / "src/strategy_e.py").exists() and not (ROOT / "src/e_signal_inputs.py").exists()
+    assert not (ROOT / "scripts/run_strategy_e_signal.py").exists()
+    assert "E" in cfg["live_trade"]["exit_pov_strategy_legs"]
 
 
 def _intent(leg, side, remark="", name="A_SYSTEM", source="test-1"):

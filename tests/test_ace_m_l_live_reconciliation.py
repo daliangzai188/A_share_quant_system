@@ -274,19 +274,26 @@ def test_replay_l_retains_capital_until_after_exit_date():
     assert list(zip(trades["action_date"], trades["ts_code"])) == [(START, L_CODE)]
 
 
-def _shadow(dates, *, nav=None, e_plans=None):
+def _shadow(dates, *, nav=None, a_plans=None):
     return {"nav": pd.Series(nav if nav is not None else [100_000.0] * len(dates), index=dates),
             "action_dates": dates, "execution": {"initial_cash": 100_000.0},
-            "legs": {"A": pd.DataFrame(), "C": pd.DataFrame(),
-                     "E": pd.DataFrame() if e_plans is None else e_plans}}
+            "legs": {"A": pd.DataFrame() if a_plans is None else a_plans, "C": pd.DataFrame()}}
 
 
-def test_alignment_uses_amount_before_framework_date_and_ret5_after():
-    dates = ["20261124", "20261125", START]
-    shadow = _shadow(dates)
-    shadow["legacy_alignment_shadow"] = _shadow(dates)
-    live = _live(_buy(dates[0], L_CODE, "M", status="已平仓", exit_date=dates[1]),
-                 _buy(START, OTHER, "M"))
+def test_alignment_refuses_a_window_before_the_framework_date():
+    # E 2026-12-18 删除后不再保留新框架之前的旧口径（旧E计划、旧停手参照、旧M排序）。
+    shadow = _shadow(["20261125", START])
+    with pytest.raises(ValueError, match="早于ACE\\+M\\+L生效日"):
+        run_alignment(shadow, _live(), ma_window=60, lag=6, start="20261125", end=START, ace_m_l_start=START)
+    with pytest.raises(ValueError, match="ac_start_date"):
+        run_alignment(shadow, _live(), ma_window=60, lag=6, start="20261125", end=START, ace_m_l_start=START,
+                      ac_start="20261124")
+
+
+@pytest.mark.parametrize("ac_start,expected", [("", [f"alignment:m_order:{START}:{L_CODE}"]), (NEXT, [])])
+def test_alignment_starts_at_ac_start_and_uses_the_current_m_sort(ac_start, expected):
+    dates = [START, NEXT, AFTER]
+    live = _live(_buy(START, L_CODE, "M", status="已平仓", exit_date=NEXT), _buy(AFTER, OTHER, "M"))
     references = []
 
     class Reference:
@@ -295,55 +302,34 @@ def test_alignment_uses_amount_before_framework_date_and_ret5_after():
             references.append(self)
 
         def __call__(self, _day):
-            codes = [L_CODE, OTHER] if self.sort_by == "amount" else [OTHER, L_CODE]
-            return {"status": "OK", "candidates": [{**_first(code), "name": "M候选"} for code in codes]}
+            return {"status": "OK", "candidates": [{**_first(code), "name": "M候选"} for code in (OTHER, L_CODE)]}
 
     with patch("src.live_alignment.MReference", Reference), \
             patch("src.live_alignment.gated_replay", return_value=_replay()):
-        triggers = run_alignment(shadow, live, ma_window=60, lag=6, start=dates[0], end=START,
+        triggers = run_alignment(_shadow(dates), live, ma_window=60, lag=6, start=START, end=AFTER,
                                  ace_m_start="20261113", ace_m_l_start=START, raw_dir="unused",
-                                 m_sort_by="ret5")
-    assert triggers == []
-    assert sorted(reference.sort_by for reference in references) == ["amount", "ret5"]
+                                 m_sort_by="ret5", ac_start=ac_start)
+    assert [t.key for t in triggers] == expected
+    assert [reference.sort_by for reference in references] == ["ret5"]
 
 
-def test_alignment_splices_plans_and_each_versions_own_stop_flags():
+def test_alignment_uses_official_stop_flags_and_a_c_plan_codes():
     dates = ["20261119", "20261120", "20261123", "20261124", "20261125", START, NEXT]
-    old_plans = pd.DataFrame({"action_date": [dates[2], START], "ts_code": [L_CODE, L_CODE]})
-    new_plans = pd.DataFrame({"action_date": [dates[2], START], "ts_code": [OTHER, OTHER]})
-    shadow = _shadow(dates, nav=[1, 1, 2, 1, 2, 1, 2], e_plans=new_plans)
-    shadow["legacy_alignment_shadow"] = _shadow(dates, nav=[1, 2, 1, 2, 1, 2, 1], e_plans=old_plans)
+    plans = pd.DataFrame({"action_date": [dates[2], START], "ts_code": [L_CODE, OTHER]})
+    shadow = _shadow(dates, nav=[1, 1, 2, 1, 2, 1, 2], a_plans=plans)
     with patch("src.live_alignment.gated_replay", return_value=_replay()) as replay, \
             patch("src.live_alignment.alignment_triggers", return_value=[]) as check:
-        run_alignment(shadow, _live(), ma_window=2, lag=0, start=dates[0], end=NEXT,
+        run_alignment(shadow, _live(), ma_window=2, lag=0, start=START, end=NEXT,
                       ace_m_start=dates[0], ace_m_l_start=START)
-    aligned = replay.call_args.args[0]
-    assert list(zip(aligned["legs"]["E"].action_date, aligned["legs"]["E"].ts_code)) == [
-        (dates[2], L_CODE), (START, OTHER)]
-    assert check.call_args.kwargs["stop_dates"] == {dates[2], dates[4], START}
-    assert replay.call_args.kwargs["allowed_dates_override"] == set(dates) - {dates[2], dates[4], START}
+    assert replay.call_args.args[0] is shadow
+    assert replay.call_args.kwargs == {"ma_window": 2, "lag": 0, "ungated_from": dates[0]}
+    # 净值低于2日均线的日子是停手日（只按正式A/C影子净值，不再拼旧版本）。
+    assert check.call_args.kwargs["stop_dates"] == {dates[3], START}
+    assert check.call_args.kwargs["start"] == START
     assert check.call_args.kwargs["ace_plan_codes"] == {dates[2]: {L_CODE}, START: {OTHER}}
-    pd.testing.assert_frame_equal(shadow["legs"]["E"], new_plans)
-    pd.testing.assert_series_equal(shadow["nav"], pd.Series([1, 1, 2, 1, 2, 1, 2], index=dates))
 
 
-@pytest.mark.parametrize("problem", ["missing", "dates", "execution", "legs"])
-def test_alignment_refuses_missing_or_mismatched_historical_inputs(problem):
-    dates = ["20261125", START]
-    shadow = _shadow(dates)
-    if problem != "missing":
-        shadow["legacy_alignment_shadow"] = _shadow(dates)
-    if problem == "dates":
-        shadow["legacy_alignment_shadow"]["action_dates"] = [START]
-    elif problem == "execution":
-        shadow["legacy_alignment_shadow"]["execution"] = {"initial_cash": 1.0}
-    elif problem == "legs":
-        shadow["legacy_alignment_shadow"]["legs"].pop("E")
-    with pytest.raises(ValueError, match="历史对账"):
-        run_alignment(shadow, _live(), ma_window=60, lag=6, start=dates[0], end=START, ace_m_l_start=START)
-
-
-def test_legacy_alignment_path_ignores_new_reference_and_retains_original_call():
+def test_ace_m_framework_path_keeps_the_original_call():
     shadow = _shadow(["20261125", START])
     with patch("src.live_alignment.gated_replay", return_value=_replay()) as replay, \
             patch("src.live_alignment.alignment_triggers", return_value=[]) as check, \
@@ -357,7 +343,7 @@ def test_legacy_alignment_path_ignores_new_reference_and_retains_original_call()
 
 
 def _cash_plan(day, code, exit_day):
-    return {"signal_date": "20261124" if day < START else "20261125", "buy_date": day,
+    return {"signal_date": START, "buy_date": day,
             "action_date": day, "ts_code": code, "status": "OK", "entry_filled": True,
             "position_opened": True, "outcome_observable": True, "entry_price": 10.0,
             "entry_reference_price": 10.0, "exit_price": 10.0, "exit_reference_price": 10.0,
@@ -365,39 +351,46 @@ def _cash_plan(day, code, exit_day):
             "position_scale": 1.0}
 
 
-def test_alignment_preserves_old_position_capital_across_framework_date():
-    dates = ["20261124", "20261125", START, NEXT, AFTER]
-    old = _shadow(dates, e_plans=pd.DataFrame([_cash_plan("20261125", L_CODE, NEXT)]))
-    shadow = _shadow(dates, e_plans=pd.DataFrame([_cash_plan(START, OTHER, AFTER)]))
-    shadow["legacy_alignment_shadow"] = old
-    # 只替换最终报告函数，实际执行拼接后的单账户gated_replay；不能在切换日重置资金。
+@pytest.mark.parametrize("old_leg,status,blocked", [
+    ("E", "已平仓", "exit_day"), ("E", "持仓中", "all"), ("D", "平仓中", "all"),
+    ("A", "已平仓", ""), ("M", "已平仓", ""), ("L", "已平仓", ""), ("E", None, ""),
+])
+def test_retired_leg_position_blocks_new_a_c_like_the_live_engine(old_leg, status, blocked):
+    """E（及D）删除后回放里没有这些腿；实盘开盘时还拿着它们的旧仓，ACE不开新仓，回放也要一样。
+
+    只认退役腿；在役腿的占用由回放自己算。汇总表没有平仓状态时不认（不能确定就不改回放）。
+    """
+    day4 = "20261201"
+    dates = [START, NEXT, AFTER, day4]
+    plans = pd.DataFrame([_cash_plan(NEXT, OTHER, AFTER), _cash_plan(AFTER, ACE_CODE, day4)])
+    live = _live(_buy(START, L_CODE, old_leg, status=status or "", exit_date=NEXT))
+    if status is None:
+        live = live.drop(columns="execution_status")
+    options = dict(ma_window=60, lag=6, start=START, end=day4, ace_m_start="20261113", ace_m_l_start=START,
+                   ac_start=NEXT)
+    # 实盘这段一笔没买：回放里应开而没开的就是漏单，退役腿旧仓占着的日子不该报。
+    triggers = run_alignment(_shadow(dates, a_plans=plans), live, **options)
+    expected = {"exit_day": [(AFTER, ACE_CODE)], "all": [], "": [(NEXT, OTHER)]}[blocked]
+    assert [t.key for t in triggers] == [f"alignment:missing:{day}:{code}" for day, code in expected]
     with patch("src.live_alignment.alignment_triggers", return_value=[]) as check:
-        run_alignment(shadow, _live(), ma_window=60, lag=6, start="20261125", end=AFTER,
-                      ace_m_start="20261113", ace_m_l_start=START)
-    replay = check.call_args.args[0]
-    opened = replay.loc[replay.position_opened.eq(True)]
-    assert list(zip(opened.action_date, opened.ts_code)) == [("20261125", L_CODE)]
-    assert replay.loc[replay.action_date.eq(START), "status"].item() == "SKIP_OCCUPIED"
+        run_alignment(_shadow(dates, a_plans=plans), live, **options)
+    # M、L的同票回避仍按原计划（旧仓占着时L漏单检查另有处理），不跟着改。
+    assert check.call_args.kwargs["ace_plan_codes"] == {NEXT: {OTHER}, AFTER: {ACE_CODE}}
 
 
-@pytest.mark.parametrize("new_framework,include_legacy", [(False, True), (True, False), (True, True)])
-def test_shadow_optional_legacy_reuses_context_and_cache_without_changing_new_results(
-    tmp_path, new_framework, include_legacy,
-):
+def test_shadow_builds_only_a_and_c_from_one_context_and_cache(tmp_path):
     dates = ["20261125", START]
     calendar = tmp_path / "calendar.csv"
     pd.DataFrame({"cal_date": ["20261124"] + dates, "is_open": 1}).to_csv(calendar, index=False)
-    baselines = {"A": "a", "C": "c", "E": "old_e"}
-    selected = {**baselines, "E": "new_e"} if new_framework else baselines
     calls = []
 
     def plan(variant, **kwargs):
         calls.append((variant, kwargs["outcome_cache"]))
         return pd.DataFrame({"action_date": [dates[0]], "ts_code": [L_CODE], "variant": [variant]})
 
-    def cash(legs, **_kwargs):
-        value = 120_000.0 if legs["E"].variant.iloc[0] == "new_e" else 90_000.0
-        return pd.DataFrame({"action_date": dates, "equity_after": [value, value]})
+    def cash(legs, **kwargs):
+        assert set(legs) == {"A", "C"} and kwargs["priority"] == ("A", "C")
+        return pd.DataFrame({"action_date": dates, "equity_after": [120_000.0, 120_000.0]})
 
     with ExitStack() as stack:
         stack.enter_context(patch("src.acde_plan.load_monthly_config", return_value={
@@ -405,21 +398,15 @@ def test_shadow_optional_legacy_reuses_context_and_cache_without_changing_new_re
         context = stack.enter_context(patch("src.acde_plan.plan_context", return_value={
             "signal_pool": "shared_pool", "allowed_actions": set(dates),
             "action_dates": dates}))
-        stack.enter_context(patch("src.acde_plan.variant_sets", return_value=(baselines, {})))
+        stack.enter_context(patch("src.acde_plan.variant_sets", return_value=({"A": "a", "C": "c"}, {})))
         stack.enter_context(patch("src.acde_plan.execution_kwargs", return_value={"initial_cash": 100_000.0}))
-        stack.enter_context(patch("src.equity_curve_stop._apply_framework_to_baselines", return_value=selected))
         stack.enter_context(patch("src.acde_plan.build_variant_plan", side_effect=plan))
         stack.enter_context(patch("src.acde_rolling_framework.replay_action_date_cash_portfolio", side_effect=cash))
         result = build_shadow_replay(project_root=tmp_path, feature_path=tmp_path / "features.csv",
                                      sentiment_path=tmp_path / "sentiment.csv", calendar_path=calendar,
-                                     start=dates[0], end=START, work_dir=tmp_path / "work",
-                                     include_legacy_alignment=include_legacy)
-    has_legacy = new_framework and include_legacy
-    assert ("legacy_alignment_shadow" in result) == has_legacy
-    assert result["nav"].tolist() == [1.2 if new_framework else 0.9] * 2
+                                     start=dates[0], end=START, work_dir=tmp_path / "work")
+    assert set(result) == {"nav", "legs", "action_dates", "execution", "detail"}
+    assert result["nav"].tolist() == [1.2, 1.2]
     assert context.call_count == 1
-    assert [variant for variant, _cache in calls] == ["a", "c", "new_e" if new_framework else "old_e"] + (
-        ["old_e"] if has_legacy else [])
+    assert [variant for variant, _cache in calls] == ["a", "c"]
     assert len({id(cache) for _variant, cache in calls}) == 1
-    if has_legacy:
-        assert result["legacy_alignment_shadow"]["nav"].tolist() == [0.9] * 2

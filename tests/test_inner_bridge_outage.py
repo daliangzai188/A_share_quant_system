@@ -95,11 +95,9 @@ class InnerBridgeOutageTests(unittest.TestCase):
         with patch_daemon("load_json_config", return_value={}), patch_daemon(
                 "_equity_curve_stop_block_reason", return_value="影子净值低于60日均线"), patch_daemon(
                 "logger", return_value=log), patch_daemon(
-                "_live_plan_sizing") as sizing, patch_daemon(
-                "_load_e_signal_for_signal_date") as signal:
+                "_live_plan_sizing") as sizing:
             daemon._log_final_decision_summary("20260921", "20260922", orders)
             sizing.assert_not_called()
-            signal.assert_not_called()
         message = log.info.call_args.args[0]
         self.assertIn("方案甲停手", message)
         self.assertNotIn("共 1 笔", message)
@@ -134,7 +132,6 @@ class InnerBridgeOutageTests(unittest.TestCase):
         with patch.object(daemon.glob, "glob", return_value=["orders.csv"]), patch.object(
                 pd, "read_csv", return_value=orders), patch_daemon(
                 "next_n_trade_days", return_value=datetime.date(2026, 9, 22)), patch_daemon(
-                "_load_e_signal_for_signal_date", return_value=None), patch_daemon(
                 "_load_readonly_candidate_for_broadcast", return_value=(None, "无候选")), patch_daemon(
                 "load_positions", return_value=[]), patch_daemon(
                 "_last_final_plan", None), patch_daemon(

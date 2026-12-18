@@ -2,7 +2,7 @@
 
 失败条件表（docs/equity_curve_stop.md第九节第6小节）原来分散在周报里，只在每周最后一个
 开市日检查一次，提醒埋在周报末尾；另有几条完全没有自动检查：实盘连续3个月亏损、实盘
-与正式规则逐笔对不上（漏单、多出的单、停手日开仓；ACE+M起还包括M买错）、M实盘滑点超过报警线（ACE+M起）、监控本身没算成；2026-11-13起又加A/C/E实盘滑点、
+与正式规则逐笔对不上（漏单、多出的单、停手日开仓；ACE+M起还包括M买错）、M实盘滑点超过报警线（ACE+M起）、监控本身没算成；2026-11-13起又加A/C实盘滑点（E 2026-12-18删除前含E）、
 研究池覆盖率和信号断流（数据出错时实盘和规则回放一样不出信号，逐笔对账发现不了）。本模块每个交易日由收盘流水线⑬调用一次：
 - 任何一条命中，单独推送“请发起甲·临时复核”，写明每一条的原因；
 - 同一组条件持续存在时，每隔若干个交易日再提醒一次；新增条件立即推送；
@@ -18,7 +18,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import pandas as pd
 
-from src.portfolio_ace_m import ACE_STATIC_LEGS, L_LEG, REPORT_LEGS
+from src.portfolio_ace_m import ACE_STATIC_LEGS, EXIT_ONLY_LEGS, L_LEG, REPORT_LEGS
 from src.market_rules import is_st_name, min_order_shares
 
 REVIEW_ACTION = "请在Claude发送：甲·临时复核"
@@ -227,6 +227,22 @@ def _held_from_before(buys: Sequence[Mapping[str, Any]], day: str) -> list[Mappi
         if buy["status"] in ("持仓中", "平仓中") or (buy["status"] == "已平仓" and buy["exit_date"] >= day):
             held.append(buy)
     return held
+
+
+def retired_leg_held_dates(live: pd.DataFrame, dates: Iterable[str]) -> set[str]:
+    """开盘时实盘仍持有已删除腿（E、D）旧仓的行动日。
+
+    实盘组合引擎在ACE家族旧仓清空前不开新仓，退役腿的旧仓也算；正式回放里已经没有这些腿，
+    逐笔对账要在这些天去掉A/C计划，回放才和实盘一样不开新仓，之后的资金占用也不会错开。
+    汇总表没有平仓状态时一天都不认（同 ``_held_from_before``）。
+    """
+
+    if live is None or "execution_status" not in live.columns:
+        return set()
+    retired = [buy for buy in _live_buys(live) if buy["leg"] in EXIT_ONLY_LEGS]
+    if not retired:
+        return set()
+    return {str(day) for day in dates if _held_from_before(retired, str(day))}
 
 
 def _m_reference_for(m_reference: Callable[[str], Mapping[str, Any] | None] | None, day: str) -> tuple[list, str]:
@@ -469,7 +485,7 @@ def alignment_triggers(
     ace_m_start留空：全程按ACE+M之前的口径——停手日任何腿都不该开仓，replay应是
     停手过滤后的回放。
     ace_m_start有值：从这个行动日起按ACE+M口径，replay从这天起不应再剔除停手日计划：
-    - A/C/E：停手日照常开仓（只是小仓），所以停手日也按回放逐笔对照；
+    - A/C：停手日照常开仓（只是小仓），所以停手日也按回放逐笔对照；
     - M：不买ST；买的必须在m_reference(买入日)给出的候选单里，且排在它前面的候选
       都有不买的理由（ACE的股票、开盘就涨停、停牌、钱不够一手）；不买ACE当天买入或
       持有的股票；前一笔M没卖完不买；一天最多买一只。M停手日照常买，不算违规。
@@ -477,9 +493,9 @@ def alignment_triggers(
     m_reference(买入日)返回 {"status": "OK"或"ERROR", "error": 原因,
     "candidates": [{"ts_code", "name", "buy_open", "buy_limit_up"}, ...按排名先后]}；
     拿不到候选单时，相关的那一笔报“没有被检查”，不当成没问题。
-    ace_plan_codes：每个行动日A/C/E各腿计划过的全部股票（M会回避，不能据此说M买错了顺序）。
-    blocked_c_codes：实盘逐日凭据禁止的 C 同票，M/L 也不能买。excluded_c_dates 为首选 C 受阻且
-    E 不递补的日期，其他股票按无新 ACE 计划核对，旧仓和真实买入仍然约束 M/L。
+    ace_plan_codes：每个行动日A/C各腿计划过的全部股票（M会回避，不能据此说M买错了顺序）。
+    blocked_c_codes：实盘逐日凭据禁止的 C 同票，M/L 也不能买。excluded_c_dates 为首选 C 受阻
+    的日期，其他股票按无新 ACE 计划核对，旧仓和真实买入仍然约束 M/L。
     """
 
     stops = {str(date) for date in stop_dates}
@@ -632,7 +648,7 @@ def loss_streak_state(complete: pd.DataFrame) -> dict[str, Any]:
     守护进程下单时按本地持仓记录自己算同一条规则（src.daemon.state.closed_trade_net_returns），这里只给人看。
     """
 
-    from src.portfolio_ace_m import fund_family, loss_streak_multiplier
+    from src.portfolio_ace_m import ALL_LEGS, fund_family, loss_streak_multiplier
 
     rows = []
     if complete is not None and len(complete):
@@ -642,6 +658,9 @@ def loss_streak_state(complete: pd.DataFrame) -> dict[str, Any]:
             if value is None or not exit_date:
                 continue
             leg = _text(record.get("strategy_leg")).upper()
+            # 历史成交汇总还包括退役腿。与守护进程计算降仓时选取的策略一致。
+            if leg not in ALL_LEGS:
+                continue
             rank = {"ACE": 0, L_LEG: 1, M_LEG: 2}[fund_family(leg)]
             rows.append((exit_date, _date_text(record.get("entry_date")), rank, _text(record.get("ts_code")), leg, value))
     rows.sort()
@@ -651,7 +670,7 @@ def loss_streak_state(complete: pd.DataFrame) -> dict[str, Any]:
 
 
 def ace_slippage_stats(live: pd.DataFrame, *, start: str, trades: int, limit_pct: float) -> dict[str, Any]:
-    """A/C/E合在一起最近trades笔已平仓交易的实盘平均双边滑点（%），口径同M（2026-11-13起）。"""
+    """A/C合在一起最近trades笔已平仓交易的实盘平均双边滑点（%），口径同M（2026-11-13起）。"""
 
     return slippage_stats(live, legs=ACE_LEGS, start=start, trades=trades, limit_pct=limit_pct)
 
@@ -719,14 +738,14 @@ def l_slippage_triggers(stats: Mapping[str, Any] | None) -> list[ReviewTrigger]:
 
 
 def ace_slippage_triggers(stats: Mapping[str, Any] | None) -> list[ReviewTrigger]:
-    """A/C/E实盘滑点超过报警线：ACE比M更怕滑点（回放里双边每多0.5%，只用ACE的样本外月均约少1.1个百分点）。"""
+    """A/C实盘滑点超过报警线：ACE比M更怕滑点（回放里双边每多0.5%，只用ACE的样本外月均约少1.1个百分点）。"""
 
     if not stats or not stats.get("triggered"):
         return []
     window = list(stats.get("window") or [])
     return [ReviewTrigger(
         "ace_slippage", "实盘执行",
-        "A/C/E最近%d笔（%s~%s买入）实盘平均双边滑点%+.2f%%，超过报警线%.1f%%；回测按双边0.2%%，"
+        "A/C最近%d笔（%s~%s买入）实盘平均双边滑点%+.2f%%，超过报警线%.1f%%；回测按双边0.2%%，"
         "双边1.2%%时只用ACE的样本外月均少一半、约2.2%%时不再赚钱，请查竞价和补单的成交价" % (
             len(window), window[0]["entry_date"], window[-1]["entry_date"],
             float(stats["average_pct"]), float(stats["limit_pct"])),
@@ -736,9 +755,9 @@ def ace_slippage_triggers(stats: Mapping[str, Any] | None) -> list[ReviewTrigger
 def pool_coverage_triggers(
     signal_date: str, pool_rows: int, limit_up_count: float | None, *, min_ratio: float, min_limit_up: float
 ) -> list[ReviewTrigger]:
-    """研究池里信号日的涨停股只剩全市场涨停数的一小部分：数据多半出错，A/C/E会悄悄不出信号。
+    """研究池里信号日的涨停股只剩全市场涨停数的一小部分：数据多半出错，A/C会悄悄不出信号。
 
-    2020-01~04-20封单金额放大1000倍时这个比例在0~3%，A/C/E/M连续94个交易日没有一个信号，
+    2020-01~04-20封单金额放大1000倍时这个比例在0~3%，当时的A/C/E/M连续94个交易日没有一个信号，
     逐笔对账、因子健康都不会报（实盘和规则回放用同一份坏数据）。此后1589个交易日比例最低32%、中位81%。
     全市场涨停不到min_limit_up只时比例太不稳，不判断。
     """
@@ -751,13 +770,13 @@ def pool_coverage_triggers(
     return [ReviewTrigger(
         "pool_coverage", "数据",
         "%s研究池只有%d只涨停股，全市场%d只（%.0f%%，报警线%.0f%%；数据正常时最低32%%、中位81%%），"
-        "数据可能出错，A/C/E会悄悄不出信号，请先查数据" % (
+        "数据可能出错，A/C会悄悄不出信号，请先查数据" % (
             signal_date, int(pool_rows), int(float(limit_up_count)), ratio * 100, float(min_ratio) * 100),
     )]
 
 
 def signal_drought_triggers(signals: Mapping[str, Any] | None, *, line: int) -> list[ReviewTrigger]:
-    """A/C/E计划、M候选（新框架含L首选）全部断流超过line个行动日，不管停不停手。
+    """A/C计划、M候选（新框架含L首选）全部断流超过line个行动日，不管停不停手。
 
     2020-04-21以后研究回放里最长只有22个行动日完全没有信号（生产数据回放21天，到2024-02-21）；更早那94天是数据错误造成的。
     断流时实盘和规则回放一样“没有交易”，逐笔对账显示一致，所以要单独看。
@@ -767,7 +786,7 @@ def signal_drought_triggers(signals: Mapping[str, Any] | None, *, line: int) -> 
         return []
     last = dict(signals.get("last") or {})
     report_legs = REPORT_LEGS + (L_LEG,) if L_LEG in last else REPORT_LEGS
-    names = "A/C/E和M、L" if L_LEG in last else "A/C/E和M"
+    names = "A/C和M、L" if L_LEG in last else "A/C和M"
     legs = "、".join("%s %s" % (leg, last[leg] or "无") for leg in report_legs if leg in last)
     return [ReviewTrigger(
         "signal_drought", "数据",

@@ -228,8 +228,6 @@ else:
     PYTHON = str(_venv_python) if _venv_python.exists() else _sys.executable
 POSITIONS_FILE = PROJECT_ROOT / "data" / "processed" / "positions.json"
 PENDING_BUY_FILE = PROJECT_ROOT / "data" / "processed" / "pending_premarket_buy.json"
-E_CAPACITY_FILE = PROJECT_ROOT / "data" / "processed" / "e_capacity_history.json"
-LEGACY_E_CAPACITY_FILE = PROJECT_ROOT / "data" / "processed" / "e2_capacity_history.json"
 # 卖出批次与PREPARED intent必须持久化：若进程恰在“券商已受理、QMT尚未
 # 回显”窗口崩溃，重启后仅靠query_orders会误以为没有旧单并重复卖出。
 EXIT_EXECUTION_STATE_FILE = (
@@ -586,19 +584,6 @@ def _pov_auction_share_for(sig_amt: float, lt: dict) -> float:
         return float(tiers[-1][1])
     except Exception:
         return fallback
-
-
-def _e_auction_seed_quantity(*, capacity_amount: float, capacity_price: float,
-                             limit_price: float, hard_cap_amount: float,
-                             total_target_qty: int, lot_size: int = 100) -> int:
-    """E竞价股数：参考成交容量、最坏冻结资金和原计划股数分别约束。"""
-    if capacity_price <= 0 or limit_price <= 0 or lot_size <= 0:
-        return 0
-    return min(
-        _floor_buy_quantity_by_amount(capacity_amount, capacity_price, lot_size),
-        _floor_buy_quantity_by_amount(hard_cap_amount, limit_price, lot_size),
-        max(int(total_target_qty), 0) // lot_size * lot_size,
-    )
 
 
 def _pov_auction_seed_quantity(

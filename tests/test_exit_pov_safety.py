@@ -1825,22 +1825,6 @@ class EntryExitCapacityGateTest(unittest.TestCase):
 
 
 class EntryActualAmountRebalanceTest(unittest.TestCase):
-    def test_e_auction_capacity_and_frozen_cash_are_separate(self) -> None:
-        inputs = dict(capacity_amount=50_000.0, capacity_price=214.34,
-                      limit_price=257.21, hard_cap_amount=58_977.6495,
-                      total_target_qty=200)
-        qty = trading_daemon._e_auction_seed_quantity(**inputs)
-        self.assertEqual(qty, 200)
-        self.assertLessEqual(qty * inputs['capacity_price'], inputs['capacity_amount'])
-        self.assertLessEqual(qty * inputs['limit_price'], inputs['hard_cap_amount'])
-        # 确有容量或冻结资金不足时仍缩到一手，不能为凑足计划突破约束。
-        self.assertEqual(trading_daemon._e_auction_seed_quantity(
-            **dict(inputs, capacity_amount=30_000.0)), 100)
-        self.assertEqual(trading_daemon._e_auction_seed_quantity(
-            **dict(inputs, hard_cap_amount=50_000.0)), 100)
-        self.assertEqual(trading_daemon._e_auction_seed_quantity(
-            **dict(inputs, capacity_price=0.0)), 0)
-
     def test_auction_seed_uses_limit_price_without_crossing_eighty_five_percent(self) -> None:
         """10cm/20cm/30cm涨停预挂均按最坏委托价锁在85%以内。"""
         hard_cap = 850_000.0

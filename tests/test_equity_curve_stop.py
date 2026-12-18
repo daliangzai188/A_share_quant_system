@@ -192,7 +192,7 @@ def make_engine(*, allowed: bool, positions: list[dict] | None = None, ac_leg: s
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C"},
     }
     engine.load_positions = lambda: list(positions or [])
     orders = pd.DataFrame(
@@ -208,11 +208,8 @@ def make_engine(*, allowed: bool, positions: list[dict] | None = None, ac_leg: s
         }]
     ) if ac_leg else pd.DataFrame()
     engine.load_latest_abc_orders = lambda: (Path("orders.csv"), orders.copy())
-    engine.load_yesterday_e_signal = lambda _today: None
-    engine.load_today_e_signal = lambda _today: None
-    engine.compute_e_preview = lambda _today: {"has_candidate": False, "has_scored_data": True, "neutral_segs": []}
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E"
+    engine.active_strategy_name = lambda: "A_C"
     engine.is_b_strategy_removed = lambda: True
     reason = "影子净值低于60日均线，方案甲停手" if not allowed else "正常开仓"
     engine.equity_curve_stop_check = lambda _today: SimpleNamespace(allowed=allowed, reason=reason, source="test")
@@ -224,11 +221,10 @@ class CombinedEngineStopGateTests(unittest.TestCase):
         engine = make_engine(allowed=False, ac_leg="A")
         _state, decisions, orders = engine.build_mode1_plan("20260921")
         actions = set(decisions["action"])
-        self.assertTrue({"BLOCK_ABC_BUY", "BLOCK_E_BUY"} <= actions)
-        self.assertFalse(any(action.startswith("ALLOW_") and action != "ALLOW_E_SIGNAL" for action in actions))
-        self.assertNotIn("ALLOW_E_SIGNAL", actions)
+        self.assertIn("BLOCK_ABC_BUY", actions)
+        self.assertFalse(any(action.startswith("ALLOW_") for action in actions))
         self.assertTrue(orders.empty)
-        block_reasons = decisions[decisions["action"].isin(["BLOCK_ABC_BUY", "BLOCK_E_BUY"])]["reason"].tolist()
+        block_reasons = decisions[decisions["action"].isin(["BLOCK_ABC_BUY"])]["reason"].tolist()
         self.assertTrue(all("方案甲停手" in reason for reason in block_reasons))
 
     def test_allowed_gate_keeps_normal_a_plan(self) -> None:
@@ -240,19 +236,20 @@ class CombinedEngineStopGateTests(unittest.TestCase):
     def test_allowed_gate_without_candidates_remains_idle(self) -> None:
         engine = make_engine(allowed=True)
         _state, decisions, orders = engine.build_mode1_plan("20260921")
-        self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY", "ALLOW_E_SIGNAL"})
+        self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY"})
         self.assertTrue(orders.empty)
 
     def test_legacy_position_blocks_entry_until_cleared(self) -> None:
-        for status in ("open", "sell_pending"):
-            with self.subTest(status=status):
-                position = {"strategy_leg": "D", "status": status, "ts_code": "300001.SZ",
-                            "planned_exit_date": "20260921", "shares": 100}
-                engine = make_engine(allowed=True, positions=[position], ac_leg="A")
-                state, decisions, orders = engine.build_mode1_plan("20260921")
-                self.assertEqual(state.iloc[0]["open_position_count"], 1)
-                self.assertEqual(set(decisions["action"]), {"BLOCK_ABC_BUY", "BLOCK_E"})
-                self.assertTrue(orders.empty)
+        for leg in ("D", "E"):  # 退役腿旧仓（E 2026-12-18 删除）照样挡住ACE新仓，直到平掉
+            for status in ("open", "sell_pending"):
+                with self.subTest(leg=leg, status=status):
+                    position = {"strategy_leg": leg, "status": status, "ts_code": "300001.SZ",
+                                "planned_exit_date": "20260921", "shares": 100}
+                    engine = make_engine(allowed=True, positions=[position], ac_leg="A")
+                    state, decisions, orders = engine.build_mode1_plan("20260921")
+                    self.assertEqual(state.iloc[0]["open_position_count"], 1)
+                    self.assertEqual(set(decisions["action"]), {"BLOCK_ABC_BUY"})
+                    self.assertTrue(orders.empty)
 
 
 class DaemonStopAndDrawdownTests(unittest.TestCase):
@@ -485,9 +482,9 @@ class WeeklyReportTests(unittest.TestCase):
         settings = load_weekly_report_settings(config)
         self.assertTrue(settings.enabled)
         self.assertEqual((settings.window_3m, settings.window_6m), (63, 126))
-        self.assertAlmostEqual(settings.shadow_3m_fail, -0.2438428618214057)
-        self.assertAlmostEqual(settings.shadow_6m_fail, -0.2422892502403094)
-        self.assertAlmostEqual(settings.worst_stop_missed_gain, 0.2307028002715692)
+        self.assertAlmostEqual(settings.shadow_3m_fail, -0.24997862235977764)
+        self.assertAlmostEqual(settings.shadow_6m_fail, -0.21508495157726917)
+        self.assertAlmostEqual(settings.worst_stop_missed_gain, 0.27850720607130963)
 
     def test_report_failure_never_breaks_the_gate(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -520,8 +517,8 @@ class RegimeCalibrationTests(unittest.TestCase):
         self.assertEqual(self.min_months, 5)
         sixty = self.buckets[2]
         self.assertEqual(sixty.oos_months, 15)
-        self.assertAlmostEqual(sixty.oos_median, 0.018956831749927128)
-        self.assertAlmostEqual(sixty.oos_win_rate, 8 / 15)
+        self.assertAlmostEqual(sixty.oos_median, 0.02155064479089397)
+        self.assertAlmostEqual(sixty.oos_win_rate, 9 / 15)
 
     def test_bucket_edges_are_left_closed_right_open(self) -> None:
         self.assertEqual(regime_calibration(39.9, 0.0, self.buckets, min_months=5)["bucket"], "0~40")
@@ -532,7 +529,7 @@ class RegimeCalibrationTests(unittest.TestCase):
     def test_gap_is_actual_minus_bucket_median(self) -> None:
         out = regime_calibration(70.0, 0.10, self.buckets, min_months=5)
         self.assertTrue(out["sufficient_sample"])
-        self.assertAlmostEqual(out["gap"], 0.10 - 0.018956831749927128)
+        self.assertAlmostEqual(out["gap"], 0.10 - 0.02155064479089397)
 
     def test_thin_bucket_reports_regime_without_comparison(self) -> None:
         out = regime_calibration(150.0, 0.10, self.buckets, min_months=5)
@@ -567,8 +564,8 @@ class RegimeCalibrationTests(unittest.TestCase):
         body = format_weekly_report(payload)[1]
         self.assertIn("行情校准", body)
         self.assertIn("60~80档", body)
-        self.assertIn("+1.9%", body)
-        self.assertIn("差-6.9%", body)
+        self.assertIn("+2.2%", body)
+        self.assertIn("差-7.2%", body)
 
     def test_report_without_regime_keeps_old_shape(self) -> None:
         dates = pd.bdate_range("2026-01-01", periods=200).strftime("%Y%m%d").tolist()

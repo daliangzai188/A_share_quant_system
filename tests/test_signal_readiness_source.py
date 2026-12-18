@@ -67,7 +67,7 @@ class NextTradeFactorReadinessTests(unittest.TestCase):
         "auction_features.csv", "open_5m_features.csv",
     }
 
-    def run_readiness(self, *, embedded=True, missing_critical=False, broken_optional=False, e_ready=True):
+    def run_readiness(self, *, embedded=True, missing_critical=False, broken_optional=False):
         def check_csv(path, _signal_date, columns):
             if path.name == "20261204.csv" and path.parent.name == "daily" and missing_critical:
                 return {"ok": False, "exists": False, "rows": 0, "missing_columns": columns}
@@ -78,14 +78,11 @@ class NextTradeFactorReadinessTests(unittest.TestCase):
             return {"ok": True, "exists": True, "rows": 1}
 
         log = mock.Mock()
-        signal = {"ok": e_ready, "status": "NO_CANDIDATE" if e_ready else "ERROR",
-                  "icon": "ℹ️" if e_ready else "⚠️", "reason": "候选0只" if e_ready else "计算失败"}
         with mock.patch.multiple(
             reports, create=True, __qn_embedded__=embedded,
             _csv_readiness=mock.Mock(side_effect=check_csv),
             next_n_trade_days=mock.Mock(return_value=date(2026, 12, 7)),
             _has_signal_for_date=mock.Mock(return_value=True),
-            _strategy_signal_run_readiness=mock.Mock(return_value=signal),
             logger=mock.Mock(return_value=log), _notify=mock.DEFAULT,
         ) as patched:
             result = reports.report_next_trade_factor_readiness("20261204")
@@ -116,12 +113,14 @@ class NextTradeFactorReadinessTests(unittest.TestCase):
         self.assertTrue(ready)
         self.assertEqual(log.warning.call_count, 5)
 
-    def test_native_real_optional_and_e_errors_still_warn(self):
-        ready, log, _ = self.run_readiness(broken_optional=True, e_ready=False)
+    def test_native_real_optional_errors_still_warn(self):
+        ready, log, _ = self.run_readiness(broken_optional=True)
         self.assertTrue(ready)
         warnings = [args[0] % args[1:] for args, _ in log.warning.call_args_list]
         self.assertTrue(any("集合竞价审计" in line and "读取失败" in line for line in warnings))
-        self.assertTrue(any("E信号脚本" in line and "计算失败" in line for line in warnings))
+        # E 2026-12-18 删除：因子就绪检查不再有“E信号脚本”一行。
+        lines = [str(call) for call in log.method_calls]
+        self.assertFalse(any("E信号脚本" in line for line in lines))
 
 
 if __name__ == "__main__":

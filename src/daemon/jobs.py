@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import datetime
-import threading
 from typing import Any
 
 from src.portfolio_ace_m import FRAMEWORK_ACE_M_L
@@ -53,15 +52,12 @@ from src.daemon.qmt import (
 )
 from src.daemon.buy import (
     _broker_position_quantity_and_cost,
-    _e_auction_buy_worker,
-    _e_retry_running,
     _enqueue_opening_pov_from_plan,
     _new_buy_execution_gate,
     _notify_new_buy_gate_block,
     _pov_auction_seed_quantity,
     _pov_enqueue,
     _premarket_buy_price,
-    _start_e_retry_thread,
     _start_pov_worker,
     _start_premarket_buy_monitor,
     confirm_pending_premarket_buys,
@@ -148,7 +144,7 @@ def job_premarket_position_sync() -> None:
 def job_preopen_plan() -> None:
     """09:00 提前生成组合状态机计划。
 
-    A/C/E 的盘前开仓信息都来自上个交易日收盘后已有数据。
+    A/C 的盘前开仓信息都来自上个交易日收盘后已有数据。
     因此开仓计划不需要等到09:20才计算；09:00先生成，09:20复核后可以直接挂单。
     """
     logger().info("===== 盘前计划生成（09:00）=====")
@@ -272,22 +268,10 @@ def _premarket_submit_auction_order(
 
 def _premarket_buy_one_order(
     pov_enabled, actual_amount_rebalance_enabled, OrderRequest, row, quote_map, positions_live, today_str,
-    broker_cfg, e_rows, lt_cfg, pov_items, pending_buys, config,
+    broker_cfg, lt_cfg, pov_items, pending_buys, config,
 ):
-    """09:20为一条计划单挂竞价买单（E推迟到09:24动态定仓），登记台账并安排POV补足（从 job_premarket_buy 拆出，语句原样）。"""
+    """09:20为一条计划单挂竞价买单，登记台账并安排POV补足（从 job_premarket_buy 拆出，语句原样）。"""
     try:
-        # E 专属通道：不在09:20挂单，推迟到09:24读实时竞价撮合量后
-        # 按 min(缩单金额, 竞价额×参与率) 动态定仓再挂涨停价参与竞价。
-        # 原因：E虽已改为信号日换手率降序，但R1候选仍可能出现竞价流动性薄的
-        # 标的；历史上曾出现竞价额仅几十万元。继续按实时竞价额限参与率，
-        # 不能因为最终排序变化就假定大额固定仓位可无冲击成交。
-        # E标的从不一字开盘，9:24挂单无排队损失；A/C/M从09:20开始排队。
-        if str(row.get("strategy_leg", "")).upper() == "E":
-            if not bool(config.get("live_trade", {}).get("e_enabled", True)):
-                logger().warning("E已被 live_trade.e_enabled=false 关闭，跳过E买入计划：%s", row.get("ts_code"))
-                return
-            e_rows.append(row.copy())
-            return
         ts_code  = str(row["ts_code"])
         name_s   = str(row.get("name", ""))
         qty      = int(row.get("round_lot_shares", 0))
@@ -602,11 +586,10 @@ def job_premarket_buy() -> None:
     pov_items: list[dict[str, Any]] = []
 
     pending_buys: list[dict[str, Any]] = []
-    e_rows: list[Any] = []
     for _, row in buy_orders.iterrows():
         _premarket_buy_one_order(
             pov_enabled, actual_amount_rebalance_enabled, OrderRequest, row, quote_map, positions_live,
-            today_str, broker_cfg, e_rows, lt_cfg, pov_items, pending_buys, config,
+            today_str, broker_cfg, lt_cfg, pov_items, pending_buys, config,
         )
 
     if pending_buys:
@@ -629,18 +612,10 @@ def job_premarket_buy() -> None:
                 "；".join(plan_parts) + "。09:20集合竞价预挂完成，实际按开盘价成交（通常低于预挂价），"
                 "09:30确认实际成交额后，低于本次目标的缺口由现有POV在本次硬顶内校准。",
                 level="timeSensitive")
-    if e_rows:
-        threading.Thread(
-            target=_e_auction_buy_worker,
-            args=(e_rows, broker_cfg, today_str),
-            daemon=True,
-            name="e-auction-buy",
-        ).start()
-        logger().info("E竞价动态买入线程已启动：09:24读实时竞价量后定仓挂单（%d只候选）。", len(e_rows))
     if pov_items:
         _pov_enqueue(pov_items)
-    logger().info("===== 盘前买入挂单完成（受理%d笔，待开盘确认；E延迟至09:24=%d笔；POV平滑段=%d笔）=====",
-                  len(pending_buys), len(e_rows), len(pov_items))
+    logger().info("===== 盘前买入挂单完成（受理%d笔，待开盘确认；POV平滑段=%d笔）=====",
+                  len(pending_buys), len(pov_items))
 
 
 def job_morning() -> None:
@@ -663,12 +638,6 @@ def job_morning() -> None:
         logger().info("组合状态机允许A/C买入；09:20复核完成后立即集合竞价预挂，09:30确认成交/必要时补单。")
     else:
         logger().info("组合状态机未允许A/C买入，跳过。")
-
-    # ③ E T+1 开仓 —— 09:20复核后启动延迟线程，09:24按竞价容量提交。
-    if has_combined_action(decisions, "ALLOW_E_BUY"):
-        logger().info("组合状态机允许E开仓；09:20复核后启动09:24竞价容量买入，09:30确认成交/必要时补单。")
-    else:
-        logger().info("组合状态机未允许E开仓，跳过。")
 
     logger().info("===== 盘前任务完成 =====")
 
@@ -707,8 +676,7 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
 
     if recovery_only:
         logger().warning(
-            "开盘恢复确认已完成；当前已过普通开盘补买宽限，不新建A/C买单，"
-            "后续只允许既有E延迟规则重新判断。"
+            "开盘恢复确认已完成；当前已过普通开盘补买宽限，不新建A/C买单。"
         )
         logger().info("===== 开盘买入恢复任务完成 =====")
         return
@@ -721,7 +689,7 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
         return
 
     # 与09:20共用同一个动作解析器，避免新增策略腿后两个入口名单漂移：
-    # 当前正式腿序为 A > C > E，一个组合计划只执行最高优先动作一次。
+    # 当前正式腿序为 A > C，一个组合计划只执行最高优先动作一次。
     open_action = _combined_open_action_for_current_mode(decisions)
 
     if open_action:
@@ -736,27 +704,18 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
     # A/C普通候选不再一次性整单追买，而是建立同一套持久化POV任务。
     # （2026-07-03 德冠新材即此场景：预挂未生效，09:30补买20.33，事后才发现。）
     if open_action:
-        if open_action == "ALLOW_E_BUY":
-            logger().warning(
-                "E竞价链未生效；先建立专用延迟执行，确认接管后再发送降级通知。"
-            )
-        else:
-            logger().warning(
-                "09:20盘前预挂未生效；先建立09:30持久化POV，确认接管后再发送降级通知。"
-            )
+        logger().warning(
+            "09:20盘前预挂未生效；先建立09:30持久化POV，确认接管后再发送降级通知。"
+        )
 
     action_reason = {
         "ALLOW_ABC_BUY_PREVIEW": "A/C 09:30开仓",
-        "ALLOW_E_BUY": "E 09:30开仓",
     }
     attempted_buy = bool(open_action)
     accepted_buy = False
     if open_action:
         action_label = action_reason.get(open_action, f"{open_action} 09:30开仓")
-        if open_action == "ALLOW_E_BUY":
-            # E保留按竞价容量与开盘涨幅≤2%的专用延迟重试，不能混入普通POV。
-            accepted_buy = False
-        elif now_beijing().time() >= OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF:
+        if now_beijing().time() >= OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF:
             # 调度器如果在09:35后才补跑09:30任务，不再从旧计划新建POV。
             logger().warning(
                 "%s实际执行时已过普通候选09:35恢复宽限；不再新建买入POV，"
@@ -780,28 +739,22 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
         )
 
     if not attempted_buy:
-        logger().info("09:30无A/C/E买入计划。")
+        logger().info("09:30无A/C买入计划。")
     elif not accepted_buy and not has_position_bought_today("ACE"):
-        if open_action == "ALLOW_E_BUY":
-            logger().warning(
-                "09:30 E开仓未提交成功，启动延迟重试（9:31-13:30，相对开盘涨幅≤2%%）。"
-            )
-            _start_e_retry_thread(combined_orders_path, decisions)
-        else:
-            logger().warning(
-                "09:30 %s开仓未提交成功/未成交；不追补其他静态候选。",
-                open_action,
-            )
+        logger().warning(
+            "09:30 %s开仓未提交成功/未成交；不追补其他静态候选。",
+            open_action,
+        )
 
     logger().info("===== 开盘买入任务完成 =====")
 
 
 def startup_catchup_opening_buy() -> None:
-    """盘中重启守护进程时，恢复竞价与开盘确认，按时限处理E延迟开仓。
+    """盘中重启守护进程时，恢复竞价与开盘确认，以及开盘后仍在执行的POV。
 
     09:20-09:25 属于本系统的集合竞价预挂窗口，若守护进程在此时段重启，
-    这里会先复核再补挂计划买单；09:25之后不再补挂集合竞价单，等09:30开盘流程处理；
-    对于 E 开仓：若 9:30 后市场仍开盘（13:30 前），允许延迟重试（涨幅≤2%%）。
+    这里会先复核再补挂计划买单；09:25之后不再补挂集合竞价单，等09:30开盘流程处理。
+    （E 2026-12-18 删除，不再有E延迟开仓。）
     """
     now = now_beijing()
     if not is_trade_day(now.date()):
@@ -830,57 +783,18 @@ def startup_catchup_opening_buy() -> None:
         and load_pending_buys()
     ):
         # 只恢复09:20已提交委托的成交/撤残单/POV归属，绝不因重启在9:35后
-        # 新建普通开盘买单。恢复后若确实零成交，再继续下方E延迟开仓判断。
+        # 新建普通开盘买单。
         logger().warning("启动补检：发现09:20遗留待确认买单，先恢复真实成交与终态，不追补新普通买单。")
         job_opening_buy(recovery_only=True)
-        # 先等在途委托核清。新框架下 M/L 异票持仓不占用 E 资格，实际提交前仍重查同票及余额。
+        # 先等在途委托核清。
         family = "ACE" if framework_from_config() == FRAMEWORK_ACE_M_L else None
         if load_pending_buys() or has_position_bought_today(family) or has_open_local_position(family) or _pov_active_today():
             return
     if not (datetime.time(9, 20) <= now.time() < datetime.time(14, 55)):
         return
     if _pov_active_today():
-        logger().info("启动补检：今日实际成交额POV仍在执行/待恢复，不启动E延迟买入，避免重复开仓。")
+        logger().info("启动补检：今日实际成交额POV仍在执行/待恢复，恢复POV线程。")
         _start_pov_worker()
-        return
-    if now.time() >= datetime.time(13, 30):
-        return
-    logger().info("启动补检：读取今日组合状态机缓存，判断是否需要恢复E延迟开仓。")
-    # 启动补检不是正式计划生成点，不能在非关键时段再重跑一次组合状态机。
-    # 与启动候选播报/信号审计共用09:00缓存，仅在缓存缺失时尝试重建一次。
-    combined = read_cached_combined_decisions()
-    decisions = combined[0] if combined is not None else None
-    combined_orders_path = combined[1] if combined is not None else None
-    if decisions is None:
-        # 整机宕机跨过09:00时不会存在今日缓存。此时已经错过A/C/M普通开盘
-        # 窗口，仅在E仍允许延迟开仓时恢复组合缓存。
-        # 本地盘运行后组合生成不再依赖旧Z:共享盘；这里限一次同步重建，仅生成
-        # 计划，不追补过期买单，然后继续走既有E延迟开仓判断。
-        logger().warning(
-            "启动补检：今日组合状态机缓存缺失/读取失败，限一次重建今日计划；"
-            "不会追补已过期的普通开盘买单。"
-        )
-        combined = load_combined_decisions()
-        decisions = combined[0] if combined is not None else None
-        combined_orders_path = combined[1] if combined is not None else None
-        if decisions is None:
-            logger().error("启动补检：今日组合状态机重建仍失败，无法安全判断E延迟开仓。")
-            _notify(
-                "buy_result",
-                "🛑 启动后无法恢复今日开仓状态机",
-                "09:00组合缓存缺失且现场重建失败；系统不会盲目开仓，请查看daemon日志。",
-                level="critical",
-            )
-            return
-    if (
-        has_combined_action(decisions, "ALLOW_E_BUY")
-        and now.time() < datetime.time(13, 30)
-        and not _e_retry_running()
-    ):
-        logger().warning(
-            "启动补检：E候选仍在13:30延迟窗口内，恢复E重试。"
-        )
-        _start_e_retry_thread(combined_orders_path, decisions)
 
 
 def job_cancel_unfilled_buy_orders() -> None:
@@ -936,7 +850,7 @@ def job_cancel_unfilled_buy_orders() -> None:
     # （2026-07-14 事故：撤买单把可转债申购单当自家买单撤，order_id=0报错）。
     # "盘前买入"=09:20预挂单(一字板整日排队未成时必须在此撤掉,否则尾盘炸板
     # 会变成回测口径外的买入);"POV平滑"=POV片单(片内90秒自撤,此处兜底残单)。
-    OWN_BUY_PREFIXES = ("A_SYSTEM", "E竞价动态", "盘前买入", "POV平滑")
+    OWN_BUY_PREFIXES = ("A_SYSTEM", "盘前买入", "POV平滑")
     _remark_names = ["order_remark", "m_strRemark", "remark"]
 
     cancelled = failed = skipped = kept_sell = kept_foreign = 0

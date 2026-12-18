@@ -43,7 +43,6 @@ from src.acde_rolling_candidates import (  # noqa: E402
     VariantDefinition,
     a_variants,
     c_variants,
-    e_variants,
     plan_signature,
     previous_close_market_gate,
     strict_signal_pool,
@@ -54,7 +53,6 @@ from src.strict_asof import (  # noqa: E402
     PointInTimeContract,
     audit_point_in_time_frame,
 )
-from src.strategy_e import load_e_spec  # noqa: E402
 from src.utils.config import load_json_config  # noqa: E402
 
 
@@ -87,7 +85,7 @@ def load_config(path: Path) -> dict[str, Any]:
     if bool(payload.get("formal_strategy_auto_apply", True)):
         raise ValueError("ACE滚动优化禁止自动修改正式策略")
     if tuple(payload.get("priority", [])) != FIXED_PRIORITY:
-        raise ValueError("ACE滚动优化腿序必须固定为A>C>E")
+        raise ValueError("ACE滚动优化腿序必须固定为A>C")
     windows = payload.get("windows", {})
     if windows.get("metric_date") != "action_date":
         raise ValueError("三窗口指标必须按action_date归属")
@@ -229,7 +227,6 @@ def write_artifact_manifest(
         ROOT / "config/acde_rolling_optimization.json",
         ROOT / "config/config.json",
         ROOT / "config/strategy_config.json",
-        ROOT / "config/strategy_e_r1_scenarios.json",
         ROOT / "research/optimize_acde_rolling_three_year.py",
         ROOT / "research/build_ac_daily_candidates.py",
         ROOT / "research/certify_current_executable_portfolio.py",
@@ -244,7 +241,6 @@ def write_artifact_manifest(
         ROOT / "src/mechanical_compound.py",
         ROOT / "src/paper_candidate_generator.py",
         ROOT / "src/secret_config.py",
-        ROOT / "src/strategy_e.py",
         ROOT / "src/strict_asof.py",
         ROOT / "src/trading_fees.py",
         ROOT / "src/utils/config.py",
@@ -695,21 +691,18 @@ def run_three_year_optimization(
     system_config = load_json_config(ROOT / "config/config.json")
     analysis_config = system_config["analysis"]
     certification_config = system_config["portfolio_certification"]
-    e_spec = load_e_spec(ROOT)
     baseline_a, candidates_a = a_variants(base_config)
     baseline_c, candidates_c = c_variants(base_config)
-    baseline_e, candidates_e = e_variants(e_spec)
     baselines = {
         item.strategy_leg: item
-        for item in (baseline_a, baseline_c, baseline_e)
+        for item in (baseline_a, baseline_c)
     }
     candidate_definitions = {
         "A": candidates_a,
         "C": candidates_c,
-        "E": candidates_e,
     }
     catalog = variant_catalog_payload(
-        [*baselines.values(), *candidates_a, *candidates_c, *candidates_e]
+        [*baselines.values(), *candidates_a, *candidates_c]
     )
     (output_dir / "variant_catalog.json").write_text(
         json.dumps(catalog, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
@@ -1004,7 +997,7 @@ def run_three_year_optimization(
         "两年确认只否决三年主窗选出的唯一第一名；否决后不得改选三年第二名。",
         "最近半年只在唯一胜者选出后执行失效否决，不参与排名，也不改选第二名。",
         (
-            "当前实盘基准没有三腿共用的涨停数硬门禁；"
+            "当前实盘基准没有A/C共用的涨停数硬门禁；"
             "完整冰点/修复/混沌/主升/高潮/退潮风格路由尚未形成可发布规则。"
         ),
         (
@@ -1133,7 +1126,7 @@ def run_three_year_optimization(
             "limit_up_open_buy_rejected": True,
             "limit_down_close_sell_delayed": True,
             "note": (
-                "A/C/E按买卖各0.1%固定滑点并扣日期化费用。未建模5元最低佣金，"
+                "A/C按买卖各0.1%固定滑点并扣日期化费用。未建模5元最低佣金，"
                 "因此本结果不适合直接外推到很小单笔资金。"
             ),
         },
@@ -1162,7 +1155,7 @@ def metric_table_row(label: str, metric: dict[str, Any]) -> str:
 
 def render_optimization_report(payload: dict[str, Any]) -> str:
     lines = [
-        "# A>C>E 三年滚动优化研究结果",
+        "# A>C 三年滚动优化研究结果",
         "",
         "> 本报告为研究结果，未修改正式策略、发布冻结或实盘BUY出口。",
         "",
@@ -1395,7 +1388,7 @@ def render_report(payload: dict[str, Any]) -> str:
     windows = payload["windows"]
     audits = payload["data_audits"]
     lines = [
-        "# A>C>E 三窗口滚动优化准备报告",
+        "# A>C 三窗口滚动优化准备报告",
         "",
         f"- 状态：{payload['status']}",
         f"- 固定腿序：{' > '.join(payload['priority'])}",
@@ -1432,7 +1425,7 @@ def render_report(payload: dict[str, Any]) -> str:
                 "## 当前阻断",
                 "",
                 "- " + "；".join(payload["blocking_gates"]),
-                "- 数据补齐前保持A/C/E当前正式参数不变。",
+                "- 数据补齐前保持A/C当前正式参数不变。",
                 "",
             ]
         )

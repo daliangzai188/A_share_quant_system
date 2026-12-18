@@ -2,7 +2,7 @@
   "schema_version": 2,
   "mode": "research_only",
   "formal_strategy_auto_apply": false,
-  "priority": ["A", "C", "E"],
+  "priority": ["A", "C"],
   "schedule": {
     "frequency": "monthly",
     "cutoff_policy": "previous_calendar_month_end",
@@ -20,9 +20,9 @@
     "hard_gate_enabled": false,
     "state_reference": "previous_open_day_close",
     "minimum_limit_up_count": 0,
-    "applies_to": ["A", "C", "E"],
+    "applies_to": ["A", "C"],
     "regime_routing_mode": "strategy_internal_filters_frozen",
-    "note": "当前实盘基准没有三腿共用的涨停数>=50硬门禁；统一优化必须复现该基准。市场情绪只允许作为逐腿候选因子。"
+    "note": "当前实盘基准没有两腿共用的涨停数>=50硬门禁；统一优化必须复现该基准。市场情绪只允许作为逐腿候选因子。"
   },
   "replacement_gate": {
     "require_standalone_compound_improvement": true,
@@ -30,8 +30,7 @@
     "minimum_sample_retention": 0.7,
     "minimum_absolute_trades": {
       "A": 40,
-      "C": 25,
-      "E": 35
+      "C": 25
     },
     "maximum_drawdown_worsening_pp": 0.0,
     "require_positive_average_net_return": true
@@ -57,8 +56,7 @@
     "note": "候选空间曾读取过与本轮重叠的历史数据；本轮只能产生研究胜者，不能冒充独立样本外或自动发布。",
     "deduplicate_by_plan_signature": true,
     "A": "当前规则；原相邻桶与排序候选；新增下午首次封板尾部门禁，第一名命中后空仓且不回补",
-    "C": "固定T+3；新增第2~3名龙头仅在跌停压力<30或分段非冰点时启用的双因子候选",
-    "E": "当前V14固定R1并集、换手率高/封单比例低等权分位排序与退出；保留四项单项门禁，并冻结成交额倍率1.2~2且炸板2~3次时直接空仓的AND无回补门禁"
+    "C": "固定T+3；新增第2~3名龙头仅在跌停压力<30或分段非冰点时启用的双因子候选"
   },
   "execution": {
     "initial_cash": 500000.0,
@@ -73,7 +71,6 @@
     "stress_slippage_rates": [0.002, 0.005, 0.01],
     "a_hold_rule": "T+1开盘买入，T+2收盘卖出",
     "c_hold_rule": "T+1开盘买入，T+3收盘卖出",
-    "e_hold_rule": "T+1开盘买入，按冻结E规则收盘卖出",
     "static_plan_preempts_lower_priority_even_when_unfilled": true,
     "exit_day_remains_occupied": true,
     "fees_slippage_t1_limit_rules_frozen": true

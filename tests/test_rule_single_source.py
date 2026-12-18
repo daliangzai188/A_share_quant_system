@@ -68,7 +68,7 @@ class RuleSingleSourceTests(unittest.TestCase):
         from src.portfolio_ace_m import ACE_LEG_PRIORITY, first_leg_to_open
 
         self.assertIs(FIXED_PRIORITY, ACE_LEG_PRIORITY)
-        self.assertEqual(ACE_LEG_PRIORITY, ("A", "C", "E"))
+        self.assertEqual(ACE_LEG_PRIORITY, ("A", "C"))  # E 于2026-12-18删除
         calls = []
 
         def opener(leg, result):
@@ -82,8 +82,9 @@ class RuleSingleSourceTests(unittest.TestCase):
                                             "E": opener("E", True)}), "C")
         self.assertEqual(calls, ["A", "C"])
         calls.clear()
-        self.assertIsNone(first_leg_to_open({"E": opener("E", False), "A": opener("A", False)}))
-        self.assertEqual(calls, ["A", "E"])
+        # 已删除的 E 即使给了开仓函数也不会被调用
+        self.assertIsNone(first_leg_to_open({"E": opener("E", True), "A": opener("A", False)}))
+        self.assertEqual(calls, ["A"])
 
     def test_src_never_imports_scripts(self) -> None:
         imports = pm.import_edges(self.files, strings=False)
@@ -183,13 +184,11 @@ class MarketRulesMatchLegacyTests(unittest.TestCase):
             self.assertEqual(quality_code(value), expected, value)
 
     def test_segment_same_as_old_copies(self) -> None:
-        from src.e_signal_inputs import classify_segment
         from src.market_rules import market_segment
 
         for code in STOCK_CODES + ["900901.SH", "200002.SZ", "", "600000"]:
             expected = _legacy_segment(code)
             self.assertEqual(market_segment(code), expected, code)
-            self.assertEqual(classify_segment(code), expected, code)
 
     def test_limit_pct_unchanged_for_normal_stocks(self) -> None:
         from src.daemon.plans import _limit_up_pct_for_stock

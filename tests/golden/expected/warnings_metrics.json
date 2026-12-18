@@ -2,28 +2,23 @@
  "combo_drawdown": {
   "as_of": "20261110",
   "peak": "20260817",
-  "value": "-0.2274116695702747"
+  "value": "-0.2198957804192474"
  },
  "combo_relative": {
   "as_of": "20261110",
   "days_behind": 0,
-  "value": "0.25260333126094436"
+  "value": "0.39183410338152025"
  },
  "factor_health": {
   "A": {
-   "line": "0.0053908558571433597",
+   "line": "0.0052084873294765159",
    "months_below": 4,
    "value": "0.00052106005674763117"
   },
   "C": {
-   "line": "-0.0047430018820886584",
+   "line": "-0.0049118122258232739",
    "months_below": 0,
    "value": "0.016656858570970708"
-  },
-  "E": {
-   "line": "-0.0071186617149196912",
-   "months_below": 0,
-   "value": "0.012854973338673277"
   }
  },
  "legs": {
@@ -37,15 +32,10 @@
    "trades": 46,
    "value": "3.519480633581086"
   },
-  "E": {
-   "as_of": "20261102",
-   "trades": 35,
-   "value": "3.9706191018761636"
-  },
   "M": {
    "as_of": "20261028",
-   "trades": 28,
-   "value": "2.4362954190938444"
+   "trades": 30,
+   "value": "2.9959850546934685"
   }
  },
  "m_recent": {
@@ -53,25 +43,25 @@
   "max_loss_streak": 5,
   "streak": 4,
   "streak_from": "20260825",
-  "trades": 174,
-  "window_from": "20260611",
-  "window_return": "-0.019351623740136659",
+  "trades": 176,
+  "window_from": "20260624",
+  "window_return": "-0.077623013176579492",
   "window_trades": 10,
-  "worst_window_return": "-0.36199999999999999"
+  "worst_window_return": "-0.25900000000000001"
  },
  "replay": {
-  "ace_m_multiple": "314424.02077731933",
-  "ace_only_multiple": "30013.525117056019",
+  "ace_m_multiple": "84807.016248423519",
+  "ace_only_multiple": "4644.7072793855605",
   "end": "20261110",
   "m_reference_error_days": 0,
   "m_reference_errors_recent": [],
-  "m_trades": 174,
+  "m_trades": 176,
   "start": "20191202"
  },
  "shadow_drawdown": {
   "as_of": "20261110",
   "peak": "20260810",
-  "value": "-0.33664142811031517"
+  "value": "-0.3128270618333483"
  },
  "signals": {
   "as_of": "20261110",
@@ -79,7 +69,6 @@
   "last": {
    "A": "20261110",
    "C": "20261009",
-   "E": "20261102",
    "M": "20261028"
   },
   "last_any": "20261110",

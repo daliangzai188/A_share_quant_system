@@ -1,14 +1,12 @@
 #!/usr/bin/env python3
 """分别认证方案甲 v1 历史回放和现行 ACE 三笔确认判定。
 
-方案甲 = 当前A>C>E + 三处改动（2026-09-19用户批准）：
-1. A主池封单比例加0.1%-0.3%档（等价研究变体A_FD_LOWER_ADJACENT）；
-2. E每日第一名处于全市场涨停不超过30只时空仓（等价E_RISK_EXCLUDE_LIMIT_UP_LT30）；
-3. 组合层停手：影子净值（正式A/C/E、不含D、不停手）滞后6个交易日低于其60日均线时，
-   A/C/E在该历史基准中当天不开新仓（唯一定义见src/equity_curve_stop.py）。
+方案甲 = 2026-09-19用户批准的A主池封单比例加0.1%-0.3%档（等价研究变体A_FD_LOWER_ADJACENT）
++ 组合层停手：影子净值（正式A/C、不停手）滞后6个交易日低于其60日均线时，A/C在该历史基准中
+当天不开新仓（唯一定义见src/equity_curve_stop.py）。E于2026-12-18删除（挑规则前后都没有
+预测性），D于2026-12-15删除，本证书按A>C重新锁定。
 
-
-现行判定单独使用含修复过滤的 E 影子账。验证全历史每日收盘可见数据、
+现行判定使用同一份A/C影子账。验证全历史每日收盘可见数据、
 批量判定与独立现金账本算法一致。v1 收益仍只属于历史基准。
 任一检查失败即抛错，不写PASS证书。
 """
@@ -61,6 +59,8 @@ from research.live_certification import (  # noqa: E402
 )
 from src.utils.config import load_json_config  # noqa: E402
 from src.portfolio_ace_m import (  # noqa: E402
+    ALL_LEGS,
+    EXIT_ONLY_LEGS,
     FRAMEWORK_ACE_M_L,
     GATE_FULL,
     GATE_REDUCED,
@@ -76,42 +76,40 @@ CUTOFF = "20260831"
 SCENARIO = "acde_plan_jia_stop_gate_20260919"
 RELEASE_ID = "ACDE_PLAN_JIA_STOP_GATE_20260919"
 A_RELEASE_ID = "A_FD_0_1PCT_EXTENSION_20260919_JIA"
-E_RELEASE_ID = "E_WEAK_MARKET_LT30_NO_TRADE_20260919_JIA"
 OUTPUT_ROOT = ROOT / "reports/current_portfolio_alignment/acde_plan_jia_20260919"
 LIVE_CERTIFICATION_PATH = ROOT / "reports/current_portfolio_alignment/return_first_live_certification.json"
 LIVE_REPORT_PATH = ROOT / "reports/current_portfolio_alignment/return_first_portfolio_report.md"
 TOLERANCE = 1e-9
 
-# 第一次运行（--measure-only）得到的数字锁定于此；之后每次认证必须逐位复现。
+# 2026-12-18 删除 E 后，以旧版 261da754 仅清空 E 计划独立复核。
+# A、C 计划指纹未变。v1 仍按停手时不开仓计算，现行三笔确认另行逐日锁定。
 EXPECTED_GATED_COMBO: dict[str, Any] | None = {
-    "trade_count": 179,
-    "win_rate": 0.7094972067039106,
-    "avg_account_return": 0.05207858790989536,
-    "median_account_return": 0.03132265631336639,
-    "equity_multiple": 4369.036737559196,
-    "max_drawdown": -0.20953309682221255,
-    "max_profit": 0.47625292237585115,
-    "max_loss": -0.17603419610450732,
-    "profit_loss_ratio": 2.177308937224374,
+    "trade_count": 151,
+    "win_rate": 0.6754966887417219,
+    "avg_account_return": 0.05205270263831524,
+    "median_account_return": 0.032045609536894615,
+    "equity_multiple": 1144.651836701061,
+    "max_drawdown": -0.2157909876489854,
+    "max_profit": 0.47625274654221283,
+    "max_loss": -0.17603413068194484,
+    "profit_loss_ratio": 2.420241908158292,
     "max_consecutive_losses": 4,
     "leg_counts": {
-        "A": 92,
-        "C": 62,
-        "E": 25
+        "A": 90,
+        "C": 61,
     }
 }
-EXPECTED_STOP_DAYS_IN_WINDOW: int | None = 7
+EXPECTED_STOP_DAYS_IN_WINDOW: int | None = 59
 
 # 现行版单独锁定全部判定（含预热和窗口之前的停手、恢复），不得替换上述历史锚点。
 EXPECTED_CURRENT_GATE = {
     "method_id": "shadow_nav_lag6_ma60_closed3_v2",
     "confirmation_trades": 3,
     "history_days": 1858,
-    # 2026-12-16 低于 1 元取消候选：影子账去掉 2023-05-29 C 000656（收盘 0.95 元），347→346；逐日判定指纹不变。
-    "executed_trades": 346,
-    "stop_days": 397,
-    "stop_days_in_window": 0,
-    "daily_decisions_sha256": "d1db37b2fb53b496fbafee76bc0bb04afb36f9df8f321a48acf8eef94450fa72",
+    "executed_trades": 325,
+    "stop_days": 461,
+    "stop_days_in_window": 61,
+    "daily_decisions_sha256": "829b26e6a5be5ea822a7687960c14ac410e8f6ee184c6bdbe4a34be15e1972dc",
 }
 
 CONFIG_FILES = [
@@ -119,11 +117,10 @@ CONFIG_FILES = [
     "config/config.json",
     "config/research/research.json",
     "config/strategy_config.json",
-    "config/strategy_e_r1_scenarios.json",
 ]
 # 认证覆盖的代码（2026-11-15 起自动列出）：认证脚本本身和实盘交易入口（守护进程及它按名字调起的收盘流水线脚本、
 # QMT里的交易引擎）按导入关系能走到的全部模块，加上这些模块所在包的 __init__.py。以前是手写清单，重构拆出的
-# 新模块（ac_rules、acde_plan、e_signal_inputs、portfolio_ace_m 等）没有进清单，改了它们证书也发现不了。
+# 新模块（ac_rules、acde_plan、portfolio_ace_m 等）没有进清单，改了它们证书也发现不了。
 # tests/test_certification_scope.py 核对证书里的清单和校验码与当前代码一致：代码一改就要重新认证。
 CODE_ROOTS = ("research.certify_plan_jia_release", "scripts.trading_daemon", "qmt_inner.engine", "qmt_inner.protocol")
 # 证书不覆盖的内容（如实写进证书，不能把这张PASS当成ACE+M的完整上线认证）
@@ -211,7 +208,7 @@ def joint_targets_match() -> bool:
     return True
 
 
-def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec: Mapping[str, Any]) -> dict[str, bool]:
+def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any]) -> dict[str, bool]:
     profiles = strategy["candidate_filters"]["condition_profiles"]
     fd_values = sorted(
         next(c["value"] for c in p["conditions"] if c["column"] == "fd_ratio_bucket") for p in profiles
@@ -222,7 +219,6 @@ def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec:
         for p in profiles
     )
     stop = runtime.get("equity_curve_stop", {})
-    gate = e_spec["entry_gate"]
     certification = runtime["portfolio_certification"]
     return {
         "a_release_id": strategy.get("release_id") == A_RELEASE_ID
@@ -230,10 +226,6 @@ def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec:
         "a_three_core_profiles_fd_0_1_to_1pct": fd_values == ["0_1pct_0_3pct", "0_3pct_0_5pct", "0_5pct_1pct"],
         "a_profiles_keep_lt5_chain8_15": same_shape,
         "a_fallback_unchanged": strategy["candidate_filters"]["fallback_when_primary_empty"].get("enabled") is True,
-        "e_release_id": e_spec.get("release_id") == E_RELEASE_ID,
-        "e_limit_up_gate_120_180_and_lt_30": gate["exclude_values"].get("limit_up_count_bucket") == ["120_180", "lt_30"],
-        "e_gate_after_first_pick_no_fallback": gate.get("apply_after_daily_first_pick") is True
-        and gate.get("fallback_to_second_candidate") is False,
         "stop_enabled": stop.get("enabled") is True,
         "stop_ma60_lag6": int(stop.get("ma_window", -1)) == 60 and int(stop.get("lag_trading_days", -1)) == 6,
         "stop_history_start_20190101": str(stop.get("history_start")) == "20190101",
@@ -243,7 +235,9 @@ def rule_checks(runtime: Mapping[str, Any], strategy: Mapping[str, Any], e_spec:
         "joint_a_l_targets_and_streak": joint_targets_match(),
         "certification_release_id": certification.get("release_id") == RELEASE_ID,
         "certification_expected_scenario": certification.get("certification_expected_scenario") == SCENARIO,
-        "priority_a_c_e": list(certification.get("strategy_priority_order", [])) == ["A", "C", "E"],
+        "priority_a_c": tuple(certification.get("strategy_priority_order", ())) == FIXED_PRIORITY == ("A", "C"),
+        "shadow_a_c": stop_rule.SHADOW_LEGS == stop_rule.BLOCKED_LEGS == ("A", "C"),
+        "e_exit_only": "E" not in ALL_LEGS and "E" in EXIT_ONLY_LEGS,
     }
 
 
@@ -326,9 +320,8 @@ def current_gate_alignment(shadow, window_dates, *, ma_window: int, lag: int) ->
 def run(measure_only: bool) -> dict[str, Any]:
     runtime = load_json_config(ROOT / "config/config.json")
     strategy = load_json_config(ROOT / "config/strategy_config.json")
-    e_spec = load_json_config(ROOT / "config/strategy_e_r1_scenarios.json")
     settings = load_settings(runtime, ROOT)
-    checks = rule_checks(runtime, strategy, e_spec)
+    checks = rule_checks(runtime, strategy)
     if not all(checks.values()):
         raise RuntimeError(f"方案甲正式配置检查未通过：{[k for k, v in checks.items() if not v]}")
 
@@ -338,8 +331,7 @@ def run(measure_only: bool) -> dict[str, Any]:
     context = formal_context(monthly, paths, window)
     execution = _execution_kwargs(monthly)
 
-    # ① 本证书锁定方案甲v1。新框架的E修复过滤不得混进旧v1停手净值；
-    # 使用生产对账已有的旧规则参照实际重建旧E和净值，绝不沿用旧结果文件。
+    # ① 本证书锁定方案甲v1（A/C影子账），每次实际重建影子净值，绝不沿用旧结果文件。
     with tempfile.TemporaryDirectory(prefix="jia_shadow_") as work:
         shadow = build_shadow_replay(
             project_root=ROOT,
@@ -349,12 +341,8 @@ def run(measure_only: bool) -> dict[str, Any]:
             start=settings.history_start,
             end=CUTOFF,
             work_dir=Path(work),
-            include_legacy_alignment=True,
         )
-        legacy_shadow = shadow.get("legacy_alignment_shadow")
-        if portfolio_framework(runtime) == FRAMEWORK_ACE_M_L and legacy_shadow is None:
-            raise RuntimeError("新框架未提供独立旧E参照，不能认证方案甲v1")
-        nav = (legacy_shadow if legacy_shadow is not None else shadow)["nav"]
+        nav = shadow["nav"]
     nav_dates = [str(d) for d in nav.index]
     allowed_all = allowed_action_dates(
         nav_dates, nav.to_numpy(), ma_window=settings.ma_window, lag=settings.lag_trading_days
@@ -374,12 +362,12 @@ def run(measure_only: bool) -> dict[str, Any]:
         raise RuntimeError(f"实盘判定与认证逐日判定不一致：{live_mismatch[:5]}")
     stop_dates = [d for d in window_dates if d not in allowed_all]
 
-    # 现行判定必须使用当前 E 影子账，不能误用上面的历史基准。
+    # 现行三笔确认判定使用同一份A/C影子账。
     current_gate = current_gate_alignment(
         shadow, window_dates, ma_window=settings.ma_window, lag=settings.lag_trading_days,
     )
 
-    # ③ 正式计划（A/C/E来自方案甲正式配置），两次独立构建。
+    # ③ 正式计划（A/C来自方案甲正式配置），两次独立构建。
     baselines, _candidates = _variant_sets()
 
     def build() -> dict[str, pd.DataFrame]:
@@ -391,13 +379,13 @@ def run(measure_only: bool) -> dict[str, Any]:
                 cutoff=CUTOFF,
                 outcome_cache=cache,
             )
-            for leg in ("A", "C", "E")
+            for leg in FIXED_PRIORITY
         }
         return plans
 
     first, second = build(), build()
     deterministic_plans = all(
-        plan_signature(first[leg]) == plan_signature(second[leg]) for leg in ("A", "C", "E")
+        plan_signature(first[leg]) == plan_signature(second[leg]) for leg in FIXED_PRIORITY
     )
 
     def replay(plans: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
@@ -433,8 +421,8 @@ def run(measure_only: bool) -> dict[str, Any]:
         "stop_day_ratio_in_window": len(stop_dates) / len(window_dates),
         "gated_combo_metrics": json_safe(gated),
         "ungated_combo_metrics_same_rules": json_safe(ungated),
-        "plan_counts": {leg: int(len(first[leg])) for leg in ("A", "C", "E")},
-        "plan_signatures": {leg: plan_signature(first[leg]) for leg in ("A", "C", "E")},
+        "plan_counts": {leg: int(len(first[leg])) for leg in FIXED_PRIORITY},
+        "plan_signatures": {leg: plan_signature(first[leg]) for leg in FIXED_PRIORITY},
         "rule_checks": checks,
         "live_decision_equals_certification_every_window_day": True,
         "no_entry_on_stop_days": True,
@@ -453,7 +441,7 @@ def run(measure_only: bool) -> dict[str, Any]:
         raise RuntimeError("现行 ACE 三笔确认判定与全历史锁定值不一致，拒绝写出PASS证书")
 
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
-    for leg in ("A", "C", "E"):
+    for leg in FIXED_PRIORITY:
         first[leg].to_csv(OUTPUT_ROOT / f"{leg.lower()}_plans.csv", index=False, encoding="utf-8-sig")
     gated_detail.to_csv(OUTPUT_ROOT / "combo_trades.csv", index=False, encoding="utf-8-sig")
     pd.DataFrame({"action_date": nav_dates, "shadow_nav": nav.to_numpy(),
@@ -468,7 +456,7 @@ def run(measure_only: bool) -> dict[str, Any]:
     input_files = [
         str(Path(paths[key]).relative_to(ROOT))
         for key in ("strict_feature_pool", "market_sentiment", "trade_calendar")
-    ] + [str((OUTPUT_ROOT / name).relative_to(ROOT)) for name in ("a_plans.csv", "c_plans.csv", "e_plans.csv", "combo_trades.csv", "shadow_nav_and_gate.csv")]
+    ] + [str((OUTPUT_ROOT / name).relative_to(ROOT)) for name in ("a_plans.csv", "c_plans.csv", "combo_trades.csv", "shadow_nav_and_gate.csv")]
     payload = {
         "schema_version": 1,
         "status": "PASS",

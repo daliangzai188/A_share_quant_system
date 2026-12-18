@@ -18,8 +18,8 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
         )
         self.assertEqual(config["mode"], "research_only")
         self.assertFalse(config["live_release_allowed"])
-        self.assertEqual({item["leg"] for item in config["variants"]}, {"A", "C", "E"})
-        for leg in ("A", "C", "E"):
+        self.assertEqual({item["leg"] for item in config["variants"]}, {"A", "C"})
+        for leg in ("A", "C"):
             baseline = [
                 item
                 for item in config["variants"]
@@ -35,9 +35,11 @@ class FiveYearNestedWalkForwardTests(unittest.TestCase):
         )
         research.variants = research.config["variants"]
         research._validate_config()
-        research.variants.append({"id": "retired", "leg": "D", "entry_model": "t1_open"})
-        with self.assertRaisesRegex(ValueError, "A/C/E"):
-            research._validate_config()
+        for retired in ("D", "E"):
+            research.variants = list(research.config["variants"])
+            research.variants.append({"id": "retired", "leg": retired, "entry_model": "t1_open"})
+            with self.assertRaisesRegex(ValueError, "A/C"):
+                research._validate_config()
 
     def test_research_builder_rejects_live_processed_directory(self) -> None:
         with self.assertRaisesRegex(ValueError, "完全隔离"):

@@ -4,7 +4,7 @@
 文件作用：
 1. T 日收盘后先生成 A 严格策略候选。
 2. B策略已彻底删除，不参与候选、买入或自动卖出。
-3. A无选中标的时直接尝试C，最终由组合状态机按A>C>E真实开仓日统一裁决。
+3. A无选中标的时直接尝试C，最终由组合状态机按A>C真实开仓日统一裁决（E 2026-12-18 删除）。
 4. 输出每日候选、计划委托、人工复核清单、历史成交参考和操作清单。
 
 本脚本只使用本地 CSV 和本地配置，不接实盘，不调用 QMT，不下真实订单。
@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import copy
 import sys
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,7 +24,6 @@ PROJECT_ROOT = Path(__file__).absolute().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.e_signal_inputs import e_position_block_reason, load_position_records, next_trade_day
 from src.ac_rules import (
     c_selection_config,
     condition_text,
@@ -38,6 +38,38 @@ from src.strategy_c_exit import resolve_c_exit_decision
 from src.trade_replay import ConservativeTradeReplay, ReplayRule
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.logger import setup_logger
+
+
+CALENDAR_PATH = PROJECT_ROOT / "data" / "raw" / "trade_calendar.csv"
+
+
+def load_open_dates() -> list[str]:
+    """交易日历里的开市日（2026-12-18 删除 E 时从 src/e_signal_inputs.py 原样搬来）。"""
+    if not CALENDAR_PATH.exists():
+        return []
+    try:
+        cal = pd.read_csv(CALENDAR_PATH, dtype={"cal_date": str})
+        if "is_open" in cal.columns:
+            cal = cal[cal["is_open"].astype(str).isin({"1", "1.0", "True", "true"})]
+        return sorted(cal["cal_date"].astype(str).tolist())
+    except Exception:
+        return []
+
+
+def next_trade_day(date_str: str, n: int = 1) -> str:
+    """date_str 之后第 n 个交易日（2026-12-18 删除 E 时从 src/e_signal_inputs.py 原样搬来）。"""
+    dates = load_open_dates()
+    future = [d for d in dates if d > date_str]
+    if len(future) >= n:
+        return future[n - 1]
+    # 降级：按自然日跳过周末
+    cur = datetime.strptime(date_str, "%Y%m%d").date()
+    count = 0
+    while count < n:
+        cur += timedelta(days=1)
+        if cur.weekday() < 5:
+            count += 1
+    return cur.strftime("%Y%m%d")
 
 
 def parse_args() -> argparse.Namespace:
@@ -585,7 +617,7 @@ def estimate_planned_order(
     planned_order_date = str(selected.get("historical_reference_next_trade_date", "") or "")
     live_order_enabled = False
     if live_plan_mode:
-        # 实盘计划模式：信号日当晚没有次日开盘价，参考价用信号日涨停收盘价（与E口径一致）。
+        # 实盘计划模式：信号日当晚没有次日开盘价，参考价用信号日涨停收盘价。
         # selected 行经过策略过滤后不含价格列，由调用方从 all_candidates 按
         # ts_code+signal_date 反查 limit_close 传入 reference_price_fallback。
         # 实际下单时 resize_buy_orders_for_live_account 会按实时行情和账户资金重算股数，
@@ -594,7 +626,7 @@ def estimate_planned_order(
             reference_price = to_float(selected.get("limit_close", selected.get("close", 0.0)))
         if reference_price <= 0:
             reference_price = float(reference_price_fallback or 0.0)
-        # 单笔限额与 E/执行层同一口径，种子金额不超过 live_trade.max_single_order_amount。
+        # 单笔限额与执行层同一口径，种子金额不超过 live_trade.max_single_order_amount。
         # 注意 config 参数是策略配置（无 trade_mode/live_trade），限额必须读运行时配置。
         rt_cfg = runtime_config or {}
         if str(rt_cfg.get("trade_mode", "")).lower() == "live":
@@ -603,7 +635,7 @@ def estimate_planned_order(
             if max_single > 0:
                 planned_amount = min(planned_amount, max_single)
         # 计划执行日=信号日的下一交易日；组合状态机按 planned_order_date==today 校验，
-        # 防止收盘流水线失败后第二天误执行陈旧计划（E 的 planned_buy_date 同款保护）。
+        # 防止收盘流水线失败后第二天误执行陈旧计划。
         planned_order_date = next_trade_day(signal_date, 1)
         live_order_enabled = True
     round_lot = int(paper_trade.get("round_lot_size", 100))
@@ -710,7 +742,7 @@ def build_checklist(
                     "signal_date": signal_date,
                     "strategy_leg": "NONE",
                     "operation_status": "NO_SELECTED",
-                    "next_action": "A/C均无可用候选，今日不生成该层买入计划；组合状态机继续检查E。",
+                    "next_action": "A/C均无可用候选，今日不生成该层买入计划。",
                     "a_candidate_count": int(len(a_candidates)),
                     "c_candidate_count": int(len(c_candidates)),
                     "c_rejected_by_filter_count": int(len(c_rejected)),
@@ -1059,42 +1091,6 @@ def main() -> None:
     for name, path in paths.items():
         print(f"- {name}: {path}")
     print(checklist.to_string(index=False))
-
-    _print_e_status(signal_date, planned_orders, args.runtime_config)
-
-
-def _print_e_status(
-    signal_date: str, planned_orders: pd.DataFrame, runtime_config_path: str | Path | None = None,
-) -> None:
-    """在每日操作台末尾打印 E 策略状态预览。"""
-    print()
-    print("─" * 50)
-    print("  策略 E 状态预览（板块neutral + 双因子排序）")
-    print("─" * 50)
-
-    # 检查 A/C 是否生成了计划委托
-    if not planned_orders.empty:
-        print("  A/C 今日已生成计划委托 → E 不触发（资金被 A/C 占用）")
-        print("─" * 50)
-        return
-
-    try:
-        positions = load_position_records(PROJECT_ROOT / "data" / "processed" / "positions.json")
-        config = load_json_config(runtime_config_path or PROJECT_ROOT / "config" / "config.json")
-        blocker = e_position_block_reason(positions, config)
-    except (OSError, ValueError, TypeError, AttributeError) as exc:
-        blocker = f"E无法核实持仓或组合配置，禁止开仓：{exc}"
-    if blocker:
-        print(f"  {blocker}")
-        print("─" * 50)
-        return
-
-    print("  A/C 今日无委托，ACE 无旧仓 → E 可能触发，仍须核对同票、可用资金及总仓位")
-    print(f"  请收盘后运行（15:30+）：")
-    print(f"    python scripts/run_strategy_e_signal.py --signal-date {signal_date}")
-    print("  E 条件：segment_retreat_state_bucket=neutral + 非ST + 成交可靠 → 按换手率和封单金额/流通市值等权排名选1只")
-    print("  E 执行：T+1开盘按当日ACE目标及硬顶买入，按命中R1规则在T+2或T+3收盘卖出")
-    print("─" * 50)
 
 
 if __name__ == "__main__":

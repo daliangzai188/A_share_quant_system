@@ -12,7 +12,7 @@
     "mechanical_compound_standard_id": "A_SYSTEM_MECHANICAL_COMPOUND_V1",
     "official_portfolio_certifier": "research/certify_plan_jia_release.py",
     "official_portfolio_certifier_status": "REQUIRES_PLAN_JIA_REVALIDATION",
-    "policy_note": "所有策略收益研究必须使用严格point-in-time数据和单账户逐笔机械复利。候选能由信号时点因子量化、数据审计无异常、回测可成功复现且正式逻辑与回测逐笔对齐时，优先选择固定A>C>E组合复利最高者；风险、回撤、样本和过拟合继续完整披露，但不作为先验收益否决门。"
+    "policy_note": "所有策略收益研究必须使用严格point-in-time数据和单账户逐笔机械复利。候选能由信号时点因子量化、数据审计无异常、回测可成功复现且正式逻辑与回测逐笔对齐时，优先选择固定A>C组合复利最高者；风险、回撤、样本和过拟合继续完整披露，但不作为先验收益否决门。"
   },
   "strategy_s": {
     "file_role": "策略S深市/创业板动量补充策略配置。S 独立于 ACE，只能在组合空闲且通过实盘口径认证后接入真实下单。",

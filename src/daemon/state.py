@@ -17,7 +17,7 @@ from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.trade_intent_store import TradeIntentStore
 from src.strategy_identity import normalize_strategy_leg, normalize_strategy_record
-from src.portfolio_ace_m import ALL_LEGS, position_in_family
+from src.portfolio_ace_m import ALL_LEGS, EXIT_ONLY_LEGS, position_in_family
 from src.daemon.common import (
     EXIT_EXECUTION_STATE_FILE,
     PENDING_BUY_FILE,
@@ -75,8 +75,11 @@ def save_positions(positions: list[dict[str, Any]]) -> None:
 
 _ACTIVE_AUTO_STRATEGY_LEGS = frozenset(ALL_LEGS)
 # 退役策略只保留旧委托与持仓的核对、恢复和退出，禁止启动买入或参与新策略统计。
-_EXIT_ONLY_LEGS = frozenset({"D"})
+_EXIT_ONLY_LEGS = frozenset(EXIT_ONLY_LEGS)
 _MANAGED_EXIT_LEGS = _ACTIVE_AUTO_STRATEGY_LEGS | _EXIT_ONLY_LEGS
+# 09:30前不挂止盈的历史腿：D从来没有09:20止盈预挂，沿用原来的时间下限。
+# E（2026-12-18删除）在用时有09:20止盈预挂，删除后剩下的旧仓照原样预挂，退出方式不变。
+_PRE_OPEN_TAKEPROFIT_EXCLUDED_LEGS = frozenset({"D"})
 
 
 def _position_exit_ledger_quantity(position: dict[str, Any]) -> int:
@@ -148,7 +151,7 @@ def _strategy_identity_aliases(
 ) -> set[str]:
     """返回本系统策略持仓的代码身份集。
 
-    family：None=全部策略；"ACE"=A/C/E（含历史仓，不含M/L）；"M"=只看M（2026-11-12 ACE+M 并行持仓）。
+    family：None=全部策略；"ACE"=A/C（含退役E等历史仓，不含M/L）；"M"=只看M（2026-11-12 ACE+M 并行持仓）。
     """
 
     check_date = str(preexisting_on or "").replace("-", "")[:8]
@@ -1021,7 +1024,7 @@ def clear_pending_buys() -> None:
 
 
 def _append_pending_buys(new_orders: list[dict[str, Any]]) -> None:
-    """在同一文件锁内追加已受理委托，避免竞价/E/确认线程互相覆盖。"""
+    """在同一文件锁内追加已受理委托，避免竞价/补挂/确认线程互相覆盖。"""
 
     with _pending_buy_lock:
         existing = load_pending_buys()

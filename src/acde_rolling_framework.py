@@ -1,7 +1,7 @@
-"""A/C/E滚动研究的窗口、真实开仓日与精确现金回放框架。
+"""A/C滚动研究的窗口、真实开仓日与精确现金回放框架。
 
 本模块只提供研究口径，不读取或改写生产策略。月度流程只使用36个完整自然月主窗口；
-旧三窗口函数仅为历史证书兼容。所有组合统一按 ``A>C>E``、真实 ``action_date``、
+旧三窗口函数仅为历史证书兼容。所有组合统一按 ``A>C``（E 2026-12-18 删除）、真实 ``action_date``、
 退出日占资、真实现金、申报股数和最低佣金评估。
 """
 
@@ -20,7 +20,7 @@ from src.market_rules import market_segment, orderable_buy_quantity
 from src.trading_fees import stamp_tax_rate_for_date
 
 
-FIXED_PRIORITY = ACE_LEG_PRIORITY  # 固定腿序 A>C>E，唯一出处在 src.portfolio_ace_m
+FIXED_PRIORITY = ACE_LEG_PRIORITY  # 固定腿序 A>C，唯一出处在 src.portfolio_ace_m
 TOLERANCE = 1e-12
 
 
@@ -263,12 +263,12 @@ def replay_action_date_portfolio(
     normalized_legs = tuple(str(value).strip().upper() for value in legs)
     if len(normalized_legs) == len(FIXED_PRIORITY):
         if normalized_priority != FIXED_PRIORITY or set(normalized_legs) != set(FIXED_PRIORITY):
-            raise ValueError("三腿组合priority必须严格固定为A>C>E")
+            raise ValueError("组合priority必须严格固定为A>C")
     elif len(normalized_legs) == 1:
         if normalized_priority != normalized_legs:
             raise ValueError("单腿回放priority必须与唯一策略腿一致")
     else:
-        raise ValueError("统一回放只接受完整A>C>E组合或单腿独立回放")
+        raise ValueError("统一回放只接受完整A>C组合或单腿独立回放")
     dates = tuple(sorted({normalize_date(value) for value in action_dates}))
     maps = {
         leg: plan_map(legs[leg], leg, calendar_dates=dates)
@@ -625,12 +625,12 @@ def replay_action_date_cash_portfolio(
     normalized_legs = tuple(str(value).strip().upper() for value in legs)
     if len(normalized_legs) == len(FIXED_PRIORITY):
         if normalized_priority != FIXED_PRIORITY or set(normalized_legs) != set(FIXED_PRIORITY):
-            raise ValueError("三腿现金组合priority必须严格固定为A>C>E")
+            raise ValueError("现金组合priority必须严格固定为A>C")
     elif len(normalized_legs) == 1:
         if normalized_priority != normalized_legs:
             raise ValueError("单腿现金回放priority必须与唯一策略腿一致")
     else:
-        raise ValueError("现金回放只接受完整A>C>E组合或单腿独立回放")
+        raise ValueError("现金回放只接受完整A>C组合或单腿独立回放")
     if initial_cash <= 0:
         raise ValueError("初始现金必须大于0")
     if not 0 < position_pct <= max_position_pct <= 1:
@@ -818,7 +818,7 @@ def evaluate_three_window_replacement(
     candidate_legs = dict(baseline_legs)
     candidate_legs[normalized_leg] = candidate_leg.copy()
     if set(baseline_legs) != set(FIXED_PRIORITY):
-        raise ValueError("逐腿替换必须同时提供A/C/E三条腿")
+        raise ValueError("逐腿替换必须同时提供A/C两条腿")
 
     dates = open_dates(calendar, windows.main.start, windows.main.end)
     baseline_leg_detail = standalone_replay(

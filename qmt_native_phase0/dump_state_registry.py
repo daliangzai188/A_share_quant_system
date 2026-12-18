@@ -8,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import qn_state_sink as q
 
 patterns = sys.argv[1:] or [r'^reports/equity_curve_stop/', r'^data/state/[^/]+\.json$', r'^qn_state/equity_stop/',
-                            r'^reports/live_trade/combined/', r'^reports/strategy_e/', r'^reports/account_risk_shadow/',
+                            r'^reports/live_trade/combined/', r'^reports/account_risk_shadow/',
                             r'^reports/execution_tracking/']
 reg = q.WinRegistry('live')
 sink = q.StateSink(reg, mode='live')

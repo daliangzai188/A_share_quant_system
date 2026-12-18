@@ -12,18 +12,21 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
 
   python3 tools/qmt_switch_check.py --release 发布号 --confirm3-reference 独立回放判定.json
      仅用于含 D 的旧版迁移到三笔确认，两版均已持仓、同为停手。默认仍逐字比较。
+  python3 tools/qmt_switch_check.py --release 发布号 --retire-e-reference 独立回放判定.json
+     仅用于删除 E（2026-12-18）的换版：换版前用新代码在数据副本上独立算出⑬判定，
+     期望值 = 旧日志去掉 E 的那一步和 E 说明行、计划框按 A>C 改写、⑬换成独立判定，其余逐行比较。
 
 核对项（全部满足才算通过）：
   1. 新版本以实盘模式启动；交易恢复门禁通过；推送了“✅ 程序与账户已恢复正常”；启动后的日志里没有 Traceback。
-  2. 启动后补跑的收盘流水线 14 步全部完成（目标日就是启动后第一次流水线的目标日）。
-  3. 和换版前同一目标日最后一次完成的流水线逐项相同：14 步名单、各步结果行（采集、涨停数据、清洗、动态特征、成交概率、
+  2. 启动后补跑的收盘流水线全部步骤完成（删除 E 后 13 步，之前 14 步；目标日就是启动后第一次流水线的目标日）。
+  3. 和换版前同一目标日最后一次完成的流水线逐项相同：步骤名单、各步结果行（采集、涨停数据、清洗、动态特征、成交概率、
      增强因子、A/C、M 信号）、⑬停手判定、信号就绪审计与明日开盘因子检查两个完整段落的每一行
      （市场环境、数据口径、A/C 逐层漏斗、停止点、漏斗统计、明日因子检查）。
   4. 换版前最后一个和补跑完成后第一个“决策优先级流程图/开仓决策链”计划框（信号日、操作日相同）逐行相同；框里有
-     A/C/E 每条腿的结论和最终开仓计划。盘中（09:15–15:00）启动的，框会随成交变化，只列出、不比对。
+     A/C 每条腿的结论和最终开仓计划。盘中（09:15–15:00）启动的，框会随成交变化，只列出、不比对。
 只提示、不判失败的差异（换版前后运行方式或账户状态不同时本来就会变，结论已由第 4 项的计划框严格比对）：
   - 正常收盘才打印的“【明日候选】”和开仓计划推送（补跑时账户门禁还没通过，不打印）；
-  - 取决于当时持仓的说明行：E策略优先级结论、E信号脚本说明；
+  - 取决于当时持仓的说明行：E策略优先级结论、E信号脚本说明（E 2026-12-18 删除前的旧日志才有）；
   - “特征已加载 … 行数”（QMT 重启后内存里的特征表只补最近几天，行数比正常收盘少；用到的结果行仍逐字比对）。
 启动到补跑后第一个计划框之间的 ERROR 行全部列出，供人看一眼。
 
@@ -65,8 +68,11 @@ RESULT_LINE = re.compile(
 STOP_DECISION = re.compile(r"EQUITY_CURVE_STOP (\d{8}) .*")
 AUDIT_START = "----- 信号就绪审计："
 AUDIT_END = "----- 信号就绪审计结束 -----"
-# 只提示、不判失败的行（见文件开头说明）
+# 只提示、不判失败的行（见文件开头说明）；E 2026-12-18 删除后只出现在旧日志里
 ACCOUNT_RELATED = re.compile(r"^\s*E策略：|E信号脚本")
+STEP_TOTALS = (13, 14)  # 删除 E 后 13 步，之前 14 步
+RETIRED_E_STEP = "⑦ E 信号生成（板块neutral+换手率降序）"
+RENAMED_M_STEP = ("⑦M M 信号生成（20cm强势涨停接力）", "⑦ M 信号生成（20cm强势涨停接力）")
 FEATURE_ROWS = re.compile(r"特征已加载: .*, 行数: \d+$")
 # 其它线程（账户心跳、健康播报、启动检查）在流水线运行时插进来的行，不属于流水线结果
 NOISE = re.compile(r"\[账户\]|账户快照|QMT查询通道|^notify:|status: trading|全策略净值快照|需要平仓|收盘卖门禁|下次任务|"
@@ -109,7 +115,8 @@ class Run:
     @property
     def complete(self) -> bool:
         return (not self.stopped and self.thread_ended and self.completion_seen and self.sections_ok
-                and self.step_numbers == [(n, 14) for n in range(1, 15)])
+                and self.steps_total in STEP_TOTALS
+                and self.step_numbers == [(n, self.steps_total) for n in range(1, self.steps_total + 1)])
 
     @property
     def stop_decision(self) -> str:
@@ -223,7 +230,7 @@ def find_runs(entries: list[Entry]) -> list[Run]:
             rows = []
             continue
         if msg == "===== 收盘流水线完成 =====" or msg.startswith(f"离线数据维护完成：{cur.target} "):
-            if rows is not None and len(cur.steps_done) == 14:
+            if rows is not None and cur.steps_total in STEP_TOTALS and len(cur.steps_done) == cur.steps_total:
                 _split_sections(cur, rows)
                 cur.completion_seen = True
             rows = None
@@ -344,8 +351,85 @@ def _confirm3_expected(
     return expected, results, audit, plan
 
 
+def _stop_reason_from_fields(ref: dict) -> str:
+    """按 src.equity_curve_stop.confirmed_decision_for_next_action_date 的写法，用判定字段重拼理由文字。"""
+    lag, window = ref["lag_trading_days"], ref["ma_window"]
+    nav, ma, pnl, count = ref["lag_nav"], ref["lag_ma"], ref["recent_compound_return"], ref["recent_closed_count"]
+    if not all(isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) for v in (nav, ma, pnl)):
+        raise ValueError("滞后净值、均线或三笔复利不是有效数字")
+    ma_text = "滞后%d日净值%.4f%s%d日均线%.4f" % (lag, nav, "不低于" if ref["ma_allowed"] else "低于", window, ma)
+    pnl_text = ("影子账近三笔已平仓复利%+.2f%%" % (100 * pnl) if count >= 3
+                else "影子账仅平仓%d笔，三笔复利按零处理" % count)
+    agree = bool(ref["ma_allowed"]) == bool(pnl > 0)
+    if agree is not ref["signals_agree"] or (agree and ref["allowed"] is not ref["ma_allowed"]) \
+            or (not agree and ref["allowed"] is not ref["previous_allowed"]):
+        raise ValueError("判定字段自相矛盾（两项是否一致、是否允许开仓对不上）")
+    state = "正常仓位" if ref["allowed"] else "停手小仓"
+    return "，".join((ma_text, pnl_text, "两项一致" if agree else "两项分歧，维持原状态", state))
+
+
+def _retire_e_expected(
+    old: Run, results: list[str], account: list[str], box: Box, ref: dict,
+) -> tuple[list[str], str, list[str], list[str], list[str]]:
+    """删除 E（2026-12-18）的换版：只用旧日志与换版前的独立回放构造期望值，不从新版实际输出反推预期。
+
+    返回（步骤名单，⑬判定行，结果行，持仓说明行，计划框）。旧最终计划或空仓首选是 E 时无法机械换算，报错转人工。
+    """
+    signal, action = box.dates or ("", "")
+    for day in (signal, action, ref["action_date"], ref["shadow_last_date"]):
+        if not re.fullmatch(r"\d{8}", str(day)):
+            raise ValueError("判定日期格式错误")
+        datetime.strptime(day, "%Y%m%d")  # 同时拒绝不存在的日期。
+    if not (ref["method_id"] == "shadow_nav_lag6_ma60_closed3_v2"
+            and ref["shadow_last_date"] == signal == old.target < action == ref["action_date"]
+            and ref["lag_trading_days"] == 6 and ref["ma_window"] == 60
+            and isinstance(ref["allowed"], bool) and isinstance(ref["ma_allowed"], bool)
+            and isinstance(ref["previous_allowed"], bool) and isinstance(ref["signals_agree"], bool)
+            and isinstance(ref["recent_closed_count"], int) and 0 <= ref["recent_closed_count"] <= 3
+            and len(ref["recent_exit_dates"]) == ref["recent_closed_count"]
+            and all(str(d) <= signal for d in ref["recent_exit_dates"])):
+        raise ValueError("回放方法、日期或判定字段不符合本次迁移条件")
+    if ref["reason"] != _stop_reason_from_fields(ref):
+        raise ValueError("独立回放的判定理由与判定字段对不上")
+    expected = "EQUITY_CURVE_STOP %s %s：%s" % (action, "允许开仓" if ref["allowed"] else "停手", ref["reason"])
+    if not old.stop_decision.startswith("EQUITY_CURVE_STOP %s " % action) \
+            or sum("EQUITY_CURVE_STOP " in s for s in results) != 1:
+        raise ValueError("换版前的⑬判定行缺失或不是同一个操作日")
+    results = [s.replace(old.stop_decision, expected) for s in results]
+
+    steps = old.steps_done.copy()
+    if steps.count(RETIRED_E_STEP) != 1 or steps.count(RENAMED_M_STEP[0]) != 1 or len(steps) != 14:
+        raise ValueError("换版前的步骤名单不是含 E 的 14 步")
+    steps.remove(RETIRED_E_STEP)
+    steps[steps.index(RENAMED_M_STEP[0])] = RENAMED_M_STEP[1]
+    account = [s for s in account if not ACCOUNT_RELATED.search(s)]
+
+    plan = box.lines.copy()
+    if any(line.startswith("┃ ★ ") and "策略E" in line for line in plan) \
+            or any(line.startswith("┃ 账户空仓时首选：E策略") for line in plan):
+        raise ValueError("换版前的最终计划或空仓首选是 E，删除 E 后计划会变，转人工核对")
+    retired = [i for i, line in enumerate(plan) if line.startswith("┃ ③ E策略：")]
+    if len(retired) != 1:
+        raise ValueError("换版前的计划框没有唯一的 E 决策行")
+    del plan[retired[0]]
+    for before, after, exact in (
+        ("┃ ACE互斥顺序：①已有持仓 > ②候选/计划(A>C>E)", "┃ ACE互斥顺序：①已有持仓 > ②候选/计划(A>C)", True),
+        ("┃ 【1】今日存在A/C/E正式候选或开仓计划？", "┃ 【1】今日存在A/C正式候选或开仓计划？", True),
+        ("┃   ├─ 是 → 按A>C>E取首个计划执行", "┃   ├─ 是 → 按A>C取首个计划执行", False),
+    ):
+        hits = [i for i, line in enumerate(plan) if (line == before if exact else line.startswith(before))]
+        if len(hits) != 1:
+            raise ValueError("换版前的计划框缺少：%s" % before)
+        plan[hits[0]] = after + plan[hits[0]][len(before):]
+    plan = [line.replace("A/C/E均无开仓计划", "A/C均无开仓计划") if line.startswith("┃ ★ ") else line
+            for line in plan]
+    if any("A>C>E" in line or "A/C/E" in line for line in plan):
+        raise ValueError("换版前的计划框还有没换算的 A/C/E 写法")
+    return steps, expected, results, account, plan
+
+
 def check(entries: list[Entry], release: str | None = None, *,
-          confirm3_reference: dict | None = None) -> Report:
+          confirm3_reference: dict | None = None, retire_e_reference: dict | None = None) -> Report:
     out: list[str] = []
     starts = [(e, STARTED.match(e.payload)) for e in entries if STARTED.match(e.payload)]
     if release:
@@ -449,6 +533,25 @@ def check(entries: list[Entry], release: str | None = None, *,
     intraday = "09:15:00" <= start.qmt_time[11:19] < "15:00:00"
     expected_box = old_box.lines if old_box else []
     expected_stop = old.stop_decision
+    expected_steps = old.steps_done
+    old_account = old_res_acct + old_blk_acct
+    new_account = new_res_acct + new_blk_acct
+    if confirm3_reference is not None and retire_e_reference is not None:
+        return _finish(out, fails + ["两种迁移核对不能同时使用"], pending)
+    if retire_e_reference is not None:
+        if not release or not old_rel or old_rel == rel or intraday or not old_box:
+            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框"], pending)
+        try:
+            expected_steps, expected_stop, old_res, old_account, expected_box = _retire_e_expected(
+                old, old_res, old_account, old_box, retire_e_reference)
+        except (KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+            return _finish(out, fails + ["删除E迁移基准校验失败：%s" % exc], pending)
+        out.append("  按已批准的迁移核对：去掉 E 信号一步和 E 说明行、计划框按 A>C、⑬用独立回放判定，其他结果逐行比较。")
+        out.append("  原判定：" + old.stop_decision)
+        leftover = [x for x in new_account + new.steps_done if ACCOUNT_RELATED.search(x) or x == RETIRED_E_STEP]
+        if leftover:
+            fails.append("新版本还在输出 E")
+            out.append("  ❌ 新版本还在输出 E：" + "；".join(x[:80] for x in leftover[:3]))
     if confirm3_reference is not None:
         if not release or not old_rel or old_rel == rel or intraday or not old_box:
             return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框"], pending)
@@ -459,7 +562,7 @@ def check(entries: list[Entry], release: str | None = None, *,
             return _finish(out, fails + ["三笔确认迁移基准校验失败：%s" % exc], pending)
         out.append("  按已批准的迁移核对：新增三笔确认、移除未启动的 D，其他结果逐行比较。")
         out.append("  原判定：" + old.stop_decision)
-    for label, a, b in (("14 步名单", old.steps_done, new.steps_done),
+    for label, a, b in (("%d 步名单" % len(expected_steps), expected_steps, new.steps_done),
                         ("⑬停手判定", [expected_stop], [new.stop_decision]),
                         ("各步结果行", old_res, new_res),
                         ("候选产物统计（信号就绪审计到明日因子检查）", old_blk, new_blk)):
@@ -475,9 +578,9 @@ def check(entries: list[Entry], release: str | None = None, *,
             out.extend("      " + d for d in diff_lines(a, b)[:40])
 
     notes: list[str] = []
-    if old_res_acct + old_blk_acct != new_res_acct + new_blk_acct:
+    if old_account != new_account:
         notes.append("  ⚠️ 和持仓有关的说明行不同（换版前后持仓或运行方式不同时正常；结论看下面的计划框）：")
-        notes.extend("      " + d for d in diff_lines(old_res_acct + old_blk_acct, new_res_acct + new_blk_acct)[:20])
+        notes.extend("      " + d for d in diff_lines(old_account, new_account)[:20])
     if old_rows != new_rows:
         notes.append("  ℹ️ 特征表行数不同（重启后只补最近几天）：%s" % "；".join(
             "%s → %s" % (a.split(", 行数: ")[-1], b.split(", 行数: ")[-1]) for a, b in zip(old_rows, new_rows)))
@@ -517,6 +620,8 @@ def check(entries: list[Entry], release: str | None = None, *,
     report = _finish(out, fails, pending)
     if confirm3_reference is not None and report.code == 0:
         report.lines[-1] = "结论：✅ 通过，三笔确认与独立回放一致，D 已移除，其余核对项一致"
+    if retire_e_reference is not None and report.code == 0:
+        report.lines[-1] = "结论：✅ 通过，E 已移除，⑬判定与独立回放一致，其余核对项一致"
     return report
 
 
@@ -538,24 +643,30 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--release", help="核对这个发布号的那次启动（默认最近一次）")
     ap.add_argument("--watch", type=int, default=0, metavar="分钟", help="还没出结果时每 60 秒重读，最多等这么多分钟")
     ap.add_argument("--confirm3-reference", type=Path, help="含 D 旧版迁移时，提供换版前独立重算的三笔确认判定 JSON")
+    ap.add_argument("--retire-e-reference", type=Path, help="删除 E 的换版时，提供换版前用新代码独立重算的⑬判定 JSON")
     args = ap.parse_args(argv)
-    reference = None
-    if args.confirm3_reference:
+    references = {}
+    for name, path in (("confirm3", args.confirm3_reference), ("retire_e", args.retire_e_reference)):
+        if not path:
+            continue
         if not args.release:
-            ap.error("--confirm3-reference 必须同时指定 --release")
+            ap.error("--%s-reference 必须同时指定 --release" % name.replace("_", "-"))
         try:
-            reference = json.loads(args.confirm3_reference.read_text(encoding="utf-8"))
+            references[name] = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
             ap.error("无法读取独立回放判定：%s" % exc)
-        if not isinstance(reference, dict):
+        if not isinstance(references[name], dict):
             ap.error("独立回放判定应为 JSON 对象")
+    if len(references) > 1:
+        ap.error("--confirm3-reference 和 --retire-e-reference 不能同时使用")
     deadline = time.time() + args.watch * 60
     while True:
         paths = args.logs or default_logs(DEFAULT_LOG_DIR)
         if not paths:
             print("没有日志文件：先按切换上线手册附录把 QMT 日志复制到 reports/qmt_native/")
             return 4
-        report = check(read_entries(list(paths)), args.release, confirm3_reference=reference)
+        report = check(read_entries(list(paths)), args.release, confirm3_reference=references.get("confirm3"),
+                       retire_e_reference=references.get("retire_e"))
         if report.code != 3 or time.time() >= deadline:
             print("\n".join(report.lines))
             return report.code

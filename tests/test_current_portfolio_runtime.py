@@ -16,7 +16,7 @@ if "dotenv" not in sys.modules:
     stub.load_dotenv = lambda *args, **kwargs: False  # type: ignore[attr-defined]
     sys.modules["dotenv"] = stub
 
-from scripts import run_strategy_e_signal, trading_daemon
+from scripts import trading_daemon
 from tests.daemon_testing import patch_daemon
 from src.daemon import reports as daemon_reports
 from src.combined_live_engine import CombinedLiveEngine
@@ -27,16 +27,14 @@ def make_engine(
     *,
     positions: list[dict] | None = None,
     ac_leg: str | None = None,
-    with_e: bool = False,
 ) -> CombinedLiveEngine:
     engine = object.__new__(CombinedLiveEngine)
     engine.project_root = Path(__file__).resolve().parents[1]
-    engine.compute_e_preview = lambda _today: {"has_candidate": False}
     engine.config = {
         "trade_mode": "backtest",
         "position": {"initial_cash": 500_000},
         "live_trade": {"max_single_order_amount": 0},
-        "active_strategy_profile": {"mode": 1, "mode_name": "A_C_E"},
+        "active_strategy_profile": {"mode": 1, "mode_name": "A_C"},
     }
     engine.load_positions = lambda: list(positions or [])
     if ac_leg:
@@ -55,19 +53,8 @@ def make_engine(
     else:
         orders = pd.DataFrame()
     engine.load_latest_abc_orders = lambda: (Path("orders.csv"), orders.copy())
-    engine.load_yesterday_e_signal = lambda _today: (
-        {
-            "signal_date": "20260731",
-            "ts_code": "300002.SZ",
-            "name": "测试E",
-            "limit_close": 10.0,
-            "exit_offset": 2,
-        }
-        if with_e else None
-    )
-    engine.load_today_e_signal = lambda _today: None
     engine.active_strategy_mode = lambda: 1
-    engine.active_strategy_name = lambda: "A_C_E"
+    engine.active_strategy_name = lambda: "A_C"
     engine.is_b_strategy_removed = lambda: True
     return engine
 
@@ -126,8 +113,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         with patch_daemon(
             "load_positions", return_value=[confirmed_closed]
         ), patch_daemon(
-            "_load_e_signal_for_signal_date", return_value=None
-        ), patch_daemon(
             "load_json_config", return_value={}
         ), patch_daemon(
             "logger", return_value=summary_logger
@@ -139,7 +124,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             )
 
         summary = summary_logger.info.call_args.args[0]
-        self.assertIn("判定：账户无旧策略仓，A/C/E均无开仓计划", summary)
+        self.assertIn("判定：账户无旧策略仓，A/C均无开仓计划", summary)
         self.assertNotIn("有旧策略仓尚未实际清空", summary)
 
     def test_final_summary_keeps_unconfirmed_recent_ghost_fail_closed(self) -> None:
@@ -203,26 +188,25 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
 
         self.assertTrue(selected.empty)
 
-    def test_current_priority_is_a_then_c_then_e(self) -> None:
-        for ac_leg, with_e, expected in (
-            ("A", True, "A"),
-            ("C", True, "C"),
-            (None, True, "E"),
-            ("C", False, "C"),
-        ):
-            with self.subTest(expected=expected):
-                engine = make_engine(ac_leg=ac_leg, with_e=with_e)
+    def test_current_priority_is_a_then_c(self) -> None:
+        for ac_leg in ("A", "C"):
+            with self.subTest(leg=ac_leg):
+                engine = make_engine(ac_leg=ac_leg)
                 _state, _decisions, orders = engine.build_mode1_plan("20260803")
                 buys = orders[orders["side"].astype(str).str.upper().eq("BUY")]
-                self.assertEqual(str(buys.iloc[0]["strategy_leg"]), expected)
+                self.assertEqual(str(buys.iloc[0]["strategy_leg"]), ac_leg)
+        # A/C 都没有计划时不再有任何 ACE 买入（E 于2026-12-18删除，不再补位）。
+        _state, decisions, orders = make_engine().build_mode1_plan("20260803")
+        self.assertTrue(orders.empty)
+        self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY"})
 
     def test_retired_or_missing_leg_never_enters_ac_orders(self) -> None:
-        for leg in ("D", " d ", "UNKNOWN"):
+        for leg in ("D", " d ", "E", " e ", "UNKNOWN"):
             with self.subTest(leg=leg):
                 engine = make_engine(ac_leg=leg)
                 _, decisions, orders = engine.build_mode1_plan("20260803")
                 self.assertTrue(orders.empty)
-                self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY", "ALLOW_E_SIGNAL"})
+                self.assertEqual(set(decisions["action"]), {"NO_ABC_BUY"})
 
         engine = make_engine(ac_leg="A")
         path, plan = engine.load_latest_abc_orders()
@@ -232,172 +216,23 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertNotIn("ALLOW_ABC_BUY_PREVIEW", decisions["action"].tolist())
 
     def test_mixed_file_does_not_reactivate_retired_buy(self) -> None:
-        engine = make_engine(ac_leg="A")
-        path, plan = engine.load_latest_abc_orders()
-        legacy = plan.assign(strategy_leg="D", ts_code="000002.SZ")
-        engine.load_latest_abc_orders = lambda: (path, pd.concat([plan, legacy], ignore_index=True))
-        _, decisions, orders = engine.build_mode1_plan("20260803")
-        self.assertEqual(orders["strategy_leg"].tolist(), ["A"])
-        self.assertNotIn("D", decisions["strategy_leg"].tolist())
-
-    def test_startup_recovery_restores_e_retry(self) -> None:
-        """盘中重启有 E 候选时恢复 E 自己的重试。"""
-
-        frozen_now = datetime.datetime(
-            2026, 8, 24, 10, 0, tzinfo=trading_daemon.BEIJING_TZ
-        )
-        decisions = pd.DataFrame([{
-            "action": "ALLOW_E_BUY",
-            "strategy_leg": "E",
-            "side": "BUY",
-        }])
-        orders_path = Path("e_orders.csv")
-        with (
-            patch_daemon("now_beijing", return_value=frozen_now),
-            patch_daemon("is_trade_day", return_value=True),
-            patch_daemon("load_pending_buys", return_value=[]),
-            patch_daemon("_pov_active_today", return_value=False),
-            patch_daemon(
-                "read_cached_combined_decisions",
-                return_value=(decisions, orders_path),
-            ),
-            patch_daemon("_e_retry_running", return_value=False),
-            patch_daemon("_start_e_retry_thread") as start_e,
-            patch_daemon("logger", return_value=MagicMock()),
-        ):
-            trading_daemon.startup_catchup_opening_buy()
-
-        start_e.assert_called_once()
-        self.assertEqual(start_e.call_args.args[0], orders_path)
-        self.assertIs(start_e.call_args.args[1], decisions)
-
-    def test_blocked_e_run_records_priority_and_counterfactual_candidate_result(self) -> None:
-        """A阻断正式信号后，E候选仍应独立计算并写入可审计字段。"""
-
-        with (
-            patch.object(
-                run_strategy_e_signal,
-                "inspect_blocked_e_candidates",
-                return_value=(0, "E只读候选检查为0只，即使账户空仓也不会触发", None),
-            ),
-            patch.object(run_strategy_e_signal, "save_run_status") as save_status,
-        ):
-            run_strategy_e_signal.finish_occupied_without_e_signal(
-                "20260821",
-                "A今日已生成计划委托（腿序A>C>E），E不触发",
-                dry_run=False,
-            )
-
-        kwargs = save_status.call_args.kwargs
-        self.assertEqual(kwargs["candidate_count"], 0)
-        self.assertEqual(kwargs["candidate_check_status"], "CALCULATED")
-        self.assertEqual(kwargs["counterfactual_e_status"], "NO_CANDIDATE")
-        self.assertIn("A今日已生成计划委托", kwargs["priority_blocker"])
-
-    def test_e_signal_and_candidate_audit_require_v14_factor_values(self) -> None:
-        """正式信号和候选审计必须保留V14排序及联合门禁证据。"""
-
-        candidate = pd.Series(
-            {
-                "ts_code": "300001.SZ",
-                "name": "测试股票",
-                "market_segment": "chi_next",
-                "segment_retreat_state_bucket": "neutral",
-                "scenario": "test",
-                "scenario_rank": 1,
-                "exit_rule": "fixed_t2_close",
-                "turnover_rate": 12.0,
-                "amount_ratio_1d": 1.5,
-                "amount_ratio_bucket": "1_2_2",
-                "open_times_bucket": "1",
-                "fd_amount_to_circ_mv": 0.008,
-                "_e_rank_turnover_rate": 1.0,
-                "_e_rank_fd_amount_to_circ_mv": 0.5,
-                "_e_final_score": 0.75,
-            }
-        )
-        signal = run_strategy_e_signal.build_signal("20260821", candidate, {})
-        self.assertEqual(signal["turnover_rate"], 12.0)
-        self.assertEqual(signal["amount_ratio_1d"], 1.5)
-        self.assertEqual(signal["fd_amount_to_circ_mv"], 0.008)
-        self.assertEqual(signal["final_ranking_score"], 0.75)
-
-        missing = candidate.drop(labels=["fd_amount_to_circ_mv"])
-        with self.assertRaisesRegex(RuntimeError, "fd_amount_to_circ_mv"):
-            run_strategy_e_signal.build_signal("20260821", missing, {})
-
-        with tempfile.TemporaryDirectory(prefix="e_candidate_audit_") as temp_dir:
-            with patch.object(run_strategy_e_signal, "OUTPUT_DIR", Path(temp_dir)):
-                path = run_strategy_e_signal.save_candidates(
-                    "20260821",
-                    pd.DataFrame([candidate]),
-                    dry_run=False,
-                )
-            saved = pd.read_csv(path)
-        self.assertTrue(
-            {
-                "turnover_rate",
-                "amount_ratio_1d",
-                "fd_amount_to_circ_mv",
-                "amount_ratio_bucket",
-                "open_times_bucket",
-                "_e_rank_turnover_rate",
-                "_e_rank_fd_amount_to_circ_mv",
-                "_e_final_score",
-            }.issubset(saved.columns)
-        )
-
-    def test_e_status_log_distinguishes_a_block_from_no_candidate(self) -> None:
-        """播报必须明确：A阻断存在，但E候选也确实已单独算成0只。"""
-
-        run = {
-            "signal_date": "20260821",
-            "status": "NO_SIGNAL_OCCUPIED",
-            "reason": "A今日已生成计划委托；E只读候选检查为0只",
-            "priority_blocker": "A今日已生成计划委托（腿序A>C>E），E不触发",
-            "candidate_check_status": "CALCULATED",
-            "counterfactual_e_status": "NO_CANDIDATE",
-            "candidate_count": 0,
-        }
-        log = MagicMock()
-        with (
-            patch_daemon("_load_e_signal_for_signal_date", return_value=None),
-            patch_daemon("_json_signal_has_date", return_value=False),
-            patch_daemon("signal_run_by_signal_date", return_value=run),
-            patch_daemon("logger", return_value=log),
-        ):
-            trading_daemon._log_e_signal_status("20260821")
-
-        template, *args = log.info.call_args.args
-        message = template % tuple(args)
-        self.assertIn("优先级结论=A今日已生成计划委托", message)
-        self.assertIn("E候选检查=已独立计算，结果=无候选（0只）", message)
-        self.assertIn("即使没有上游策略占用，E也不会触发", message)
-
-    def test_e_candidate_count_does_not_fallback_to_stale_csv_after_failed_run(self) -> None:
-        """当日状态存在但候选检查失败时，不能从旧CSV伪造候选数。"""
-
-        run = {
-            "signal_date": "20260821",
-            "status": "NO_SIGNAL_OCCUPIED",
-            "candidate_check_status": "FAILED",
-        }
-        with (
-            patch_daemon("signal_run_by_signal_date", return_value=run),
-            patch.object(pd, "read_csv") as read_csv,
-        ):
-            self.assertIsNone(trading_daemon._load_e_candidate_count("20260821"))
-        read_csv.assert_not_called()
+        for retired in ("D", "E"):
+            with self.subTest(leg=retired):
+                engine = make_engine(ac_leg="A")
+                path, plan = engine.load_latest_abc_orders()
+                legacy = plan.assign(strategy_leg=retired, ts_code="000002.SZ")
+                engine.load_latest_abc_orders = lambda: (path, pd.concat([plan, legacy], ignore_index=True))
+                _, decisions, orders = engine.build_mode1_plan("20260803")
+                self.assertEqual(orders["strategy_leg"].tolist(), ["A"])
+                self.assertNotIn(retired, decisions["strategy_leg"].tolist())
 
     def test_close_pipeline_candidate_summary_reads_artifacts_only(self) -> None:
-        """候选统计只读 A/C/E 既有产物并正确识别空 CSV。"""
+        """候选统计只读 A/C 既有产物并正确识别空 CSV；已删除的 E 不再读取。"""
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ac_dir = root / "reports" / "paper_trade" / "ab_filtered_daily_ops"
-            e_dir = root / "reports" / "strategy_e"
             ac_dir.mkdir(parents=True)
-            e_dir.mkdir(parents=True)
 
             pd.DataFrame([
                 {"candidate_rank": 2, "ts_code": "300002.SZ", "name": "A第二名"},
@@ -406,36 +241,27 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             (ac_dir / "profile_20260821_c_candidates.csv").write_text(
                 "", encoding="utf-8"
             )
-            pd.DataFrame(columns=["ts_code", "name"]).to_csv(
-                e_dir / "e_signal_20260821_candidates.csv", index=False
-            )
             with patch_daemon("PROJECT_ROOT", root):
                 a_item = trading_daemon._read_close_candidate_artifact("A", "20260821")
                 c_item = trading_daemon._read_close_candidate_artifact("C", "20260821")
-                e_item = trading_daemon._read_close_candidate_artifact("E", "20260821")
+                with self.assertRaisesRegex(ValueError, "不支持的策略腿"):
+                    trading_daemon._read_close_candidate_artifact("E", "20260821")
 
         self.assertEqual(a_item["candidate_count"], 2)
         self.assertEqual(a_item["first_candidate"], "300001.SZ A第一名")
         self.assertTrue(c_item["calculated"])
         self.assertEqual(c_item["candidate_count"], 0)
-        self.assertTrue(e_item["calculated"])
-        self.assertEqual(e_item["candidate_count"], 0)
 
     def test_close_pipeline_summary_only_reports_active_candidates(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ac_dir = root / "reports" / "paper_trade" / "ab_filtered_daily_ops"
-            e_dir = root / "reports" / "strategy_e"
             ac_dir.mkdir(parents=True)
-            e_dir.mkdir(parents=True)
             pd.DataFrame([
                 {"candidate_rank": 1, "ts_code": "300016.SZ", "name": "北陆药业"},
             ]).to_csv(ac_dir / "profile_20260821_a_candidates.csv", index=False)
             (ac_dir / "profile_20260821_c_candidates.csv").write_text(
                 "", encoding="utf-8"
-            )
-            pd.DataFrame(columns=["ts_code", "name"]).to_csv(
-                e_dir / "e_signal_20260821_candidates.csv", index=False
             )
             log = MagicMock()
             with (
@@ -448,7 +274,8 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertNotIn("D盘中兜底", message)
         self.assertIn("① A主策略：已计算｜候选1只｜第一名 300016.SZ 北陆药业", message)
         self.assertIn("② C强势龙头：已计算｜候选0只", message)
-        self.assertIn("③ E策略：已计算｜候选0只", message)
+        self.assertNotIn("E策略", message)
+        self.assertIn("③ M 20cm强势接力", message)
 
     def test_close_pipeline_candidate_summary_pushed_once_per_signal_date(self) -> None:
         """候选统计每个信号日推送一次；推送失败下次再推；补跑同一日不重复推送。"""
@@ -456,17 +283,12 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             ac_dir = root / "reports" / "paper_trade" / "ab_filtered_daily_ops"
-            e_dir = root / "reports" / "strategy_e"
             ac_dir.mkdir(parents=True)
-            e_dir.mkdir(parents=True)
             pd.DataFrame([
                 {"candidate_rank": 1, "ts_code": "301132.SZ", "name": "满坤科技"},
                 {"candidate_rank": 2, "ts_code": "300002.SZ", "name": "A第二名"},
             ]).to_csv(ac_dir / "profile_20261030_a_candidates.csv", index=False)
             (ac_dir / "profile_20261030_c_candidates.csv").write_text("", encoding="utf-8")
-            pd.DataFrame([
-                {"candidate_rank": 1, "ts_code": "300030.SZ", "name": "阳普医疗"},
-            ]).to_csv(e_dir / "e_signal_20261030_candidates.csv", index=False)
             sent: list[tuple[str, str]] = []
             results = [False, True, True]
 
@@ -490,7 +312,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertEqual(title, "📋 收盘候选统计 20261030")
         self.assertIn("① A主策略：已计算｜候选2只｜第一名 301132.SZ 满坤科技", body)
         self.assertIn("② C强势龙头：已计算｜候选0只", body)
-        self.assertIn("③ E策略：已计算｜候选1只｜第一名 300030.SZ 阳普医疗", body)
+        self.assertNotIn("E策略", body)
         self.assertNotIn("D盘中兜底", body)
         self.assertNotIn("┃", body)
         self.assertEqual(pushed["signal_dates"], ["20261030"])
@@ -545,7 +367,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             with (
                 patch.object(trading_daemon.glob, "glob", return_value=["orders.csv"]),
                 patch.object(pd, "read_csv", return_value=orders),
-                patch_daemon("_load_e_signal_for_signal_date", return_value=None),
                 patch_daemon("load_positions", return_value=[]),
                 patch_daemon("today_beijing", return_value=frozen_now.date()),
                 patch_daemon("now_beijing", return_value=frozen_now),
@@ -641,23 +462,25 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertIn("不追买原候选", body)
 
     def test_existing_position_blocks_all_new_buys(self) -> None:
-        engine = make_engine(
-            positions=[{
-                "strategy_leg": "A",
-                "status": "open",
-                "ts_code": "600001.SH",
-                "shares": 1000,
-                "planned_exit_date": "20260803",
-            }],
-            ac_leg="A",
-            with_e=True,
-        )
-        _state, decisions, orders = engine.build_mode1_plan("20260803")
-        self.assertFalse(
-            not orders.empty
-            and orders.get("side", pd.Series(dtype=str)).astype(str).str.upper().eq("BUY").any()
-        )
-        self.assertIn("BLOCK_ABC_BUY", set(decisions["action"]))
+        # E（2026-12-18删除）的旧仓与A一样算ACE持仓，清仓前一律不开新仓。
+        for held_leg in ("A", "E"):
+            with self.subTest(held_leg=held_leg):
+                engine = make_engine(
+                    positions=[{
+                        "strategy_leg": held_leg,
+                        "status": "open",
+                        "ts_code": "600001.SH",
+                        "shares": 1000,
+                        "planned_exit_date": "20260803",
+                    }],
+                    ac_leg="A",
+                )
+                _state, decisions, orders = engine.build_mode1_plan("20260803")
+                self.assertFalse(
+                    not orders.empty
+                    and orders.get("side", pd.Series(dtype=str)).astype(str).str.upper().eq("BUY").any()
+                )
+                self.assertIn("BLOCK_ABC_BUY", set(decisions["action"]))
 
     def test_certification_validator(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -695,10 +518,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                     "read_csv",
                     side_effect=pd.errors.EmptyDataError("No columns to parse from file"),
                 ),
-                patch_daemon(
-                    "_load_e_signal_for_signal_date",
-                    return_value=None,
-                ),
                 patch_daemon("load_positions", return_value=[]),
                 patch_daemon("logger", return_value=log),
             ):
@@ -712,24 +531,13 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         self.assertIn("决策优先级流程图", message)
         self.assertIn("开仓决策链", message)
         self.assertIn("最终开仓计划", message)
-        self.assertIn("A/C/E均无开仓计划", message)
+        self.assertIn("A/C均无开仓计划", message)
         log.warning.assert_not_called()
 
-    def test_e_readonly_candidate_is_shown_when_position_blocks_formal_signal(self) -> None:
+    def test_old_e_position_still_blocks_and_chain_has_no_e_line(self) -> None:
+        """E（2026-12-18删除）旧仓仍按持仓阻断新开仓；决策链不再出现E候选行。"""
         log = MagicMock()
         previous = daemon_reports._last_final_plan
-
-        def run_status(path: Path, _signal_date: str) -> dict:
-            if "strategy_e" in str(path):
-                return {
-                    "signal_date": "20260820",
-                    "status": "NO_SIGNAL_OCCUPIED",
-                    "reason": "账户有未平仓头寸；当前持仓阻断，不生成正式信号",
-                    "candidate_count": 1,
-                    "candidate_ts_code": "688433.SH",
-                    "candidate_name": "华曙高科",
-                }
-            return None
 
         try:
             with (
@@ -742,14 +550,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                     pd,
                     "read_csv",
                     side_effect=pd.errors.EmptyDataError("No columns to parse from file"),
-                ),
-                patch_daemon(
-                    "_load_e_signal_for_signal_date",
-                    return_value=None,
-                ),
-                patch_daemon(
-                    "signal_run_by_signal_date",
-                    side_effect=run_status,
                 ),
                 patch_daemon(
                     "_load_candidate_csv_for_broadcast",
@@ -775,14 +575,11 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
 
         self.assertIsNone(current["final_buy"])
         message = str(log.info.call_args.args[0])
-        self.assertIn(
-            "③ E策略：不触发（当前有持仓）｜候选 688433.SH 华曙高科",
-            message,
-        )
-        self.assertIn(
-            "账户空仓时首选：E策略 688433.SH 华曙高科",
-            message,
-        )
+        self.assertIn("ACE不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径", message)
+        # 决策链不再有E候选行；最终计划里如实写出仍在的E旧仓。
+        self.assertNotIn("E策略：", message)
+        self.assertNotIn("③", message)
+        self.assertIn("不开新仓：券商仍有策略持仓｜E策略 301211.SZ", message)
         log.warning.assert_not_called()
 
     def test_all_static_legs_show_candidate_when_current_position_blocks(self) -> None:
@@ -797,14 +594,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
                 "reference_price": 10.0,
             }
         ])
-        e_signal = {
-            "planned_buy_date": "20260821",
-            "allow_buy_reliable": True,
-            "limit_close": 10.0,
-            "position_pct": 0.825,
-            "ts_code": "300001.SZ",
-            "name": "测试E",
-        }
         def readonly_candidate(strategy: str, _signal_date: str) -> tuple[dict | None, str]:
             if strategy == "C":
                 return {
@@ -819,10 +608,6 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
             with (
                 patch.object(trading_daemon.glob, "glob", return_value=["orders.csv"]),
                 patch.object(pd, "read_csv", return_value=orders),
-                patch_daemon(
-                    "_load_e_signal_for_signal_date",
-                    return_value=e_signal,
-                ),
                 patch_daemon(
                     "_load_readonly_candidate_for_broadcast",
                     side_effect=readonly_candidate,
@@ -847,10 +632,11 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
         for expected in (
             "① A主策略：不触发（当前有持仓）｜候选 000001.SZ 测试A",
             "② C强势龙头：不触发（当前有持仓）｜候选 600001.SH 测试C",
-            "③ E策略：不触发（当前有持仓）｜候选 300001.SZ 测试E",
         ):
             self.assertIn(expected, message)
         self.assertNotIn("D盘中兜底", message)
+        self.assertNotIn("E策略：", message)
+        self.assertNotIn("③", message)
         log.warning.assert_not_called()
 
 

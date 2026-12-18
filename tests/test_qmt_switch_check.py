@@ -386,5 +386,178 @@ class SwitchCheckTests(unittest.TestCase):
         self.assertEqual(self.check(before, after).code, 4)
 
 
+
+# ---------- 删除 E（2026-12-18）的换版迁移 ----------
+STEPS_WITH_E = ["① 采集日线 + 涨停池", "② 清洗合并数据", "③ 市场情绪 / 题材热度", "④ 涨停成交概率打分",
+                "⑤ 增强因子生成（资金流/龙虎榜/竞价审计）", "⑥ A/C 信号生成（B已删除）",
+                qsc.RETIRED_E_STEP, qsc.RENAMED_M_STEP[0],
+                "⑧ 策略体检已并入方案甲日报（旧周报停用提示）", "⑨ 实盘执行对账（逐笔损耗vs回测基准）",
+                "⑩ 真实成交完成率汇总（逐片+一笔一行）", "⑪ 真实收益/容量/TCA滚动报告（只监控）",
+                "⑫ 全策略影子候选/反事实收益（只观察）", "⑬ 方案甲停手门禁（影子净值→次日判定）"]
+STEPS_WITHOUT_E = [qsc.RENAMED_M_STEP[1] if n == qsc.RENAMED_M_STEP[0] else n
+                   for n in STEPS_WITH_E if n != qsc.RETIRED_E_STEP]
+OLD_STOP = ("停手：滞后6日净值18297.2735低于60日均线19489.6313，影子账近三笔已平仓复利-4.94%，两项一致，停手小仓")
+NEW_REASON = "滞后6日净值20000.0000不低于60日均线19000.0000，影子账近三笔已平仓复利+3.00%，两项一致，正常仓位"
+HELD = ("E策略 301210.SZ 金杨精密 1000股（2片） 成交均价（未含费用）35.16（计划20261221平仓）、"
+        "L策略 688651.SH 盛邦安全 3627股（2片） 成交均价（未含费用）30.88（计划20261221平仓）")
+
+
+def named_run(day: str, start: str, *, with_e: bool, stop: str) -> list[str]:
+    """和 2026-12-18 实际日志同构的补跑流水线：with_e=True 是删除 E 前的 14 步，False 是删除后的 13 步。"""
+    h, m = int(start[:2]), int(start[3:5])
+
+    def t(sec: int) -> str:
+        total = h * 3600 + m * 60 + sec
+        return "%s %02d:%02d:%02d" % (day, total // 3600 % 24, total // 60 % 60, total % 60)
+
+    names = STEPS_WITH_E if with_e else STEPS_WITHOUT_E
+    out = [log(t(0), "===== 收盘流水线（目标日期 20261218）=====")]
+    for i, name in enumerate(names, 1):
+        out.append(log(t(i * 10), "收盘流水线进度：%d/%d %s 完成" % (i, len(names), name)))
+        if name.startswith("⑥"):
+            out.append(log(t(i * 10 + 1), "A/C候选分布：A=4，C=0，C过滤=0，最终选中=0；B已删除"))
+        if name == qsc.RETIRED_E_STEP:
+            out.append(log(t(i * 10 + 1), "  E策略：信号日期 20261218，正式信号=未生成；优先级结论=账户有未平仓头寸，E不触发"))
+        if "M 信号生成" in name:
+            out.append(log(t(i * 10 + 1), "  [run_strategy_m_signal.py] M 信号 20261218：20cm 涨停 4 只，候选 0 只"))
+        if name.startswith("⑬"):
+            out.append(log(t(i * 10 + 1), "  [update_equity_curve_stop.py] EQUITY_CURVE_STOP 20261221 " + stop))
+    out.append(log(t(200), "┃━━━━━━━━━━ 收盘流水线候选产物统计 ━━━━━━━━━━"))
+    out += [log(t(201), "----- 信号就绪审计：20261218 -----"),
+            log(t(201), "    A主策略 | 1_universe_filters | 当日 44 -> 44，剔除 0"),
+            log(t(201), "  漏斗统计：A候选4 C候选0 C过滤0 最终选中0 计划单0"),
+            log(t(202), "----- 信号就绪审计结束 -----"),
+            log(t(202), "  ✅ raw日线: rows=5578 file=20261218.csv")]
+    if with_e:
+        out.append(log(t(202), "  ℹ️ E信号脚本：NO_SIGNAL_OCCUPIED；账户有未平仓头寸，E不触发"))
+    out += [log(t(203), "----- 明日开盘因子就绪检查结束 -----"),
+            log(t(203), "离线数据维护完成：20261218 数据/影子停手判定已更新；账户未验证"),
+            log(t(204), "收盘/采集流水线线程结束：测试")]
+    return out
+
+
+def plan_box(t: str, *, with_e: bool, final: str = "★ 不开新仓：券商仍有策略持仓｜" + HELD,
+             first: str = "A策略 300518.SZ 新迅达") -> list[str]:
+    order = "A>C>E" if with_e else "A>C"
+    legs = "A/C/E" if with_e else "A/C"
+    lines = [log(t, "┃━━━━━━━━━━━━ 决策优先级流程图 ━━━━━━━━━━━━"),
+             "┃ 信号日：20261218；操作日：20261221",
+             "┃ ACE互斥顺序：①已有持仓 > ②候选/计划(%s)" % order,
+             "┃ 【0】券商仍有ACE策略仓？",
+             "┃   ├─ 是 → ACE不开新仓，确认实际清仓后再等待下一候选 ◄―本次路径",
+             "┃ 【1】今日存在%s正式候选或开仓计划？" % legs,
+             "┃   ├─ 是 → 按%s取首个计划执行" % order,
+             "┃   └─ 否 → ACE不开新仓",
+             "┃ ① A主策略：不触发（当前有持仓）｜候选 300518.SZ 新迅达",
+             "┃ ② C强势龙头：不触发｜无候选"]
+    if with_e:
+        lines.append("┃ ③ E策略：不触发｜无候选")
+    lines += ["┃ 账户空仓时首选：" + first, "┃ " + final]
+    return lines
+
+
+class RetireEMigrationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def reference(self, **updates):
+        ref = dict(method_id="shadow_nav_lag6_ma60_closed3_v2", action_date="20261221", ma_window=60,
+                   lag_trading_days=6, shadow_last_date="20261218", shadow_last_nav=21000.0, lag_date="20261210",
+                   lag_nav=20000.0, lag_ma=19000.0, ma_allowed=True, recent_closed_count=3,
+                   recent_exit_dates=["20261211", "20261216", "20261218"], recent_compound_return=0.03,
+                   signals_agree=True, previous_allowed=False, allowed=True, reason=NEW_REASON)
+        ref.update(updates)
+        return ref
+
+    def migrate(self, *, ref=None, use_reference=True, new_lines=None, old_box=None, new_box=None,
+                replacements=()) -> qsc.Report:
+        pre = (switch("2026-12-18", "09:00:00", release="old")
+               + named_run("2026-12-18", "15:10", with_e=True, stop=OLD_STOP)
+               + (old_box or plan_box("2026-12-18 23:41:57", with_e=True)))
+        post = switch("2026-12-20", "21:00:00", release="new")
+        post += new_lines if new_lines is not None else named_run(
+            "2026-12-20", "21:01", with_e=False, stop="允许开仓：" + NEW_REASON)
+        post += new_box or plan_box("2026-12-20 21:31:00", with_e=False)
+        for a, b in replacements:
+            self.assertTrue(any(a in line for line in post), a)
+            post = [line.replace(a, b) for line in post]
+        entries = qsc.read_entries([self._write(pre + post)])
+        return qsc.check(entries, "new", retire_e_reference=(ref or self.reference()) if use_reference else None)
+
+    def _write(self, lines):
+        path = self.dir / "XtClient_FormulaOutput_20261220.log"
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return path
+
+    def test_thirteen_step_run_is_complete(self) -> None:
+        runs = qsc.find_runs(qsc.read_entries([self._write(named_run("2026-12-20", "10:01", with_e=False, stop="停手：x"))]))
+        self.assertEqual([(r.steps_total, r.complete) for r in runs], [(13, True)])
+        broken = [line.replace("进度：12/13 ", "进度：13/13 ") for line in
+                  named_run("2026-12-20", "10:01", with_e=False, stop="停手：x")]
+        self.assertFalse(qsc.find_runs(qsc.read_entries([self._write(broken)]))[0].complete)
+
+    def test_retire_e_migration_passes_with_independent_reference(self) -> None:
+        report = self.migrate()
+        text = "\n".join(report.lines)
+        self.assertEqual(report.code, 0, text)
+        self.assertIn("✅ 13 步名单 一致", text)
+        self.assertIn("✅ ⑬停手判定 一致：EQUITY_CURVE_STOP 20261221 允许开仓：" + NEW_REASON, text)
+        self.assertIn("✅ 计划框一致", text)
+        self.assertIn("原判定：EQUITY_CURVE_STOP 20261221 " + OLD_STOP, text)
+        self.assertNotIn("和持仓有关的说明行不同", text)
+        self.assertEqual(report.lines[-1], "结论：✅ 通过，E 已移除，⑬判定与独立回放一致，其余核对项一致")
+
+    def test_without_reference_the_retired_step_is_a_difference(self) -> None:
+        report = self.migrate(use_reference=False)
+        self.assertEqual(report.code, 1, report.lines)
+
+    def test_new_version_still_printing_e_fails(self) -> None:
+        lines = named_run("2026-12-20", "21:01", with_e=False, stop="允许开仓：" + NEW_REASON)
+        i = next(i for i, line in enumerate(lines) if "信号就绪审计结束" in line)
+        lines.insert(i + 1, log("2026-12-20 21:05:00", "  ℹ️ E信号脚本：NO_CANDIDATE"))
+        report = self.migrate(new_lines=lines)
+        self.assertEqual(report.code, 1, report.lines)
+        self.assertIn("新版本还在输出 E", report.lines[-1])
+
+    def test_wrong_or_inconsistent_reference_fails(self) -> None:
+        for fields in (dict(action_date="20261222"), dict(shadow_last_date="20261217"), dict(method_id="old"),
+                       dict(lag_nav=20000.1), dict(recent_compound_return=0.031), dict(allowed=False),
+                       dict(signals_agree=False), dict(ma_allowed=False), dict(recent_exit_dates=["20261221"] * 3),
+                       dict(lag_trading_days=5), dict(reason=NEW_REASON + "。")):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.migrate(ref=self.reference(**fields)).code, 1)
+
+    def test_stop_reference_for_split_signals_keeps_previous_state(self) -> None:
+        reason = "滞后6日净值20000.0000不低于60日均线19000.0000，影子账近三笔已平仓复利-1.00%，两项分歧，维持原状态，停手小仓"
+        ref = self.reference(recent_compound_return=-0.01, signals_agree=False, allowed=False, reason=reason)
+        lines = named_run("2026-12-20", "21:01", with_e=False, stop="停手：" + reason)
+        self.assertEqual(self.migrate(ref=ref, new_lines=lines).code, 0)
+        self.assertEqual(self.migrate(ref=dict(ref, previous_allowed=True), new_lines=lines).code, 1)
+
+    def test_unapproved_differences_still_fail(self) -> None:
+        for a, b in (("300518.SZ", "300519.SZ"), ("候选 0 只", "候选 1 只"), ("当日 44 -> 44", "当日 44 -> 43"),
+                     ("rows=5578", "rows=5577"), ("1000股", "900股"), ("+3.00%", "+3.01%"), ("A>C", "C>A")):
+            with self.subTest(change=a):
+                self.assertEqual(self.migrate(replacements=[(a, b)]).code, 1)
+
+    def test_old_e_opening_plan_needs_manual_review(self) -> None:
+        for old_box in (plan_box("2026-12-18 23:41:57", with_e=True, final="★ 开仓计划：策略E 301210.SZ 金杨精密"),
+                        plan_box("2026-12-18 23:41:57", with_e=True, first="E策略 301210.SZ 金杨精密")):
+            with self.subTest(final=old_box[-1]):
+                report = self.migrate(old_box=old_box)
+                self.assertEqual(report.code, 1)
+                self.assertIn("转人工核对", report.lines[-1])
+
+    def test_main_rejects_both_migrations_together(self) -> None:
+        path = self.dir / "ref.json"
+        path.write_text("{}", encoding="utf-8")
+        with redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+            qsc.main(["--release", "new", "--confirm3-reference", str(path), "--retire-e-reference", str(path)])
+
+
 if __name__ == "__main__":
     unittest.main()

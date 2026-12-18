@@ -28,14 +28,14 @@ from src.strategy_warnings import (
 OPEN = pd.bdate_range("2026-01-01", "2026-12-31").strftime("%Y%m%d").tolist()
 SETTINGS = WarningSettings(
     enabled=True,
-    middle={"E": -0.255, "M": 0.0, "combo_drawdown": -0.315},
-    final={"A": -0.507, "C": -0.709, "E": -0.390, "shadow_drawdown": -0.547, "combo_drawdown": -0.50},
+    middle={"M": 0.0, "combo_drawdown": -0.315},
+    final={"A": -0.507, "C": -0.709, "shadow_drawdown": -0.547, "combo_drawdown": -0.50},
 )
 
 
 def metrics(**over):
     base = {
-        "legs": {leg: {"value": 0.10, "trades": 30, "as_of": "20261110"} for leg in ("A", "C", "E", "M")},
+        "legs": {leg: {"value": 0.10, "trades": 30, "as_of": "20261110"} for leg in ("A", "C", "M")},
         "factor_health": {"A": {"months_below": 0}, "C": {"months_below": 0}},
         "shadow_drawdown": {"value": -0.20, "peak": "20260805", "as_of": "20261110"},
         "combo_drawdown": {"value": -0.20, "peak": "20260813", "as_of": "20261110"},
@@ -84,33 +84,31 @@ class TriggerTests(unittest.TestCase):
 
     def test_single_strategy_middle_and_final(self) -> None:
         got = warning_triggers(metrics(factor_health={"A": {"months_below": 4}, "C": {"months_below": 2}},
-                                       E=-0.30, M=-0.01), SETTINGS)
+                                       M=-0.01), SETTINGS)
         keys = {t.key: t for t in got}
-        self.assertEqual(set(keys), {"warn2:leg:A", "warn2:leg:E", "warn2:leg:M", "warn2:all"})
-        self.assertEqual(keys["warn2:leg:E"].scope, "E腿")
+        self.assertEqual(set(keys), {"warn2:leg:A", "warn2:leg:M", "warn2:all"})
+        self.assertEqual(keys["warn2:leg:A"].scope, "A腿")
         self.assertEqual(keys["warn2:all"].scope, "全部策略")
-        self.assertIn("A腿、E腿、M同时到中级警告", keys["warn2:all"].detail)
+        self.assertIn("A腿、M同时到中级警告", keys["warn2:all"].detail)
         self.assertTrue(all(t.tier == TIER_MIDDLE for t in got))
         final = warning_triggers(metrics(A=-0.55, C=-0.75), SETTINGS)
         self.assertEqual({t.key for t in final}, {"warn3:leg:A", "warn3:leg:C", "warn3:all"})
         self.assertTrue(all(t.tier == TIER_FINAL for t in final))
         self.assertIn("建议先暂停交易", final[0].action)
 
-    def test_e_factor_health_middle_has_its_own_key(self) -> None:
-        got = warning_triggers(metrics(factor_health={"A": {"months_below": 0}, "C": {"months_below": 0},
-                                                      "E": {"months_below": 4}}, E=-0.30), SETTINGS)
-        keys = {t.key: t for t in got}
-        self.assertEqual(set(keys), {"warn2:leg:E:health", "warn2:leg:E"}, "E收益中级线与因子健康中级线分开登记")
-        self.assertEqual(keys["warn2:leg:E:health"].scope, "E腿")
-        self.assertIn("E腿选股条件的优势已连续4个月低于冻结线", keys["warn2:leg:E:health"].detail)
-        self.assertEqual(warning_triggers(metrics(), SETTINGS), [], "旧状态里没有E的因子健康也照常判断")
+    def test_retired_e_inputs_never_trigger(self) -> None:
+        # E 2026-12-18 删除：旧缓存里即使还有E的收益或因子健康，也不再判级。
+        stale = metrics(factor_health={"A": {"months_below": 0}, "C": {"months_below": 0},
+                                       "E": {"months_below": 4}})
+        stale["legs"]["E"] = {"value": -0.90, "trades": 30, "as_of": "20261110"}
+        self.assertEqual(warning_triggers(stale, SETTINGS), [])
 
     def test_signal_activity_counts_open_days_since_any_leg_last_picked_a_stock(self) -> None:
         days = OPEN[:30]
         legs = {"A": pd.DataFrame({"action_date": [days[2], days[5]]}), "C": pd.DataFrame(),
                 "E": pd.DataFrame({"action_date": [int(days[3])]})}
         got = signal_activity(legs, {days[4]: ["300001.SZ"], days[9]: []}, days)
-        self.assertEqual(got["last"], {"A": days[5], "C": "", "E": days[3], "M": days[4]})
+        self.assertEqual(got["last"], {"A": days[5], "C": "", "M": days[4]}, "旧E计划不再算信号")
         self.assertEqual((got["last_any"], got["gap"], got["as_of"]), (days[5], 24, days[29]))
         none = signal_activity({}, {}, days)
         self.assertEqual((none["last_any"], none["gap"]), ("", 30))

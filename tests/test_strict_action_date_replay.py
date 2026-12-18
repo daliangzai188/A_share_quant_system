@@ -28,16 +28,15 @@ def candidate(
 
 
 class StrictActionDateReplayTests(unittest.TestCase):
-    def test_previous_close_plans_are_ranked_a_c_e(self) -> None:
+    def test_previous_close_plans_are_ranked_a_c(self) -> None:
         legs = {
             "A": pd.DataFrame([candidate("A", "20240701", "20240702", "20240703", 0.01)]),
             "C": pd.DataFrame([candidate("C", "20240701", "20240702", "20240703", 0.02)]),
-            "E": pd.DataFrame([candidate("E", "20240701", "20240702", "20240703", 0.03)]),
         }
 
         detail = replay_by_action_date(
             legs,
-            ("A", "C", "E"),
+            ("A", "C"),
             action_dates=["20240702", "20240703"],
         )
 
@@ -47,57 +46,56 @@ class StrictActionDateReplayTests(unittest.TestCase):
 
     def test_empty_day_does_not_open_any_position(self) -> None:
         empty = pd.DataFrame(columns=["status", "signal_date", "buy_date"])
-        legs = {leg: empty.copy() for leg in ("A", "C", "E")}
+        legs = {leg: empty.copy() for leg in ("A", "C")}
         detail = replay_by_action_date(legs, action_dates=["20240702"])
         self.assertEqual(detail["status"].tolist(), ["NO_CANDIDATE"])
         self.assertEqual(detail["equity_after"].tolist(), [1.0])
-        for priority in (("A", "E", "C"), ("A", "C", "E", "D")):
-            with self.assertRaisesRegex(ValueError, "A>C>E"):
+        # 已删除的E、D，以及颠倒的腿序，一律拒绝。
+        for priority in (("C", "A"), ("A", "C", "E"), ("A", "C", "D")):
+            with self.assertRaisesRegex(ValueError, "A>C"):
                 replay_by_action_date(
                     {leg: empty.copy() for leg in priority}, priority, action_dates=["20240702"]
                 )
 
     def test_identity_requires_each_trade_to_match(self) -> None:
-        legs = {"E": pd.DataFrame([candidate("E", "20240701", "20240702", "20240703", 0.04)])}
-        detail = replay_by_action_date(legs, ("E",), action_dates=["20240702"])
+        legs = {"C": pd.DataFrame([candidate("C", "20240701", "20240702", "20240703", 0.04)])}
+        detail = replay_by_action_date(legs, ("C",), action_dates=["20240702"])
         other = detail.copy()
         assert_replay_identity(detail, other)
         other.at[0, "ts_code"] = "000002.SZ"
         with self.assertRaisesRegex(RuntimeError, "逐笔结果不一致"):
             assert_replay_identity(detail, other)
 
-    def test_c_blocks_e_when_a_has_no_plan(self) -> None:
+    def test_c_runs_when_a_has_no_plan(self) -> None:
         legs = {
             "A": pd.DataFrame(columns=["status", "signal_date", "buy_date"]),
             "C": pd.DataFrame([candidate("C", "20240701", "20240702", "20240703", 0.02)]),
-            "E": pd.DataFrame([candidate("E", "20240701", "20240702", "20240703", 0.03)]),
         }
 
         detail = replay_by_action_date(
             legs,
-            ("A", "C", "E"),
+            ("A", "C"),
             action_dates=["20240702"],
         )
 
         self.assertEqual(detail.iloc[0]["strategy_leg"], "C")
 
-    def test_e_runs_only_when_higher_priority_plans_absent_and_exit_day_stays_occupied(self) -> None:
+    def test_c_runs_only_when_a_absent_and_exit_day_stays_occupied(self) -> None:
         empty = pd.DataFrame(columns=["status", "signal_date", "buy_date"])
         legs = {
             "A": empty.copy(),
-            "C": empty.copy(),
-            "E": pd.DataFrame(
+            "C": pd.DataFrame(
                 [
-                    candidate("E", "20240701", "20240702", "20240703", 0.04),
-                    candidate("E", "20240702", "20240703", "20240704", 0.05),
-                    candidate("E", "20240703", "20240704", "20240705", 0.06),
+                    candidate("C", "20240701", "20240702", "20240703", 0.04),
+                    candidate("C", "20240702", "20240703", "20240704", 0.05),
+                    candidate("C", "20240703", "20240704", "20240705", 0.06),
                 ]
             ),
         }
 
         detail = replay_by_action_date(
             legs,
-            ("A", "C", "E"),
+            ("A", "C"),
             action_dates=["20240702", "20240703", "20240704"],
         )
 

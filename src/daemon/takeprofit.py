@@ -14,7 +14,7 @@ from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import price_limit_pct
 from src.daemon.common import PROJECT_ROOT, _exit_sell_lock, _notify, is_trade_day, logger
-from src.daemon.state import _EXIT_ONLY_LEGS, _position_manual_exit_only, load_positions
+from src.daemon.state import _PRE_OPEN_TAKEPROFIT_EXCLUDED_LEGS, _position_manual_exit_only, load_positions
 from src.daemon.plans import _configured_exit_pov_handoff_time
 from src.daemon.qmt import _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
@@ -424,7 +424,7 @@ def _intraday_takeprofit_monitor() -> None:
     - 冲板/秒板/炸板前触及 → 自动成交在涨停-0.01（锁定强势卖出）；
     - 14:45 仍未成交 → 撤单（礼让式重试3次），14:55 收盘平仓主流程接管；
     - 非当日到期持仓不做任何操作。
-    回测口径不变（成交集=触及涨停-0.01，E 62笔 8.8x→9.1x）。
+    回测口径不变（成交集=触及涨停-0.01）。
 
     负载设计：一天只有两个动作点（09:30挂、14:45撤）+ 每5分钟一次
     礼让式成交检查（成交须及时回写，否则账户心跳会与本地账目失联）。
@@ -470,7 +470,8 @@ def _intraday_takeprofit_monitor() -> None:
                    and not _position_manual_exit_only(p)]
             if t < datetime.time(9, 30):
                 # 沿用历史持仓止盈时间下限，避免提前冻结可卖股份。
-                due = [p for p in due if str(p.get("strategy_leg", "")).upper() not in _EXIT_ONLY_LEGS]
+                due = [p for p in due
+                       if str(p.get("strategy_leg", "")).upper() not in _PRE_OPEN_TAKEPROFIT_EXCLUDED_LEGS]
             if not due:
                 time.sleep(300); continue   # 无当日到期持仓：不碰QMT，5分钟后再看
 

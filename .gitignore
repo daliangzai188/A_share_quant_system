@@ -93,7 +93,6 @@ reports/runtime/
 # 干净克隆所需参考输入；不放行实盘账本。
 !reports/ac_daily_candidates/ac_daily_candidates.csv
 !reports/strategy_expansion/abcd_expansion_selected_e2_equity_curve.csv
-!reports/strategy_e_samples/e_r1_daily_candidates_full.csv
 !reports/current_portfolio_alignment/strict_asof_portfolio_report.md
 
 # 2026-10-10仅策略复核的具名冻结证据，不放行其他运行报表。

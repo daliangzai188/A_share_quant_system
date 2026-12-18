@@ -207,10 +207,9 @@ def _do_sell(pos: dict[str, Any], qmt_enabled: bool) -> None:
             broker_cfg = config.get("broker", {})
             strategy_leg = str(pos.get("strategy_leg", "")).upper()
             if strategy_leg in T2_CLOSE_STRATEGY_LEGS:
-                # A/C/E/M/L 均存在 T+N 收盘卖出口径：
-                # planned_orders 文件通常只负责买入计划，平仓时直接按买10/买5挂限价卖出。
-                # E也必须走这里：早晨combined SELL保留的是分批前原始股数，POV部成后
-                # 再执行会超卖并触发SELL_VOLUME_NOT_AVAILABLE。直接链路每次从QMT校准余量。
+                # A/C/M/L（及E、D等退役腿的旧仓）均存在 T+N 收盘卖出口径：
+                # planned_orders 文件只负责买入计划，平仓时直接按买10/买5挂限价卖出，
+                # 直接链路每次从QMT校准余量，避免按计划单原始股数超卖。
                 _abc_place_sell_order_direct(
                     ts_code, name, shares, order_id, confirm, config, broker_cfg
                 )
@@ -1764,8 +1763,7 @@ def job_afternoon() -> None:
         logger().info("14:55 未检测到到期平仓计划，流水线无需暂停。")
 
     # ① 平仓最高优先：任何情况下先执行，绝不被组合状态机刷新/取数/超时阻塞。
-    #    E SELL 依赖的 combined_planned_orders 今日文件已在 09:00/09:20/09:26 生成
-    #    （SELL 行仅按 planned_exit_date<=today 产生，与盘中这次刷新无关），
+    #    到期平仓按 positions.json 的 planned_exit_date 判断，与组合计划文件无关，
     #    且平仓价在执行时实时取买10/买5，不从文件读死，因此先平仓完全安全。
     try:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")

@@ -13,7 +13,7 @@ Windows VM, outside QMT, where files and the network may still be used:
      (rebuilt by qmt_notify_forwarder.py), else from the old system's file. From ACE+M on,
      M's candidate list is recomputed from the Tushare files of step 1 (QMT's own M signal
      files are not visible outside QMT); M's live slippage (average of the last closed M trades)
-     is checked against its alarm line, and from 2026-11-13 so is A/C/E's (ACE fears slippage more than M);
+     is checked against its alarm line, and from 2026-11-13 so is A/C's (ACE fears slippage more than M);
      the research pool's share of the day's market-wide limit-ups is checked (a data error once left it at
      0~3% and no leg picked a stock for 94 days, while alignment and factor health stayed silent); the
      three-tier strategy warnings (src/strategy_warnings.py: middle = strategy review, final = stop trading
@@ -270,11 +270,10 @@ def _strategy_health_context(config, day, metrics, error, triggers):
 
 
 def _alignment_framework(config, section, history_start):
+    """E 2026-12-18 删除后不再另建旧 E 对账影子账；对账从 ac_start_date 起（见 src.live_alignment）。"""
     if str(config.get('portfolio_framework', '')) != 'ace_m_l':
         return '', {}
-    start = str(section.get('ace_m_l_start_date', '') or '')
-    options = {'include_legacy_alignment': True} if start and history_start < start else {}
-    return start, options
+    return str(section.get('ace_m_l_start_date', '') or ''), {}
 
 
 def _warning_display(config, metrics, final_standard):
@@ -356,7 +355,8 @@ def run(args) -> int:
                 shadow, filled, ma_window=settings.ma_window, lag=settings.lag_trading_days, start=start, end=day,
                 ace_m_start=str(section.get('ace_m_start_date', '') or ''), raw_dir=ROOT / 'data' / 'raw',
                 m_sort_by=m_sort_for_config(config),
-                ace_m_l_start=framework_start, project_root=ROOT)
+                ace_m_l_start=framework_start, project_root=ROOT,
+                ac_start=str(section.get('ac_start_date', '') or ''))
             triggers.extend(align)
         except Exception as exc:
             traceback.print_exc()
@@ -384,7 +384,7 @@ def run(args) -> int:
         except Exception as exc:
             traceback.print_exc()
             ace_slip_error = '%s: %s' % (type(exc).__name__, exc)
-            triggers.append(check_failure_trigger('A/C/E实盘滑点', ace_slip_error))
+            triggers.append(check_failure_trigger('A/C实盘滑点', ace_slip_error))
         l_extra = _ace_m_l_checks(config, section, filled, complete, triggers, check_failure_trigger)
         try:
             from src.review_triggers import pool_coverage_triggers

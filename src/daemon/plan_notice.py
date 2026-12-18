@@ -112,7 +112,7 @@ def _ace_no_open_plan_reason(plan: dict[str, Any]) -> str:
         and artifacts[leg].get("candidate_count") == 0
         for leg in ACE_STATIC_LEGS
     ):
-        return "ACE不开新仓：A/C/E当日候选产物均已计算，候选0只。"
+        return "ACE不开新仓：A/C当日候选产物均已计算，候选0只。"
     unknown = [leg for leg in ACE_STATIC_LEGS if not artifacts.get(leg, {}).get("calculated")]
     if unknown:
         return "ACE不开新仓：尚无正式计划；" + "/".join(unknown) + "候选产物缺失或未能读取，候选状态未知。"

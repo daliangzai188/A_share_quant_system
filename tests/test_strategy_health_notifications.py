@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 LEGACY = ROOT / "scripts/strategy_health_monitor.py"
 EXTERNAL = ROOT / "qmt_native_phase0/qmt_external_checks.py"
 DAY = "20261116"
-LEGS = ("A", "C", "E", "M")
+LEGS = ("A", "C", "M")  # E 2026-12-18 删除
 
 
 def _values(*, minimum=7, window=180, enabled=True, framework=FRAMEWORK_ACE_M):
@@ -126,9 +126,9 @@ def test_detailed_health_uses_actual_window_minimum_counts_dates_and_return_scop
 
 def test_missing_health_context_preserves_the_old_value_lines_bytes():
     values = {"alignment": None, "warnings": {"legs": {
-        "A": {"value": 0.125}, "C": {"value": None}, "E": {"value": 0.0}, "M": {"value": -0.02},
+        "A": {"value": 0.125}, "C": {"value": None}, "M": {"value": -0.02},
     }}}
-    expected = ["实盘：逐笔对账未启用", "各腿近12个月（按规则）：A +12.5%、C 不足10笔、E +0.0%、M -2.0%"]
+    expected = ["实盘：逐笔对账未启用", "各腿近12个月（按规则）：A +12.5%、C 不足10笔、M -2.0%"]
     assert daily_report.value_lines(values) == expected
     assert daily_report.value_lines({**values, "strategy_health_context": None}) == expected
 
@@ -136,8 +136,8 @@ def test_missing_health_context_preserves_the_old_value_lines_bytes():
 @pytest.mark.parametrize("count", [1, 6])
 def test_known_small_samples_use_the_configured_minimum_without_claiming_no_trade(count):
     values = _values()
-    values["warnings"]["legs"]["E"] = {"value": None, "trades": count, "as_of": "20261113"}
-    line = _leg_line(values, "E")
+    values["warnings"]["legs"]["C"] = {"value": None, "trades": count, "as_of": "20261113"}
+    line = _leg_line(values, "C")
     assert f"{count}笔" in line and "7笔" in line
     assert "样本不足" in line and "不判级" in line
     assert "10笔" not in line and "没有交易" not in line
@@ -145,8 +145,8 @@ def test_known_small_samples_use_the_configured_minimum_without_claiming_no_trad
 
 def test_explicit_zero_samples_reports_zero_effective_returns_without_inventing_a_cause():
     values = _values()
-    values["warnings"]["legs"]["E"] = {"value": None, "trades": 0, "as_of": ""}
-    line = _leg_line(values, "E")
+    values["warnings"]["legs"]["C"] = {"value": None, "trades": 0, "as_of": ""}
+    line = _leg_line(values, "C")
     assert "有效收益0笔" in line and "无法评估" in line
     assert "原因" in line and ("待核对" in line or "未知" in line)
     assert "无信号" in line and "未到期" in line and "缺数据" in line
@@ -157,10 +157,10 @@ def test_explicit_zero_samples_reports_zero_effective_returns_without_inventing_
 def test_missing_metric_or_count_is_unknown_not_zero_or_insufficient(item):
     values = _values()
     if item is None:
-        values["warnings"]["legs"].pop("E")
+        values["warnings"]["legs"].pop("C")
     else:
-        values["warnings"]["legs"]["E"] = item
-    line = _leg_line(values, "E")
+        values["warnings"]["legs"]["C"] = item
+    line = _leg_line(values, "C")
     assert "未知" in line
     assert "0笔" not in line and "不足" not in line
 
@@ -168,8 +168,8 @@ def test_missing_metric_or_count_is_unknown_not_zero_or_insufficient(item):
 @pytest.mark.parametrize("count", [None, "not-a-count", float("nan"), -1, 2.5, True])
 def test_invalid_sample_count_is_unknown_instead_of_becoming_zero(count):
     values = _values()
-    values["warnings"]["legs"]["E"]["trades"] = count
-    line = _leg_line(values, "E")
+    values["warnings"]["legs"]["C"]["trades"] = count
+    line = _leg_line(values, "C")
     assert "未知" in line and "0笔" not in line and "样本不足" not in line
 
 
@@ -185,8 +185,8 @@ def test_invalid_sample_count_is_unknown_instead_of_becoming_zero(count):
 ])
 def test_enough_count_with_missing_return_or_invalid_date_still_remains_unknown(metric):
     values = _values()
-    values["warnings"]["legs"]["E"] = metric
-    line = _leg_line(values, "E")
+    values["warnings"]["legs"]["C"] = metric
+    line = _leg_line(values, "C")
     assert "未知" in line
     if {"trades", "value", "as_of"}.issubset(metric):
         assert "7笔" in line
@@ -195,8 +195,8 @@ def test_enough_count_with_missing_return_or_invalid_date_still_remains_unknown(
 
 def test_a_measured_zero_return_with_enough_samples_is_a_valid_number():
     values = _values()
-    values["warnings"]["legs"]["E"]["value"] = 0.0
-    line = _leg_line(values, "E")
+    values["warnings"]["legs"]["C"]["value"] = 0.0
+    line = _leg_line(values, "C")
     assert "规则复利" in line and "+0.0%" in line and "17笔" in line
     assert "未知" not in line and "不足" not in line
 
@@ -291,9 +291,9 @@ def test_external_data_gaps_join_existing_failure_triggers_without_new_pushes(mo
     if kind == "no_metrics":
         metrics = None
     elif kind == "missing_leg":
-        metrics["legs"].pop("E")
+        metrics["legs"].pop("C")
     elif kind == "missing_count":
-        metrics["legs"]["E"].pop("trades")
+        metrics["legs"]["C"].pop("trades")
     else:
         metrics["replay"]["m_reference_error_days"] = 2
     triggers = []
@@ -309,7 +309,7 @@ def test_external_data_gaps_join_existing_failure_triggers_without_new_pushes(mo
 def test_zero_and_ordinary_small_samples_do_not_create_data_failure_triggers(monkeypatch, count):
     helper, _loader, factory = _load_external_context(monkeypatch)
     metrics = _values()["warnings"]
-    metrics["legs"]["E"] = {"trades": count, "value": None, "as_of": "20261113" if count else ""}
+    metrics["legs"]["C"] = {"trades": count, "value": None, "as_of": "20261113" if count else ""}
     triggers = []
     context = helper(_context_config(), DAY, metrics, "", triggers)
     assert triggers == []
@@ -328,7 +328,7 @@ def test_zero_and_ordinary_small_samples_do_not_create_data_failure_triggers(mon
 def test_unknown_structural_data_cannot_leave_the_daily_title_saying_all_normal(monkeypatch, metric):
     helper, _loader, _factory = _load_external_context(monkeypatch)
     values = _values()
-    values["warnings"]["legs"]["E"] = metric
+    values["warnings"]["legs"]["C"] = metric
     triggers = []
     values["strategy_health_context"] = helper(_context_config(), DAY, values["warnings"], "", triggers)
     report = daily_report.build_daily_report(DAY, triggers, {}, {}, {}, daily_report.value_lines(values))

@@ -21,7 +21,7 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             "status": "FROZEN",
             "release_id": "test-release",
             "oos_start_date": "20260105",
-            "strategy_priority_order": ["A", "C", "E"],
+            "strategy_priority_order": ["A", "C"],
         }
         (self.root / "config" / "strategy_release_freeze.json").write_text(
             json.dumps(release), encoding="utf-8"
@@ -37,15 +37,6 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             "portfolio_certification": {"initial_equity": 500000},
         }
         (self.root / "config" / "config.json").write_text(json.dumps(config), encoding="utf-8")
-        (self.root / "config" / "strategy_e_r1_scenarios.json").write_text(
-            json.dumps({
-                "exit_rules": {
-                    "fixed_t2_close": {"hold_offset": 2},
-                    "fixed_hold3_close": {"hold_offset": 3},
-                }
-            }),
-            encoding="utf-8",
-        )
         pd.DataFrame({
             "cal_date": [20260105, 20260106, 20260107, 20260108, 20260109],
             "is_open": [1, 1, 1, 1, 1],
@@ -69,6 +60,7 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             "candidate_rank": 1, "ts_code": "000006.SZ", "name": "C股",
             "planned_position_pct": 0.825, "selection_reason": "C通过",
         }])
+        # E 2026-12-18 删除：旧E候选文件即使还在，也不再收进台账。
         self._csv("reports/strategy_e/e_signal_20260105_candidates.csv", [{
             "ts_code": "000005.SZ", "name": "E股", "exit_rule": "fixed_hold3_close",
         }])
@@ -91,11 +83,11 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
             } for code in codes]
             self._csv(f"data/processed/daily_merged_by_date/{date}.csv", rows)
 
-    def test_collects_all_three_legs_and_keeps_priority_counterfactual(self) -> None:
+    def test_collects_active_legs_only_and_keeps_priority_counterfactual(self) -> None:
         self._install_candidates()
         release = load_release(self.root)
         rows = collect_signal_date(self.root, release, "20260105")
-        self.assertEqual([row["strategy_leg"] for row in rows], ["A", "C", "E"])
+        self.assertEqual([row["strategy_leg"] for row in rows], ["A", "C"])
         self.assertTrue(all(row["candidate_status"] == "CANDIDATE" for row in rows))
         self.assertFalse(any(row["account_empty_winner"] for row in rows))
         self.assertTrue(next(row for row in rows if row["strategy_leg"] == "A")["live_selected"])
@@ -107,13 +99,10 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
         rows = collect_signal_date(self.root, release, "20260105")
         first = upsert_ledger(self.root, rows)
         second = upsert_ledger(self.root, rows)
-        self.assertEqual(len(first), 3)
-        self.assertEqual(len(second), 3)
+        self.assertEqual(len(first), 2)
+        self.assertEqual(len(second), 2)
         self.assertTrue(second["counterfactual_status"].eq("RESOLVED").all())
         self.assertTrue(second["account_net_return"].astype(float).notna().all())
-        e_row = second[second["strategy_leg"].eq("E")].iloc[0]
-        self.assertEqual(str(e_row["planned_exit_date"]), "20260108")
-        self.assertIn("fixed_hold3_close", str(e_row["exit_rule"]))
         winners = second[second["account_empty_winner"].astype(bool)]
         self.assertEqual(
             set(zip(winners["planned_buy_date"].astype(str), winners["strategy_leg"])),
@@ -151,12 +140,13 @@ class ShadowCandidateLedgerTest(unittest.TestCase):
         release = load_release(self.root)
         rows = collect_signal_date(self.root, release, "20260105")
         upsert_ledger(self.root, rows)
-        path = self.root / "reports/strategy_e/e_signal_20260105_candidates.csv"
-        pd.DataFrame([{"ts_code": "999999.SZ", "name": "事后改票"}]).to_csv(path, index=False)
+        path = self.root / "reports/paper_trade/ab_filtered_daily_ops/a_strict_plus_c_hold3_20260105_c_candidates.csv"
+        pd.DataFrame([{"candidate_rank": 1, "ts_code": "999999.SZ", "name": "事后改票",
+                       "planned_position_pct": 0.825, "selection_reason": "C通过"}]).to_csv(path, index=False)
         changed = collect_signal_date(self.root, release, "20260105")
         ledger = upsert_ledger(self.root, changed)
-        actual = ledger.loc[ledger["strategy_leg"].eq("E"), "ts_code"].iloc[0]
-        self.assertEqual(actual, "000005.SZ")
+        actual = ledger.loc[ledger["strategy_leg"].eq("C"), "ts_code"].iloc[0]
+        self.assertEqual(actual, "000006.SZ")
 
 
 if __name__ == "__main__":

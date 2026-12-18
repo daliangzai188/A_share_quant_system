@@ -60,7 +60,7 @@ def test_a_unfilled_does_not_erase_the_l_budget():
     assert t.weight.tolist() == pytest.approx([0.597])
 
 
-@pytest.mark.parametrize("leg", ["C", "E"])
+@pytest.mark.parametrize("leg", ["C"])  # E 于2026-12-18删除
 def test_only_a_changes_relative_to_l(leg):
     t = _trades({D1: [_plan(leg)]}, {D1: [L]})
     assert t.leg.tolist() == [leg, "L"]

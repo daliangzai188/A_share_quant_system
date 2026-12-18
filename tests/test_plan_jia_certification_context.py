@@ -5,6 +5,7 @@ from unittest.mock import patch
 import pandas as pd
 
 from research import certify_plan_jia_release as certification
+from research import verify_live_engine_matches_certify as alignment
 
 
 class JiaCertificationContextTests(unittest.TestCase):
@@ -28,6 +29,22 @@ class JiaCertificationContextTests(unittest.TestCase):
                     {"market_controller": {"minimum_limit_up_count": 50}},
                     {"strict_feature_pool": Path("pool.csv"), "market_sentiment": Path("sentiment.csv"),
                      "trade_calendar": Path("calendar.csv")}, object())
+
+    def test_retired_leg_cannot_return_to_shadow_or_buy_universe(self):
+        runtime = certification.load_json_config(certification.ROOT / "config/config.json")
+        strategy = certification.load_json_config(certification.ROOT / "config/strategy_config.json")
+        with patch.object(certification.stop_rule, "SHADOW_LEGS", ("A", "C", "E")):
+            self.assertFalse(certification.rule_checks(runtime, strategy)["shadow_a_c"])
+        with patch.object(certification, "ALL_LEGS", ("A", "C", "E", "M", "L")):
+            self.assertFalse(certification.rule_checks(runtime, strategy)["e_exit_only"])
+        with patch.object(certification, "EXIT_ONLY_LEGS", ("D",)):
+            self.assertFalse(certification.rule_checks(runtime, strategy)["e_exit_only"])
+
+    def test_daily_plan_alignment_refuses_obsolete_e_inputs(self):
+        with self.assertRaisesRegex(RuntimeError, "只接受 A、C"):
+            alignment.verify_daily_plan_selection(
+                {leg: pd.DataFrame() for leg in ("A", "C", "E")}, research_action_dates=[]
+            )
 
 
 class CurrentAceConfirmationCertificationTests(unittest.TestCase):

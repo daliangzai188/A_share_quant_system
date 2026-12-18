@@ -781,6 +781,7 @@ class ExecutionCompletionTracker:
         except (OSError, json.JSONDecodeError, AttributeError):
             pass  # 可以忽略：可选参考文件读不了按没有处理，只影响回填的参考价
 
+        # E 已于2026-12-18删除：这里只读历史E信号，给旧E持仓补参考价，不产生新计划。
         e_reference: dict[tuple[str, str], float] = {}
         e_signal_path = self.root / "reports" / "strategy_e" / "e_signals_recent.json"
         legacy_e_signal_path = self.root / "reports" / "strategy_e2" / "e2_signals_recent.json"

@@ -72,7 +72,6 @@ def notices(tmp_path, monkeypatch):
         "_equity_curve_stop_block_reason": lambda *_args, **_kwargs: env.stop_reason,
         "_new_buy_execution_gate": lambda: env.buy_gate,
         "_live_plan_sizing": env.sizing,
-        "_load_e_signal_for_signal_date": lambda _day: None,
         "_m_plan_line": lambda *_args, **_kwargs: ("M：无候选。", ""),
         "_m_close_summary": lambda _day: "已计算｜昨日涨停今日平均0.99%｜20cm涨停2只｜候选0只",
     }.items():
@@ -83,8 +82,6 @@ def notices(tmp_path, monkeypatch):
             path = tmp_path / "reports/paper_trade/ab_filtered_daily_ops" / (
                 f"test_{signal_day}_{leg.lower()}_candidates.csv"
             )
-        elif leg == "E":
-            path = tmp_path / "reports/strategy_e" / f"e_signal_{signal_day}_candidates.csv"
         else:
             raise ValueError(leg)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -115,7 +112,7 @@ def notices(tmp_path, monkeypatch):
 
     env.artifacts, env.orders, env.publish = artifacts, orders, publish
     env.close_summary = close_summary
-    for leg in "ACE":
+    for leg in "AC":
         artifacts(leg)
     orders()
     yield env
@@ -172,7 +169,7 @@ def test_known_empty_candidate_artifacts_can_be_called_zero_candidates(notices):
     assert "状态未知" not in body and "候选未知" not in body
 
 
-@pytest.mark.parametrize("missing_leg", ["A", "C", "E"])
+@pytest.mark.parametrize("missing_leg", ["A", "C"])
 def test_missing_candidate_artifact_is_unknown_rather_than_no_candidate(notices, missing_leg):
     notices.artifacts(missing_leg).unlink()
     _title, body = notices.publish()
@@ -225,8 +222,8 @@ def test_close_candidate_m_writing_matches_current_framework(notices, monkeypatc
     body = notices.close_summary()
     logged = reports.logger().info.call_args.args[0]
     for text in (body, logged):
-        assert "④ M 20cm强势接力：已计算｜候选1只｜第一名 神宇股份(300563.SZ)" in text
-        assert "D盘中兜底" not in text and "A>C>E>D" not in text
+        assert "③ M 20cm强势接力：已计算｜候选1只｜第一名 神宇股份(300563.SZ)" in text
+        assert "D盘中兜底" not in text and "A>C>E" not in text and "E策略" not in text
         assert expected in text
         assert "与ACE资金分开" not in text
         if config != {"portfolio_framework": "ace_m"}:
@@ -239,5 +236,5 @@ def test_unreadable_positions_keeps_candidate_statistics(notices, monkeypatch):
     body = notices.close_summary()
     assert "A主策略：已计算｜候选1只" in body and "北鼎股份" in body
     assert "C强势龙头：已计算｜候选0只" in body
-    assert "E策略：已计算｜候选0只" in body
-    assert "④ M " in body and "D盘中兜底" not in body
+    assert "E策略" not in body
+    assert "③ M " in body and "D盘中兜底" not in body

@@ -93,8 +93,7 @@ import platform as _platform
 # 照旧用 scripts.trading_daemon.<名字>。例外：被函数改写的全局变量只能到它所在模块读最新值，
 # 不在这里转出（转出的是导入那一刻的旧值）：
 #   _ASSET_SANITY_ALERT_DAY（qmt）、_LAST_QMT_ERROR_TEXT（qmt）
-#   _e_retry_resolution_reason（buy）、_e_retry_resolved_date（buy）
-#   _e_retry_thread（buy）、_exit_bypass_day（close）、_last_account_has_position（qmt）
+#   _exit_bypass_day（close）、_last_account_has_position（qmt）
 #   _last_final_plan（reports）、_m_pov_thread（buy_m）、_pipeline_pause_reason（common）
 #   _pipeline_thread（pipeline）、_pov_thread（buy）、_premarket_buy_monitor_thread（buy）、_qmt_adapter（qmt）
 #   _qmt_connect_failure_streak（qmt）、_qmt_connect_last_error（qmt）、_qmt_connect_retry_not_before（qmt）
@@ -129,8 +128,6 @@ from src.daemon.common import (  # noqa: F401
     PYTHON,
     POSITIONS_FILE,
     PENDING_BUY_FILE,
-    E_CAPACITY_FILE,
-    LEGACY_E_CAPACITY_FILE,
     EXIT_EXECUTION_STATE_FILE,
     HEARTBEAT_FILE,
     BROKER_HEALTH_FILE,
@@ -274,7 +271,6 @@ from src.daemon.plans import (  # noqa: F401
     _ceil_stock_price,
     _find_local_prev_close,
     _estimate_limit_up_price,
-    _load_e_signal_for_signal_date,
     _latest_planned_orders_signal_date,
 )
 from src.daemon.qmt import (  # noqa: F401
@@ -380,10 +376,7 @@ from src.daemon.buy import (  # noqa: F401
     _effective_single_order_cap,
     _calculate_pov_buy_quantity,
     explain_reject_reasons,
-    _record_e_capacity_and_alert,
-    _e_auction_buy_worker,
     _pov_auction_share_for,
-    _e_auction_seed_quantity,
     _pov_auction_seed_quantity,
     POV_EXEC_LOG,
     _pov_thread_lock,
@@ -408,14 +401,6 @@ from src.daemon.buy import (  # noqa: F401
     _start_premarket_buy_monitor,
     confirm_pending_premarket_buys,
     handle_combined_order_preview,
-    _e_retry_running,
-    _mark_e_retry_resolved,
-    _e_retry_resolved_today,
-    _get_e_buy_ts_codes,
-    _e_open_price_ok,
-    _e_place_order_direct,
-    _e_delayed_buy_loop,
-    _start_e_retry_thread,
 )
 from src.daemon.buy_l import (  # noqa: F401
     L_SIGNAL_RECENT_PATH,
@@ -492,10 +477,7 @@ from src.daemon.takeprofit import (  # noqa: F401
 )
 from src.daemon.reports import (  # noqa: F401
     OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
-    OPEN_PLAN_EXECUTION_CUTOFF_BY_LEG,
     _csv_readiness,
-    _json_signal_has_date,
-    _strategy_signal_run_readiness,
     report_next_trade_factor_readiness,
     _processed_data_ready_for_date,
     _log_collection_brief,
@@ -513,10 +495,7 @@ from src.daemon.reports import (  # noqa: F401
     _load_limit_for_codes,
     _load_daily_for_codes,
     report_next_day_candidates,
-    _load_e_candidate_count,
-    _log_e_signal_status,
     _planned_equity_base,
-    _planned_shares_by_equity,
     _LIVE_SIZING_CACHE,
     _LIVE_SIZING_TTL_SEC,
     _LIVE_SIZING_LOCK,

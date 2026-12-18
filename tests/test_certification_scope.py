@@ -39,7 +39,7 @@ class CertificationScopeTests(unittest.TestCase):
         self.assertEqual(current, self.certificate["code_sha256"], "认证之后代码改过；%s" % RECERTIFY)
 
     def test_split_rule_modules_are_covered(self) -> None:
-        for path in ("src/ac_rules.py", "src/acde_plan.py", "src/e_signal_inputs.py", "src/portfolio_ace_m.py",
+        for path in ("src/ac_rules.py", "src/acde_plan.py", "src/portfolio_ace_m.py",
                      "src/fixed_rule_execution.py", "src/market_rules.py", "src/strategy_m.py", "src/trade_replay.py",
                      "src/combined_live_engine.py", "src/equity_curve_stop.py", "src/config_check.py",
                      "src/daemon/buy.py", "src/daemon/__init__.py", "qmt_inner/engine.py",

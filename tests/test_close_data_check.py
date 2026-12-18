@@ -75,8 +75,6 @@ def put_plan_generation(root: Path, m: dict | None = None) -> str:
     ac.parent.mkdir(parents=True, exist_ok=True)
     ac.write_bytes(b"\xef\xbb\xbf\n")  # pandas 的正常无开仓计划
     reports = root / "reports"
-    save_recent_signal_run(reports / "strategy_e/e_signal_runs_recent.json",
-                           {"signal_date": S, "status": NO_CANDIDATE}, strategy_leg="E")
     save_recent_signal_run(reports / "strategy_m/m_signal_runs_recent.json",
                            {"signal_date": S, "status": SIGNAL_READY if m else NO_CANDIDATE}, strategy_leg="M")
     if m:
@@ -199,7 +197,7 @@ def test_gate_waits_then_blocks_until_verified(tmp_path):
     assert C.live_open_gate(ON, tmp_path, A, base, now=bj(A, "0920")) is base
 
 
-@pytest.mark.parametrize("changed", ["raw", "plan", "receipt", "newest", "stale_e"])
+@pytest.mark.parametrize("changed", ["raw", "plan", "receipt", "newest"])
 def test_gate_revokes_approval_when_data_or_live_plan_changes(tmp_path, changed):
     from src.rolling_signal_store import save_recent_signal
 
@@ -220,10 +218,20 @@ def test_gate_revokes_approval_when_data_or_live_plan_changes(tmp_path, changed)
         other.touch()
         import os
         os.utime(other, (time.time() + 60, time.time() + 60))
-    elif changed == "stale_e":
-        save_recent_signal(tmp_path / "reports/strategy_e/e_signals_recent.json",
-                           {"signal_date": S, "planned_buy_date": A, "ts_code": "300100.SZ"}, strategy_leg="E")
     assert not C.close_data_gate(ON, tmp_path, A)["allowed"]
+
+
+def test_retired_e_signal_files_no_longer_change_the_gate(tmp_path):
+    """E 2026-12-18 删除：计划签名只含A/C和M，旧E信号文件变动不撤销核对通过。"""
+    from src.rolling_signal_store import save_recent_signal
+
+    write_qmt(tmp_path)
+    generation = put_plan_generation(tmp_path)
+    C.write_status(tmp_path, S, {"signal_date": S, "action_date": A, "status": "confirmed",
+                                 "plan_generation": generation})
+    save_recent_signal(tmp_path / "reports/strategy_e/e_signals_recent.json",
+                       {"signal_date": S, "planned_buy_date": A, "ts_code": "300100.SZ"}, strategy_leg="E")
+    assert C.close_data_gate(ON, tmp_path, A)["allowed"]
 
 
 def test_status_store_keeps_recent_days(tmp_path):

@@ -123,14 +123,16 @@ def _write_budget_snapshot(root, *, allowed, decision_date, account_date, cash, 
 
 
 @pytest.mark.parametrize(('allowed', 'own', 'losing', 'cash', 'ace_line', 'expected'), [
+    # E 2026-12-18 删除前的旧日志写“A/C/E”，换版当天可能读到，两种写法都要认。
     (False, True, False, 179039.40, '明日A/C/E均无开仓计划', ('60%', '10.74万元', '占收盘总资产60%')),
+    (False, True, False, 179039.40, '明日A/C均无开仓计划', ('60%', '10.74万元', '占收盘总资产60%')),
     (True, True, False, 179039.40, '开仓计划：策略A 300324.SZ 旋极信息', ('25%', '3.03万元', '占收盘总资产16.94%')),
-    (False, True, False, 41000, '明日A/C/E均无开仓计划', ('60%', '4.00万元', '占收盘总资产22.34%')),
-    (True, False, True, 179039.40, '明日A/C/E均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
-    (False, False, True, 179039.40, '明日A/C/E均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
+    (False, True, False, 41000, '明日A/C均无开仓计划', ('60%', '4.00万元', '占收盘总资产22.34%')),
+    (True, False, True, 179039.40, '明日A/C均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
+    (False, False, True, 179039.40, '明日A/C均无开仓计划', ('7.5%', '1.34万元', '连亏降仓×0.3', '自身停手')),
     (False, True, False, 179039.40, '开仓计划：策略A 301313.SZ 凡拓数创', ('与ACE同票', '预计开仓0元')),
     (True, True, False, 179039.40, None, ('25%', '3.03–4.48万元', '取决于ACE资金预留')),
-    (False, True, False, 1000, '明日A/C/E均无开仓计划', ('60%', '预估可用预算0元')),
+    (False, True, False, 1000, '明日A/C均无开仓计划', ('60%', '预估可用预算0元')),
 ])
 def test_close_budget_notice(monkeypatch, tmp_path, allowed, own, losing, cash, ace_line, expected):
     title, body = _budget_message(monkeypatch, tmp_path, allowed=allowed, own=own, losing=losing, cash=cash,

@@ -1,4 +1,4 @@
-"""ACE开仓执行：实盘定仓、普通开仓执行器、09:20预挂与补挂、09:30开盘POV、E竞价与E延迟补仓、
+"""ACE开仓执行：实盘定仓、普通开仓执行器、09:20预挂与补挂、09:30开盘POV、
 盘前买单成交确认。
 
 由 scripts/trading_daemon.py 按职责纯搬移拆出（2026-11-14，项目优化第4步）；分层规则见 src/daemon/__init__.py。
@@ -14,16 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from src.config_check import new_entry_block_reason
-from src.e_signal_inputs import e_position_block_reason
 from qmt_inner.protocol import broker_rejection_message
 from src.market_rules import next_open_buy_pov_slice, open_buy_pov_submit_deadline, open_ladder_prices, pov_buy_limit
-from src.quote_freshness import auction_indication_quote_block, open_ladder_ready
+from src.quote_freshness import open_ladder_ready
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
 from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits
 from src.daemon.common import (
-    E_CAPACITY_FILE,
-    LEGACY_E_CAPACITY_FILE,
     LADDER_PLACED,
     LADDER_STOP,
     POV_FIRST_SLICE_TIME,
@@ -32,7 +29,6 @@ from src.daemon.common import (
     _ladder_hold_seconds,
     _ladder_outcome,
     _run_open_ladder,
-    _e_auction_seed_quantity,
     _effective_single_order_cap,
     _pov_auction_seed_quantity,
     _pov_auction_share_for,
@@ -43,19 +39,15 @@ from src.daemon.common import (
     _floor_buy_quantity_by_amount,
     _fmt_wan,
     _notify,
-    _notify_async,
     _track_execution,
     _ts_code_aliases,
     append_risk_flag,
     logger,
-    market_is_open,
-    next_n_trade_days,
     to_float,
     to_int,
 )
 from src.daemon.state import (
     _EXIT_ONLY_LEGS,
-    _append_pending_buys,
     _has_pending_buy_for_code,
     _mark_live_position_closed,
     _pov_load_state,
@@ -73,8 +65,6 @@ from src.daemon.plans import (
     _c_plan_limited,
     _checked_c_order_cap,
     explain_reject_reasons,
-    _combined_action_rows,
-    _e_frozen_exit_days,
     _execute_orders_drop_t2_close_sells,
     _exclude_retired_buy_orders,
     _ace_gate_mode_for,
@@ -86,7 +76,6 @@ from src.daemon.plans import (
     _round_stock_price,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
-    has_position_bought_today,
     loss_streak_multiplier_for,
     st_open_forbidden,
 )
@@ -100,7 +89,7 @@ from src.daemon.qmt import (
     _non_ace_market_value,
     _strategy_only_market_value,
 )
-from src.daemon.orders import _confirm_fill, _format_order_fill_detail, _try_cancel_order
+from src.daemon.orders import _confirm_fill, _try_cancel_order
 from src.daemon.sell import _cancel_own_takeprofit_orders, _pick_sell_limit_price
 
 
@@ -239,7 +228,7 @@ def _execute_orders_submit_rows(
                 row.get("exit_n_days", ""),
                 planned_exit_date,
             )
-        # 卖出（E平仓）改用买10/买5挂限价，确保成交、避免被动过夜
+        # 卖出改用买10/买5挂限价，确保成交、避免被动过夜
         if side == "SELL":
             sell_price, sell_label = _pick_sell_limit_price(quote_map.get(str(row["ts_code"])))
             if sell_price > 0:
@@ -777,369 +766,6 @@ def resize_buy_orders_for_live_account(
         )
 
     return adjusted
-
-
-def _record_e_capacity_and_alert(records: list[dict[str, Any]], live_cfg: dict) -> None:
-    """E 容量档案与关停预警。必须在 09:24 关键窗口结束后调用（含共享盘IO与推送）。
-
-    E 仓位 = min(缩单额, 竞价额×参与率)：账户资金增长后若频繁被竞价盘钳制，
-    E 的绝对收益不再随资金增长，而隔夜持仓风险与运维成本不变。
-    钳制比 = 实际可用仓位/计划仓位；竞价额兜底(fallback)的记录不计入容量证据。
-    最近 window 笔竞价记录中钳制 ≥ min_hits 次 → 强提醒建议关闭 E。
-    """
-    log = logger()
-    alert_ratio = float(live_cfg.get("e_capacity_alert_clamp_ratio", 0.5))
-    window = int(live_cfg.get("e_capacity_alert_window", 5))
-    min_hits = int(live_cfg.get("e_capacity_alert_min_hits", 3))
-    try:
-        source_path = E_CAPACITY_FILE if E_CAPACITY_FILE.exists() else LEGACY_E_CAPACITY_FILE
-        payload = json.loads(source_path.read_text(encoding="utf-8")) if source_path.exists() else {}
-    except Exception:
-        payload = {}
-    history = payload.get("records", [])
-    for rec in records:
-        planned = float(rec.get("planned_amt", 0) or 0)
-        rec["clamp_ratio"] = round(float(rec.get("cap", 0) or 0) / planned, 4) if planned > 0 else 1.0
-        history.append(rec)
-        if rec.get("source") == "auction" and rec["clamp_ratio"] < alert_ratio:
-            _notify_async(
-                "buy_result", "📉 E容量提示：仓位被竞价盘钳制",
-                f"{rec.get('ts_code','')} {rec.get('name','')} 计划{planned / 1e4:.2f}万，"
-                f"竞价容量只允许{float(rec.get('cap', 0)) / 1e4:.2f}万（{rec['clamp_ratio']:.0%}）。"
-                f"资金规模已接近E标的的竞价容量上限。",
-            )
-    history = history[-30:]
-    auction_recent = [r for r in history if r.get("source") == "auction"][-window:]
-    hits = [r for r in auction_recent if float(r.get("clamp_ratio", 1.0)) < alert_ratio]
-    today_str = today_beijing().strftime("%Y%m%d")
-    if len(auction_recent) >= window and len(hits) >= min_hits and payload.get("last_capacity_alert_date") != today_str:
-        payload["last_capacity_alert_date"] = today_str
-        avg_clamp = sum(float(r["clamp_ratio"]) for r in hits) / len(hits)
-        detail = "；".join(
-            f"{r.get('name') or r.get('ts_code', '')} {r.get('date','')[-4:]} "
-            f"竞价{float(r.get('auction_amt', 0)) / 1e4:.0f}万→仓位{float(r.get('clamp_ratio', 1.0)):.0%}"
-            for r in hits[-3:]
-        )
-        _notify(
-            "buy_result", "⚠️ E容量预警：建议评估关闭E",
-            f"最近{len(auction_recent)}笔E竞价开仓中有{len(hits)}笔被竞价盘钳制"
-            f"（被钳制笔平均只能用计划资金的{avg_clamp:.0%}）。明细：{detail}。"
-            f"若竞价额普遍几十万级则是资金超容量（E绝对收益不再随资金增长，隔夜风险不变），"
-            f"如决定停用：config的 live_trade.e_enabled 改为 false（信号照常生成，只停止下单）；"
-            f"若竞价额只是近期偶发偏小，可以先观察。",
-            level="timeSensitive",
-        )
-        log.warning("E容量预警已推送：最近%d笔中%d笔钳制（阈值%.0f%%）。", len(auction_recent), len(hits), alert_ratio * 100)
-    payload["records"] = history
-    try:
-        mkdir_p(E_CAPACITY_FILE.parent)
-        tmp = E_CAPACITY_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        tmp.replace(E_CAPACITY_FILE)
-    except Exception as e:
-        log.error("E容量档案写入失败：%s", e)
-
-
-def _e_auction_submit(
-    broker_cfg, today_str, OrderRequest, row, log, new_pending, ts_code, qty, price, signal_date_s,
-    planned_exit, name_s, exit_n, total_target_qty, planned_amt, min_acceptable_amount, hard_cap_amount,
-    equity_snapshot, src,
-):
-    """提交E竞价单；受理后立即持久化待确认买单并推送（从 _e_auction_buy_one 拆出，语句原样）。"""
-    request = OrderRequest(
-        ts_code=ts_code, broker_code=str(row.get("broker_code", ts_code)),
-        side="BUY", quantity=qty, price_type="FIXED_PRICE", price=price,
-        strategy_name=str(row.get("strategy_name", "A_SYSTEM_ABC")),
-        remark=f"E竞价动态-{today_str}",
-        strategy_leg="E",
-        business_date=today_str,
-        signal_date=signal_date_s,
-        planned_exit_date=planned_exit,
-        purpose="OPEN",
-        source_key=f"E_AUCTION|{today_str}|{ts_code}",
-        submit_deadline="09:24:50",
-        metadata={"execution_channel": "E竞价动态", "name": name_s,
-                  "exit_n_days": exit_n},
-    )
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-    result = adapter.place_order(request)
-    if result.accepted:
-        pending_order = {
-            "order_id": str(result.order_id or f"eauction-{today_str}-{ts_code}"),
-            "ts_code": ts_code, "name": name_s,
-            "signal_date": signal_date_s,
-            "strategy_leg": "E", "qty": qty, "ref_price": price, "exit_n": exit_n,
-            "entry_target_qty": total_target_qty,
-            "entry_target_amount": planned_amt,
-            "entry_min_acceptable_amount": min_acceptable_amount,
-            "entry_hard_cap_amount": hard_cap_amount,
-            "entry_equity_snapshot": equity_snapshot,
-        }
-        # 券商受理后立即持久化，不把多标的循环结束当作安全边界。
-        _append_pending_buys([pending_order])
-        new_pending.append(pending_order)
-        log.info("✅ [E竞价买入] %s %s %d股 @%.2f 已受理（待09:30确认）", ts_code, name_s, qty, price)
-        _notify("buy_result", "📋 E竞价动态开仓已挂单",
-                f"{ts_code} {name_s} {qty}股@{price:.2f}（{src}），待09:30确认实际成交额后"
-                f"按本次目标{_entry_amount_text(planned_amt, equity_snapshot)}、"
-                f"硬顶{_entry_amount_text(hard_cap_amount, equity_snapshot)}由POV校准。",
-                level="timeSensitive")
-    else:
-        log.error("❌ [E竞价买入] %s 提交失败：%s", ts_code, result.message)
-
-
-def _e_auction_buy_one(
-    broker_cfg, today_str, pov_enabled_e, actual_amount_rebalance_e, OrderRequest, row, fallback_amt,
-    capacity_records, log, positions_live, ratio, pov_items_e, new_pending, free_cash=None,
-):
-    """09:24按实时竞价撮合量给一只E候选定仓并挂涨停价竞价单，登记台账（从 _e_auction_buy_worker 拆出，语句原样）。"""
-    try:
-        ts_code = str(row["ts_code"]); name_s = str(row.get("name", ""))
-        total_target_qty = int(row.get("round_lot_shares", 0) or 0)
-        reference_price = float(row.get("reference_price", 0.0) or 0.0)
-        planned_amt = to_float(
-            row.get("live_target_amount", total_target_qty * reference_price)
-        )
-        min_acceptable_amount = to_float(
-            row.get("live_min_acceptable_amount", 0.0)
-        )
-        hard_cap_amount = to_float(
-            row.get("live_hard_cap_amount", planned_amt)
-        )
-        equity_snapshot = to_float(row.get("live_equity_snapshot", 0.0))
-        available_cash_snapshot = to_float(
-            row.get("live_available_cash_snapshot", 0.0)
-        )
-        if planned_amt <= 0 or total_target_qty <= 0:
-            log.warning(
-                "E竞价买入：%s 本次目标不可执行或不足一手，跳过竞价与POV。",
-                ts_code,
-            )
-            return
-        signal_date_s = str(row.get("signal_date", ""))
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            quote_map = adapter.get_full_tick([ts_code])
-        quote = quote_map.get(ts_code)
-        blocked_quote = auction_indication_quote_block(quote, now_beijing())
-        if blocked_quote is not None:
-            log.warning("E竞价买入：%s %s；按已有竞价额兜底和已保存的昨收估算。", ts_code, blocked_quote.detail)
-            quote = None
-        auction_amt = float(getattr(quote, "amount", 0.0) or 0.0) if quote else 0.0
-        if auction_amt <= 0 and quote is not None:
-            vol = float(getattr(quote, "volume", 0.0) or 0.0)
-            lp = float(getattr(quote, "last_price", 0.0) or 0.0)
-            auction_amt = vol * lp * 100 if vol > 0 and lp > 0 else 0.0
-        if auction_amt > 0:
-            cap = min(planned_amt, auction_amt * ratio)
-            src = f"竞价额{auction_amt / 1e4:.0f}万×{ratio:.0%}"
-        else:
-            cap = min(planned_amt, fallback_amt)
-            src = f"竞价额不可得,兜底{fallback_amt / 1e4:.0f}万"
-        # 只在内存收集容量记录；落盘和推送在09:24关键窗口结束后统一执行
-        capacity_records.append({
-            "date": today_str, "ts_code": ts_code, "name": name_s,
-            "planned_amt": planned_amt, "auction_amt": auction_amt, "cap": cap,
-            "source": "auction" if auction_amt > 0 else "fallback",
-        })
-        price, price_label = _premarket_buy_price(quote, ts_code, name_s, signal_date_s)
-        if price <= 0:
-            _track_execution(
-                "register_entry_plan",
-                entry_date=today_str, ts_code=ts_code, name=name_s,
-                strategy_leg="E", signal_date=signal_date_s,
-                target_qty=total_target_qty, target_amount=planned_amt,
-                reference_price=reference_price, auction_planned_qty=0,
-                pov_planned_qty=total_target_qty if pov_enabled_e else 0,
-                pov_target_amount=planned_amt if pov_enabled_e else 0,
-                status="价格不可得",
-            )
-            log.warning("E竞价买入：%s 无法取得涨停价，跳过。", ts_code)
-            return
-        # 容量按撮合参考价计算股数；涨停委托价只计算冻结资金硬顶。
-        # 竞价金额不可得时，5万元是参考成交金额兜底，不能再除以
-        # 20%涨停委托价导致额外少一手。实际成交额仍由原POV校准。
-        capacity_price = (
-            float(getattr(quote, "last_price", 0.0) or 0.0)
-            if auction_amt > 0 and quote is not None else reference_price
-        )
-        qty = _e_auction_seed_quantity(
-            capacity_amount=cap, capacity_price=capacity_price,
-            limit_price=price, hard_cap_amount=hard_cap_amount,
-            total_target_qty=total_target_qty,
-        )
-        if free_cash is not None:
-            # 2026-11-18：竞价单按涨停价冻结，不能超过此刻可用资金（ACE+M同日开仓时M先冻结了一部分），多出的交给开盘后POV
-            by_cash = _floor_buy_quantity_by_amount(free_cash, price, 100)
-            if by_cash < qty:
-                log.warning("E竞价买入：%s 可用资金%.2f元按涨停价%.2f只够%d股（原%d股），竞价单按可用资金挂，其余由POV补足。",
-                            ts_code, free_cash, price, by_cash, qty)
-                qty = by_cash
-        expected_auction_amount = qty * capacity_price
-        log.info("[E竞价定量] %s 目标%.2f元 容量%.2f元 参考价%.2f元 "
-                 "委托价%.2f元 股数%d 参考成交额%.2f元 最坏冻结额%.2f元 硬顶%.2f元",
-                 ts_code, planned_amt, cap, capacity_price, price, qty,
-                 expected_auction_amount, qty * price, hard_cap_amount)
-        pov_target_amount = max(planned_amt - expected_auction_amount, 0.0) if pov_enabled_e else 0.0
-        pov_planned_qty = (
-            int(pov_target_amount // reference_price // 100) * 100
-            if pov_enabled_e and reference_price > 0 else 0
-        )
-        if st_open_forbidden(ts_code, name_s):
-            log.error("⛔ [ST禁买] %s %s 命中ST/风险警示铁律，拦截E竞价买入委托。", ts_code, name_s)
-            _notify("buy_result", "⛔ ST股禁买拦截",
-                    f"{ts_code} {name_s} 为ST/风险警示股，全局铁律禁止开仓，已拦截E竞价买入。",
-                    level="timeSensitive")
-            return
-
-        if pov_enabled_e and actual_amount_rebalance_e:
-            raw_exit_pov = row.get("exit_n_days", None)
-            exit_n_pov = int(float(raw_exit_pov)) if raw_exit_pov is not None and str(raw_exit_pov) not in {"", "nan"} else 1
-            baseline_qty, baseline_cost = _broker_position_quantity_and_cost(
-                positions_live, ts_code
-            )
-            pov_items_e.append({
-                "ts_code": ts_code, "name": name_s, "strategy_leg": "E",
-                "signal_date": signal_date_s,
-                "broker_code": str(row.get("broker_code", ts_code)),
-                "strategy_name": str(row.get("strategy_name", "A_SYSTEM_ABC")),
-                "exit_n": exit_n_pov,
-                "sig_amt": _signal_day_amount(ts_code, signal_date_s.strip().split(".")[0]),
-                "target_amt": planned_amt, "remain_amt": planned_amt,
-                "target_actual_amount": planned_amt,
-                "min_acceptable_amount": min_acceptable_amount,
-                "hard_cap_amount": hard_cap_amount,
-                "equity_snapshot": equity_snapshot,
-                "available_cash_snapshot": available_cash_snapshot,
-                "broker_baseline_qty": baseline_qty,
-                "broker_baseline_cost_amount": baseline_cost,
-                "total_target_qty": total_target_qty,
-                "total_target_amt": planned_amt,
-                "reference_price": reference_price,
-                "auction_planned_qty": qty,
-                "pov_planned_qty": pov_planned_qty,
-                "filled_qty": 0, "cost_amt": 0.0, "slice_no": 0,
-                "prev_cum_amount": 0.0, "done": False,
-            })
-        _track_execution(
-            "register_entry_plan",
-            entry_date=today_str, ts_code=ts_code, name=name_s,
-            strategy_leg="E", signal_date=signal_date_s,
-            target_qty=total_target_qty, target_amount=planned_amt,
-            reference_price=reference_price, auction_planned_qty=qty,
-            pov_planned_qty=pov_planned_qty,
-            pov_target_amount=pov_target_amount,
-            status="待竞价确认并按实际成交额POV校准",
-        )
-        if qty <= 0:
-            if pov_enabled_e and actual_amount_rebalance_e:
-                _track_execution(
-                    "register_entry_plan",
-                    entry_date=today_str, ts_code=ts_code, name=name_s,
-                    strategy_leg="E", signal_date=signal_date_s,
-                    target_qty=total_target_qty, target_amount=planned_amt,
-                    reference_price=reference_price, auction_planned_qty=0,
-                    pov_planned_qty=total_target_qty,
-                    pov_target_amount=planned_amt,
-                    status="全部转买入POV",
-                )
-                log.warning("E竞价买入：%s 竞价段不足一手（%s），本次目标%s全额转POV平滑段。",
-                            ts_code, src, _entry_amount_text(planned_amt, equity_snapshot))
-            else:
-                log.warning("E竞价买入：%s 动态仓位不足一手（%s，计划%.0f元），放弃本笔。", ts_code, src, planned_amt)
-                _notify("buy_result", "⚠️ E流动性不足放弃开仓",
-                        f"{ts_code} {name_s} 竞价盘过小（{src}），动态仓位不足一手，今日放弃。", level="timeSensitive")
-            return
-        log.warning("⏳ [E竞价买入] %s %s %d股 %s=%.2f元（%s；参考成交额%.2f万，最坏冻结额%.2f万）",
-                    ts_code, name_s, qty, price_label, price, src,
-                    expected_auction_amount / 1e4, qty * price / 1e4)
-        raw_exit_n = row.get("exit_n_days", None)
-        exit_n = int(float(raw_exit_n)) if raw_exit_n is not None and str(raw_exit_n) not in {"", "nan"} else 1
-        planned_exit = str(row.get("planned_exit_date", "") or "")
-        if not planned_exit:
-            planned_exit = next_n_trade_days(
-                datetime.datetime.strptime(today_str, "%Y%m%d").date(), n=exit_n
-            ).strftime("%Y%m%d")
-        _e_auction_submit(
-            broker_cfg, today_str, OrderRequest, row, log, new_pending, ts_code, qty, price, signal_date_s,
-            planned_exit, name_s, exit_n, total_target_qty, planned_amt, min_acceptable_amount,
-            hard_cap_amount, equity_snapshot, src,
-        )
-    except Exception as e:
-        log.error("E竞价买入异常（%s）：%s", row.get("ts_code"), e)
-
-
-def _e_auction_buy_worker(e_rows: list[Any], broker_cfg: dict, today_str: str) -> None:
-    """E 竞价动态买入：09:24 读实时竞价撮合量，按参与率上限定仓后挂涨停价。
-
-    仓位 = min(资金缩单后金额, 实时竞价成交额 × e_auction_participation_ratio)。
-    竞价额读不到（QMT竞价时段字段可能无效）时用 e_auction_fallback_amount 兜底。
-    E 标的从不一字开盘，09:24 挂单无排队损失；挂单后并入 pending_buys，
-    由既有的 09:30 确认链路和盘前监控线程统一收尾。
-    """
-    from src.broker_adapter import OrderRequest
-
-    log = logger()
-    try:
-        # 所有共享盘IO(读配置)在09:20线程启动时就完成,09:24关键窗口内
-        # 只剩两次短锁QMT调用(读tick+下单),把慢IO挡在时间窗之外。
-        cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
-        lt = cfg.get("live_trade", {})
-        if not bool(lt.get("e_enabled", True)):
-            log.warning("E已被 live_trade.e_enabled=false 关闭，今日%d只E候选不挂单。", len(e_rows))
-            return
-        ratio = float(lt.get("e_auction_participation_ratio", 0.10))
-        fallback_amt = float(lt.get("e_auction_fallback_amount", 50000))
-        capacity_records: list[dict[str, Any]] = []
-        target = now_beijing().replace(hour=9, minute=24, second=0, microsecond=0)
-        wait = (target - now_beijing()).total_seconds()
-        if wait > 0:
-            time.sleep(min(wait, 540))
-        # 窗口预算监控:9:25撮合前必须完成挂单;超时由09:30补买路径兜底,
-        # 这里只负责让日志能看出迟到。
-        if now_beijing().time() >= datetime.time(9, 25, 0):
-            log.warning("E竞价买入线程晚于09:25启动执行（可能被IO/锁延误），仍尝试挂单；若错过竞价将由09:30补买兜底。")
-        # 09:20检查后到09:24仍可能发生人工成交或状态变化，提交E买单前再次读取
-        # 券商持仓。只拦昨日及更早的策略仓，不拦当日本次开仓的部分成交。
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            positions_live = adapter.query_positions()
-            account = adapter.query_account()
-        if _broker_has_preexisting_strategy_position(positions_live):
-            log.warning("🚫 [E竞价买入] 券商仍有本系统旧策略仓，取消衔接开仓；E本轮不挂单。")
-            return
-        # 09:24此刻真正可用的钱（M 09:20竞价单已冻结的部分已扣掉）；E竞价单按涨停价冻结不能超过它，否则券商整单拒绝
-        free_cash = max(float(getattr(account, "available_cash", 0.0) or 0.0)
-                        - float(lt.get("cash_buffer_amount", 1000)), 0.0)
-        pov_enabled_e = bool(lt.get("pov_enabled", True))
-        actual_amount_rebalance_e = bool(
-            lt.get("entry_actual_amount_rebalance_enabled", True)
-        )
-        pov_items_e: list[dict[str, Any]] = []
-        new_pending: list[dict[str, Any]] = []
-        for row in e_rows:
-            code = str(row.get("ts_code", ""))
-            reason = e_position_block_reason(load_positions(), cfg, code)
-            if reason or _broker_position_quantity_and_cost(positions_live, code)[0] > 0:
-                log.warning("E竞价买入：%s", reason or f"券商已有{code}持仓，跳过同票")
-                continue
-            _e_auction_buy_one(
-                broker_cfg, today_str, pov_enabled_e, actual_amount_rebalance_e, OrderRequest, row,
-                fallback_amt, capacity_records, log, positions_live, ratio, pov_items_e, new_pending,
-                free_cash=free_cash,
-            )
-        if new_pending:
-            _start_premarket_buy_monitor()
-        if pov_items_e:
-            _pov_enqueue(pov_items_e)
-        if capacity_records:
-            try:
-                _record_e_capacity_and_alert(capacity_records, lt)
-            except Exception as e:
-                log.error("E容量预警统计异常（不影响交易）：%s", e)
-    except Exception as e:
-        log.error("E竞价动态买入线程异常：%s", e)
 
 
 # ── POV 贪心前置开仓执行引擎 ──────────────────────────────────────────────
@@ -2606,371 +2232,3 @@ def handle_combined_order_preview(
     except Exception as e:
         logger().error("买入信号处理异常：%s", e)
         return False
-
-
-_e_retry_thread: threading.Thread | None = None
-_e_retry_resolved_date = ""
-_e_retry_resolution_reason = ""
-
-
-def _e_retry_running() -> bool:
-    global _e_retry_thread
-    return _e_retry_thread is not None and _e_retry_thread.is_alive()
-
-
-def _mark_e_retry_resolved(reason: str) -> None:
-    """记录E候选已明确零成交并结束补仓机会。"""
-
-    global _e_retry_resolved_date, _e_retry_resolution_reason
-    _e_retry_resolved_date = today_beijing().strftime("%Y%m%d")
-    _e_retry_resolution_reason = str(reason or "E延迟开仓已结束且零成交")
-    logger().warning(
-        "E候选延迟执行已结束：%s；原候选不追买。",
-        _e_retry_resolution_reason,
-    )
-
-
-def _e_retry_resolved_today() -> tuple[bool, str]:
-    today = today_beijing().strftime("%Y%m%d")
-    return (
-        _e_retry_resolved_date == today,
-        _e_retry_resolution_reason if _e_retry_resolved_date == today else "",
-    )
-
-
-def _get_e_buy_ts_codes(decisions) -> list[str]:
-    """从组合决策中提取 ALLOW_E_BUY 行对应的标的代码。"""
-    if decisions is None or decisions.empty or "action" not in decisions.columns:
-        return []
-    rows = _combined_action_rows(decisions, "ALLOW_E_BUY")
-    codes = rows["ts_code"].dropna().astype(str).str.strip().tolist()
-    return [c for c in codes if c and c.lower() != "nan"]
-
-
-E_STALE_RESUME = "行情恢复后每分钟重新检查，仍到13:30截止"
-E_DELAYED_CHASE_CAP = 0.02
-E_DELAYED_CUTOFF = datetime.time(13, 30)
-
-
-def _e_fresh_quotes(ts_codes: list[str], broker_cfg: dict, names: dict[str, str]) -> dict[str, Any] | None:
-    """返回本轮通过校验的同一份报价，或者留给下轮重试。"""
-    try:
-        with _qmt_lock:
-            quote_map = _qmt_get(broker_cfg).get_full_tick(list(ts_codes))
-    except Exception as exc:
-        logger().warning("E延迟开仓：查行情时间失败（%s），下一轮重试。", exc)
-        return None
-    if any(buy_quote_stale_skip(
-        "E延迟开仓", code, names.get(code, ""), quote_map.get(code), E_STALE_RESUME
-    ) is not None for code in ts_codes):
-        return None
-    return quote_map
-
-
-def _e_open_price_ok(ts_code: str, quote: Any) -> bool | None:
-    """对已通过时效校验的报价检查追价幅度，价格缺失时等待重试。"""
-    open_price = float(getattr(quote, "open_price", 0.0) or 0.0)
-    last_price = float(getattr(quote, "last_price", 0.0) or 0.0)
-    if open_price <= 0 or last_price <= 0:
-        logger().warning("E延迟开仓：%s 开盘价或现价尚未确认（%.2f / %.2f），下一轮重试。", ts_code, open_price, last_price)
-        return None
-    pct = (last_price - open_price) / open_price
-    ok = pct <= E_DELAYED_CHASE_CAP
-    logger().info(
-        "E延迟开仓价格检查：%s 开盘%.2f 当前%.2f 涨幅%+.2f%% —— %s",
-        ts_code, open_price, last_price, pct * 100,
-        "允许" if ok else "超过追价上限",
-    )
-    return ok
-
-
-def _e_place_order_direct(ts_code: str, name: str, planned_qty: int, signal_date: str,
-                            strategy_leg: str, exit_n_days: int,
-                            config: dict, broker_cfg: dict, confirm: str) -> bool:
-    """按ask5/ask1/last_price挂FIXED_PRICE限价买单，不走CSV→validate流水线。
-
-    返回 True 仅表示已真实成交并记账；False 表示本次未成交/未提交。
-    终态废单会在调用方通过 _last_e_terminal_reject 判断后停止重试。
-    """
-    from src.broker_adapter import OrderRequest
-    from src.live_order_gateway import LiveOrderGateway
-
-    today_str = today_beijing().strftime("%Y%m%d")
-    log = logger()
-    _e_place_order_direct.last_terminal_reject = False  # type: ignore[attr-defined]
-    if str(strategy_leg).strip().upper() in _EXIT_ONLY_LEGS:
-        log.error("拒绝用E的延迟买入路径执行已退役策略的旧计划 %s。", ts_code)
-        return False
-
-    gateway = LiveOrderGateway(PROJECT_ROOT / "config" / "config.json")
-    try:
-        gateway.assert_real_order_allowed(confirm, side="BUY")
-    except RuntimeError as e:
-        log.error("❌ [E延迟开仓] 下单条件不满足：%s", e)
-        return False
-
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        account = adapter.query_account()
-        positions_live = adapter.query_positions()
-        quote_map = adapter.get_full_tick([ts_code])
-
-    if _broker_has_preexisting_strategy_position(positions_live):
-        log.warning("🚫 [E延迟开仓] 券商仍有本系统旧策略仓，取消本次延迟买入。")
-        return False
-
-    reason = e_position_block_reason(load_positions(), config, ts_code)
-    if reason or _broker_position_quantity_and_cost(positions_live, ts_code)[0] > 0:
-        log.warning("E延迟开仓：%s", reason or f"券商已有{ts_code}持仓，跳过同票")
-        return False
-    quote = quote_map.get(ts_code)
-    if buy_quote_stale_skip("E延迟开仓", ts_code, name, quote, E_STALE_RESUME) is not None:
-        return False
-    if _e_open_price_ok(ts_code, quote) is not True:
-        return False
-    ask_prices = getattr(quote, "ask_prices", None) if quote else None
-
-    if ask_prices and len(ask_prices) >= 5 and ask_prices[4] > 0:
-        price = round(float(ask_prices[4]), 2)
-        price_label = "卖5"
-    elif ask_prices and len(ask_prices) >= 1 and ask_prices[0] > 0:
-        price = round(float(ask_prices[0]), 2)
-        price_label = "卖1（卖5不可用）"
-    elif quote and getattr(quote, "last_price", 0) > 0:
-        price = round(float(quote.last_price), 2)
-        price_label = "最新价（五档不可用）"
-    else:
-        log.warning("E延迟开仓：%s 无法获取价格，跳过本次。", ts_code)
-        return False
-    cap_price = _round_stock_price(float(quote.open_price) * (1 + E_DELAYED_CHASE_CAP))
-    if price > cap_price:
-        price, price_label = cap_price, "开盘追价上限"
-
-    # 按账户可用资金计算可买股数，上限为计划股数
-    available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
-    total_asset = float(getattr(account, "total_asset", 0.0) or available_cash)
-    live_cfg = config.get("live_trade", {})
-    cash_buffer = float(live_cfg.get("cash_buffer_amount", 1000))
-    max_single = _effective_single_order_cap(live_cfg)
-    max_position_pct = min(float(live_cfg.get("max_position_pct", ACE_FULL_HARD_CAP_PCT)), ACE_FULL_HARD_CAP_PCT)
-    max_total_position_pct = min(
-        float(live_cfg.get("max_total_position_pct", ACE_FULL_TARGET_PCT)), ACE_FULL_TARGET_PCT
-    )
-    # 2026-11-12 ACE+M：E延迟开仓同样受方案甲停手期20%目标与M已占资金约束。
-    ace_cap = ace_limits(
-        _ace_gate_mode_for(today_str), total_asset,
-        _non_ace_market_value(positions_live),
-        streak_mult=loss_streak_multiplier_for(today_str, config),
-    )
-    ace_value = _strategy_only_market_value(positions_live, family="ACE")
-    usable = min(
-        available_cash - cash_buffer,
-        total_asset * min(max_position_pct, ace_cap["hard_pct"]) - ace_value,
-        total_asset * min(max_total_position_pct, ace_cap["target_pct"]) - ace_value,
-        max_single,
-    )
-    max_qty_by_cash = int(usable / price) if usable > 0 and price > 0 else 0
-    max_qty_by_cash = max_qty_by_cash - (max_qty_by_cash % 100)
-    qty = max(0, min(planned_qty, max_qty_by_cash))
-
-    if qty <= 0:
-        log.warning("E延迟开仓：%s 可用资金%.0f元不足以购买（价格%.2f），跳过。",
-                    ts_code, available_cash, price)
-        return False
-
-    log.warning("⏳ [E延迟开仓] %s %s  %d股  %s=%.2f元  可用%.0f元",
-                ts_code, name, qty, price_label, price, available_cash)
-
-    request = OrderRequest(
-        ts_code=ts_code,
-        broker_code=ts_code,
-        side="BUY",
-        quantity=qty,
-        price_type="FIXED_PRICE",
-        price=price,
-        strategy_name="A_SYSTEM_ABC",
-        remark=f"E延迟开仓-{price_label}-{today_str}",
-        strategy_leg=str(strategy_leg or "E").upper(),
-        business_date=today_str,
-        signal_date=signal_date,
-        purpose="OPEN",
-        source_key=f"E_DELAYED|{today_str}|{ts_code}",
-        metadata={"execution_channel": "E延迟开仓", "name": name},
-        submit_deadline=E_DELAYED_CUTOFF.strftime("%H:%M:%S"),
-    )
-    if st_open_forbidden(ts_code, name):
-        log.error("⛔ [ST禁买] %s %s 命中ST/风险警示铁律，拦截E延迟开仓委托。", ts_code, name)
-        _notify("buy_result", "⛔ ST股禁买拦截",
-                f"{ts_code} {name} 为ST/风险警示股，全局铁律禁止开仓，已拦截E延迟开仓。",
-                level="timeSensitive")
-        return None
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        result = adapter.place_order(request)
-
-    if not result.accepted:
-        log.error("❌ [E延迟开仓] %s %s 提交失败：%s", ts_code, name, result.message)
-        return False
-
-    log.info("✅ [E延迟开仓] %s %s %d股 @%.2f 委托已受理（待成交确认）", ts_code, name, qty, price)
-    order_id_broker = str(result.order_id or f"eretry-{today_str}-{ts_code}")
-    fill = _confirm_fill(broker_cfg, order_id_broker, qty, "E延迟开仓")
-    fill_price = fill.avg_price if fill.avg_price > 0 else price
-    if fill.filled_qty > 0:
-        _record_live_buy(
-            recovery_context="E延迟开仓",
-            order_id=order_id_broker,
-            ts_code=ts_code,
-            name=name,
-            signal_date=signal_date,
-            buy_date=today_str,
-            shares=fill.filled_qty,
-            buy_price=fill_price,
-            strategy_leg=strategy_leg,
-            exit_n_days=exit_n_days,
-            traded_at=getattr(fill, "traded_at", ""),
-        )
-        amount = fill.filled_qty * fill_price
-        if fill.filled_qty < qty:
-            planned_amount = qty * price
-            unfilled_amount = max(planned_amount - amount, 0.0)
-            log.warning("⚠️ [E延迟开仓] %s 部分成交 %d/%d股 @%.2f，按实际成交记录持仓。",
-                        ts_code, fill.filled_qty, qty, fill_price)
-            _notify("buy_result", "⚠️ E开仓部分成交",
-                    f"策略={strategy_leg} {ts_code} {name} 成交{fill.filled_qty}/{qty}股 "
-                    f"@{fill_price:.2f}。总委托金额{_fmt_wan(planned_amount)}，"
-                    f"已成交金额{_fmt_wan(amount)}，未成交金额{_fmt_wan(unfilled_amount)}")
-        else:
-            log.info("✅ [E延迟开仓] 持仓信息：策略=%s %s %s 持仓%d股 成本%.2f 市值%s",
-                     strategy_leg, ts_code, name, fill.filled_qty, fill_price, _fmt_wan(amount))
-            _notify("buy_result", "✅ E持仓信息",
-                    f"策略={strategy_leg} {ts_code} {name} "
-                    f"持仓{fill.filled_qty}股 成本{fill_price:.2f} 市值{_fmt_wan(amount)}")
-        return True
-    else:
-        detail = _format_order_fill_detail(fill)
-        log.error("❌ [E延迟开仓] %s %s 未成交（%s），不记录持仓，避免幽灵持仓。",
-                  ts_code, name, detail)
-        if fill.is_terminal:
-            _e_place_order_direct.last_terminal_reject = True  # type: ignore[attr-defined]
-        return False
-
-
-def _e_delayed_buy_loop(combined_orders_path, decisions) -> None:
-    """后台线程：9:31-13:30 内每60秒检查价格条件，满足则用ask5/last_price挂FIXED_PRICE单。
-
-    价格条件：当前价（或最新价）≤ 今日开盘价 × 1.02。
-    午间11:30-13:00不提交委托，避免券商返回废单；13:00后继续检查。
-    超出条件或超过截止时间时放弃。
-    """
-    log = logger()
-    ts_codes = _get_e_buy_ts_codes(decisions)
-    if not ts_codes:
-        log.warning("E延迟开仓：无法获取标的代码，停止E重试。")
-        _mark_e_retry_resolved("E候选缺少可执行标的代码")
-        return
-
-    rows = _combined_action_rows(decisions, "ALLOW_E_BUY")
-
-    config = load_json_config(PROJECT_ROOT / "config" / "config.json")
-    broker_cfg = config.get("broker", {})
-    confirm = config.get("live_trade", {}).get("real_order_confirm_text", "A_SYSTEM_REAL_ORDER_CONFIRMED")
-    qmt_enabled = bool(config.get("broker_adapter_enabled")) and bool(config.get("qmt_enabled"))
-
-    e_names = {str(c): str(n) for c, n in zip(rows.get("ts_code", []), rows.get("name", []))}
-    log.info("E延迟开仓线程启动：标的 %s，每60秒检查一次，截止13:30。", ts_codes)
-    RETRY_INTERVAL_S = 60
-
-    while True:
-        time.sleep(RETRY_INTERVAL_S)
-        now = now_beijing()
-
-        if has_position_bought_today("ACE"):
-            log.info("E延迟开仓：今日买入已成交，退出重试线程。")
-            return
-
-        if now.time() >= E_DELAYED_CUTOFF:
-            log.warning("E延迟开仓：已过13:30截止时间，放弃开仓。")
-            _mark_e_retry_resolved("E已过13:30延迟开仓截止且零成交")
-            return
-
-        if not market_is_open():
-            log.info("E延迟开仓：当前不在连续竞价时段，等待下一轮检查，不提交委托。")
-            continue
-
-        quote_map = _e_fresh_quotes(ts_codes, broker_cfg, e_names)
-        if quote_map is None:
-            log.warning("E延迟开仓：行情时间待核实，本轮不查价格、不挂单，%d秒后再查。", RETRY_INTERVAL_S)
-            continue
-
-        price_checks = [_e_open_price_ok(code, quote_map.get(code)) for code in ts_codes]
-        if any(check is None for check in price_checks):
-            continue
-        if not all(price_checks):
-            log.warning("E延迟开仓：%s 涨幅已超开盘价2%%，放弃开仓。", ts_codes)
-            _mark_e_retry_resolved("E标的已超过开盘价2%追价上限，补仓机会结束且零成交")
-            return
-
-        log.info("E延迟开仓 %s：价格满足条件，尝试提交...", now.strftime("%H:%M:%S"))
-
-        if not qmt_enabled:
-            log.info("[E延迟开仓] 模拟盘，跳过实盘下单。")
-            _mark_e_retry_resolved("E处于模拟/未启用QMT模式，未形成实盘成交")
-            return
-
-        placed_any = False
-        terminal_reject_any = False
-        for _, row in rows.iterrows():
-            code = str(row.get("ts_code", ""))
-            if code not in ts_codes:
-                continue
-            exit_days = _e_frozen_exit_days(combined_orders_path, code)  # 原写死1天，T+3规则会早卖一天
-            if exit_days is None:
-                log.error("E延迟开仓：%s 计划单缺少有效的持有天数，停止补仓，不按默认天数登记持仓。", code)
-                _mark_e_retry_resolved("E计划缺少冻结持有天数，延迟开仓停止且零成交")
-                return
-            ok = _e_place_order_direct(
-                ts_code=code,
-                name=str(row.get("name", "")),
-                planned_qty=int(row.get("quantity", 0)),
-                signal_date=str(row.get("signal_date", today_beijing().strftime("%Y%m%d"))),
-                strategy_leg=str(row.get("strategy_leg", "E")),
-                exit_n_days=exit_days,
-                config=config,
-                broker_cfg=broker_cfg,
-                confirm=confirm,
-            )
-            if ok:
-                placed_any = True
-            if bool(getattr(_e_place_order_direct, "last_terminal_reject", False)):
-                terminal_reject_any = True
-
-        if placed_any:
-            log.info("E延迟开仓：提交成功，退出重试线程。")
-            return
-        if terminal_reject_any:
-            log.warning(
-                "E延迟开仓：券商已返回终态废单/终态未成交，停止重复提交同一计划。"
-            )
-            _mark_e_retry_resolved("E券商委托已终态废单/终态未成交")
-            return
-        log.warning("E延迟开仓：本次提交未成功，%d秒后重试。", RETRY_INTERVAL_S)
-
-
-def _start_e_retry_thread(combined_orders_path, decisions) -> None:
-    global _e_retry_thread
-    if _e_retry_running():
-        logger().info("E延迟开仓线程已在运行，跳过重复启动。")
-        return
-    resolved, reason = _e_retry_resolved_today()
-    if resolved:
-        logger().info("E延迟开仓今日已明确结束，跳过重复启动：%s", reason)
-        return
-    _e_retry_thread = threading.Thread(
-        target=_e_delayed_buy_loop,
-        args=(combined_orders_path, decisions),
-        daemon=True,
-        name="e-retry",
-    )
-    _e_retry_thread.start()
-    logger().info("E延迟开仓线程已启动（后台daemon线程，每60秒检查，最晚13:30放弃）。")

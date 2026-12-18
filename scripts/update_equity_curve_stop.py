@@ -4,13 +4,13 @@
 流程：
 1. 用与月度研究/认证完全相同的 ``FiveYearResearchDatasetBuilder`` 从
    ``history_start`` 起重建严格as-of研究池（输出到本机临时目录，不进同步盘）；
-2. 用正式A/C/E规则回放影子账（不停手），得到影子净值；
+2. 用正式A/C规则回放影子账（不停手），得到影子净值；
 3. 按 ``src.equity_curve_stop`` 的唯一定义判定下一个行动日是否停手；
 4. 写出判定文件与影子净值；停手/恢复状态变化时推送Bark；
 5. 每周最后一个开市日推送空仓期周报（影子账表现、停手踏空/躲掉、离恢复还差多少、
    失败条件是否触发）。周报只读已算好的影子净值，失败不影响判定。
 6. 每个交易日做一次临时复核触发检查（src.review_triggers）：影子账失败线、行情停滞、
-   因子健康（A/C/E）、实盘连续亏损、实盘与正式规则逐笔对账、M和A/C/E实盘滑点、研究池覆盖率、信号断流、
+   因子健康（A/C）、实盘连续亏损、实盘与正式规则逐笔对账、M和A/C实盘滑点、研究池覆盖率、信号断流、
    检查本身是否算成；命中即单独推送
    “请发起甲·临时复核”。三级警告（src.strategy_warnings）与逐笔对账同在QMT外计算：中级“策略复核”、
    终极“建议停止交易、优化策略”，只推送和终端打印，不停任何程序。检查失败不影响已写出的判定。
@@ -122,7 +122,8 @@ def refresh_recent_daily_basic(signal_date: str, days: int = 10) -> list[str]:
 def check_volume_ratio_coverage(feature_path: Path, signal_date: str, max_null_ratio: float) -> list[str]:
     """研究池量比覆盖率门禁：除最新信号日外，任何一天整列缺失都直接报错。
 
-    2026-07-31~09-30 量比全空却无人察觉，影子账因此缺了依赖量比的E腿规则。
+    2026-07-31~09-30 量比全空却无人察觉，影子账因此缺了依赖量比的规则（当时的E腿，2026-12-18已删除）。
+    E删除后仍保留这道数据质量门禁，量比整列缺失说明行情数据出了问题。
     最新信号日若Tushare仍未发布只告警：它只影响6个交易日之后的停手判定，下次运行会补齐。
     """
 
@@ -131,7 +132,7 @@ def check_volume_ratio_coverage(feature_path: Path, signal_date: str, max_null_r
     bad = [date for date, ratio in ratios.items() if ratio > float(max_null_ratio) and date != str(signal_date)]
     if bad:
         raise RuntimeError(
-            f"研究池量比缺失{len(bad)}个交易日（{bad[0]}~{bad[-1]}），影子账会漏算依赖量比的E腿规则；"
+            f"研究池量比缺失{len(bad)}个交易日（{bad[0]}~{bad[-1]}），研究池数据不完整；"
             "请先补齐 data/raw/daily_basic 后重跑⑬"
         )
     latest = ratios.get(str(signal_date))
@@ -211,9 +212,7 @@ def compute_factor_health_checked(config, dataset_root: Path, calendar_path: Pat
             adj_dir=PROJECT_ROOT / "data" / "raw" / "adj_factor",
         )
         strategy_config = load_json_config(PROJECT_ROOT / "config" / "strategy_config.json")
-        from src.strategy_e import load_e_spec
-
-        profiles = parse_condition_profiles(strategy_config, e_spec=load_e_spec(PROJECT_ROOT))
+        profiles = parse_condition_profiles(strategy_config)
         out = {}
         for leg, branches in profiles.items():
             if not branches:
@@ -447,6 +446,7 @@ def run_review_trigger_check(
                     m_sort_by=m_sort_for_config(config),
                     ace_m_l_start=str(section.get("ace_m_l_start_date", "") or ""),
                     project_root=PROJECT_ROOT,
+                    ac_start=str(section.get("ac_start_date", "") or ""),
                 )
             guarded("实盘与正式规则逐笔对账", _alignment)
             # M实盘滑点与逐笔对账一样只在QMT外检查（QMT内起始日留空），两边不会重复推送
@@ -466,7 +466,7 @@ def run_review_trigger_check(
                     trades=int(section.get("l_slippage_trades", 10)),
                     limit_pct=float(section.get("l_slippage_limit_pct", 1.5)),
                 )))
-            guarded("A/C/E实盘滑点", lambda: ace_slippage_triggers(ace_slippage_stats(
+            guarded("A/C实盘滑点", lambda: ace_slippage_triggers(ace_slippage_stats(
                 filled,
                 start=start,
                 trades=int(section.get("ace_slippage_trades", 10)),
@@ -610,7 +610,7 @@ def main() -> int:
         if decision["allowed"]:
             notify(
                 f"✅ 方案甲恢复开仓：{next_date}",
-                f"{decision['reason']}。{next_date}起A/C/E恢复正常目标上限；"
+                f"{decision['reason']}。{next_date}起A/C恢复正常目标上限；"
                 "实际新仓另受联开、连亏、总仓位及现金约束。",
                 level="timeSensitive",
             )

@@ -47,14 +47,15 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(pool_coverage_triggers("20261112", 0, None, **kwargs), [], "没有行情统计不判断")
 
     def test_signal_drought_after_more_than_the_longest_historical_gap(self) -> None:
-        last = {"A": "20261009", "C": "", "E": "20260930", "M": "20261012"}
+        last = {"A": "20261009", "C": "", "M": "20261012"}
         self.assertEqual(signal_drought_triggers({"gap": 22, "last": last, "last_any": "20261012"}, line=22), [])
         self.assertEqual(signal_drought_triggers({"gap": None}, line=22), [])
         self.assertEqual(signal_drought_triggers(None, line=22), [])
         (trigger,) = signal_drought_triggers({"gap": 23, "last": last, "last_any": "20261012"}, line=22)
         self.assertEqual((trigger.key, trigger.category, trigger.tier), ("signal_drought", "数据", 1))
         self.assertIn("已连续23个行动日没有选出一只股票（最近一次20261012，历史最长22天）", trigger.detail)
-        self.assertIn("A 20261009、C 无、E 20260930、M 20261012", trigger.detail)
+        self.assertIn("A/C和M已连续", trigger.detail)
+        self.assertIn("A 20261009、C 无、M 20261012", trigger.detail)
 
     def test_shadow_windows_and_missed_gain(self) -> None:
         values = np.concatenate([np.linspace(1.0, 2.0, 200), np.linspace(2.0, 1.4, 63)])
@@ -275,18 +276,19 @@ class DailyCheckTests(unittest.TestCase):
     def test_ace_slippage_is_checked_with_alignment_from_the_jia_start(self) -> None:
         self.config["review_triggers"].update(alignment_start_date="20260921", ace_m_start_date="20261113")
         days = pd.bdate_range("2026-09-21", periods=12).strftime("%Y%m%d").tolist()
-        rows = [{"entry_date": day, "ts_code": "60%04d.SH" % i, "strategy_leg": "ACE"[i % 3],
+        rows = [{"entry_date": day, "ts_code": "60%04d.SH" % i, "strategy_leg": "AC"[i % 2],
                  "execution_status": "已平仓", "entry_vwap": 10.1, "benchmark_open": 10.0,
                  "exit_vwap": 10.9, "benchmark_close": 11.0, "total_slippage_bps": 150.0}
                 for i, day in enumerate(days)]
         rows.append(dict(rows[0], strategy_leg="L", total_slippage_bps=900.0))  # L独立统计
+        rows.append(dict(rows[-2], strategy_leg="E", total_slippage_bps=900.0))  # E 2026-12-18删除，旧E单不计入
         live = pd.DataFrame(rows)
         empty = pd.DataFrame(columns=["exit_date", "net_pnl"])
         with patch.object(self.module, "_live_trades", return_value=(live, empty)), \
                 patch("src.live_alignment.run_alignment", return_value=[]):
             _ok, notify = self._run()
         body = notify.call_args.args[1]
-        self.assertIn("A/C/E最近10笔（20260923~20261006买入）实盘平均双边滑点+1.50%，超过报警线1.2%", body)
+        self.assertIn("A/C最近10笔（20260923~20261006买入）实盘平均双边滑点+1.50%，超过报警线1.2%", body)
         self.assertNotIn("M最近", body)
 
     def test_pool_coverage_is_checked_outside_qmt_only(self) -> None:
@@ -338,12 +340,14 @@ class DailyCheckTests(unittest.TestCase):
         self.assertEqual(section["alignment_start_date"], "20260921")
         self.assertEqual(section["ace_m_start_date"], "20261113", "ACE+M第一个行动日起按新口径对账")
         self.assertEqual((section["m_slippage_trades"], section["m_slippage_limit_pct"]), (10, 1.5))
-        self.assertEqual((section["ace_slippage_trades"], section["ace_slippage_limit_pct"]), (10, 1.2))
+        self.assertEqual((section["ace_slippage_trades"], section["ace_slippage_limit_pct"]), (10, 1.0),
+                         "2026-12-18删除E后按A/C重算（含E时1.2）")
         self.assertEqual((section["pool_coverage_min_ratio"], section["pool_coverage_min_limit_up"]), (0.3, 10))
         warnings = config["strategy_warnings"]
         self.assertTrue(warnings["enabled"])
-        self.assertEqual(warnings["middle"], {"E": -0.255, "M": 0.0, "combo_drawdown": -0.315})
-        self.assertEqual(warnings["final"], {"A": -0.507, "C": -0.709, "E": -0.39, "shadow_drawdown": -0.547,
+        # ACE+M框架（回滚用）的冻结线；E 2026-12-18删除后按A/C重算（见docs/warning_baselines_20261218.md）。
+        self.assertEqual(warnings["middle"], {"M": 0.0, "combo_drawdown": -0.322})
+        self.assertEqual(warnings["final"], {"A": -0.507, "C": -0.709, "shadow_drawdown": -0.538,
                                              "combo_drawdown": -0.5})
         self.assertEqual((warnings["factor_health_months"], warnings["relative_days"], warnings["escalate_open_days"]),
                          (4, 20, 60))

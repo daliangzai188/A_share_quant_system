@@ -14,7 +14,7 @@ from src.utils.time_utils import BEIJING_TZ
 from tests.daemon_testing import patch_daemon
 
 
-BUY = {"strategy": "E", "ts_code": "001393.SZ", "name": "维通利", "shares": 300}
+BUY = {"strategy": "A", "ts_code": "001393.SZ", "name": "维通利", "shares": 300}
 
 
 def sizing(target=20000, minimum=19393.94, hard=22500, equity=100000):
@@ -34,10 +34,9 @@ def test_plan_uses_effective_amounts_in_full_reduced_and_constrained_accounts(li
     message = reports._format_live_plan_line(BUY, live)
     for text in expected:
         assert text in message
-    assert "09:24按实时竞价容量定量后" in message
-    assert "执行前预估竞价种子单300股" in message
+    assert "09:24" not in message  # E 的09:24竞价定量已随 E 于2026-12-18删除
     assert live == before
-    assert "09:20按涨停价" in reports._format_live_plan_line({**BUY, "strategy": "A"}, live)
+    assert "09:20按涨停价" in message
 
 
 @pytest.mark.parametrize("mode, phase, rule", [
@@ -86,25 +85,6 @@ def test_pov_progress_uses_persisted_snapshot_not_new_preview(equity):
         assert "目标2.00万/比例待核" in message
 
 
-def test_e_accepted_order_notice_preserves_reduced_amounts():
-    adapter = SimpleNamespace(place_order=Mock(return_value=SimpleNamespace(accepted=True, order_id="test")))
-    with patch.object(buy, "_qmt_get", return_value=adapter), \
-         patch.object(buy, "_append_pending_buys"), \
-         patch.object(buy, "_notify", return_value=False) as notify:
-        buy._e_auction_submit(
-            broker_cfg={}, today_str="20261116", OrderRequest=lambda **values: SimpleNamespace(**values),
-            row={}, log=Mock(), new_pending=[], ts_code="001393.SZ", qty=200, price=47.45,
-            signal_date_s="20261113", planned_exit="20261118", name_s="维通利", exit_n=2,
-            total_target_qty=300, planned_amt=20000, min_acceptable_amount=19393.94,
-            hard_cap_amount=22500, equity_snapshot=100000, src="竞价容量约束",
-        )
-    body = notify.call_args.args[2]
-    assert "20%" in body and "22.5%" in body
-    assert "82.5%" not in body and "85%" not in body
-    request = adapter.place_order.call_args.args[0]
-    assert (request.quantity, request.price) == (200, 47.45)
-
-
 @pytest.mark.parametrize("mode, old_mode", [("BLOCKED", "REDUCED"), ("FULL", "REDUCED"), ("REDUCED", "FULL")])
 def test_changed_gate_never_presents_cached_sizing_as_executable(mode, old_mode, tmp_path):
     plan = {"action_date": "20261116", "final_buy": BUY,
@@ -141,7 +121,7 @@ def test_m_plan_reserves_ace_holdings_even_without_a_new_ace_candidate():
 
 
 def test_reduced_pov_shortfall_alert_uses_its_own_acceptance_line():
-    item = {"ts_code": "001393.SZ", "name": "维通利", "strategy_leg": "E",
+    item = {"ts_code": "001393.SZ", "name": "维通利", "strategy_leg": "A",
             "filled_qty": 0, "cost_amt": 0, "confirmed_actual_amount": 18000,
             "target_actual_amount": 20000, "min_acceptable_amount": 19393.94,
             "hard_cap_amount": 22500, "equity_snapshot": 100000}

@@ -53,7 +53,6 @@ from src.daemon.reports import (
     _log_collection_brief,
     _log_decision_chain_summary,
     _log_dynamic_feature_brief,
-    _log_e_signal_status,
     _log_enhanced_feature_brief,
     _log_fill_score_brief,
     _processed_data_ready_for_date,
@@ -138,8 +137,6 @@ def _log_post_market_step_brief(script: str, signal_date: str) -> None:
         _log_enhanced_feature_brief(signal_date)
     elif script == "run_paper_ab_filtered_daily_ops.py":
         _log_abc_strategy_brief(signal_date)
-    elif script == "run_strategy_e_signal.py":
-        _log_e_signal_status(signal_date)
 
 
 def snapshot_realized_strategy_equity(signal_date: str, *, allow_broker_bootstrap: bool = True) -> None:
@@ -573,8 +570,7 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
         ("score_limit_up_fill_probability.py", "④ 涨停成交概率打分",               TIMEOUT_DATA_STEP,  "约1分钟"),
         ("build_live_enhanced_features.py",    "⑤ 增强因子生成（资金流/龙虎榜/竞价审计）", TIMEOUT_DATA_STEP, "约1分钟"),
         ("run_paper_ab_filtered_daily_ops.py", "⑥ A/C 信号生成（B已删除）",       TIMEOUT_SIGNAL_STEP,"约1分钟"),
-        ("run_strategy_e_signal.py",          "⑦ E 信号生成（板块neutral+换手率降序）", TIMEOUT_SIGNAL_STEP,"约30秒"),
-        ("run_strategy_m_signal.py",          "⑦M M 信号生成（20cm强势涨停接力）", TIMEOUT_SIGNAL_STEP,"约30秒"),
+        ("run_strategy_m_signal.py",          "⑦ M 信号生成（20cm强势涨停接力）", TIMEOUT_SIGNAL_STEP,"约30秒"),
         ("strategy_health_monitor.py",         "⑧ 策略体检已并入方案甲日报（旧周报停用提示）", TIMEOUT_DATA_STEP, "仅迁移提示，约1秒"),
         ("live_execution_audit.py",            "⑨ 实盘执行对账（逐笔损耗vs回测基准）", TIMEOUT_DATA_STEP, "约5秒"),
         ("update_execution_completion.py",     "⑩ 真实成交完成率汇总（逐片+一笔一行）", TIMEOUT_DATA_STEP, "约5秒"),
@@ -612,7 +608,6 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
             "--market-emotion-features-path", live_market_emotion_path,
             "--theme-heat-features-path", live_theme_heat_path,
         ],
-        "run_strategy_e_signal.py": ["--signal-date", target_str],
         "run_strategy_m_signal.py": ["--signal-date", target_str],
         "update_release_oos_observation.py": ["--signal-date", target_str],
         "update_equity_curve_stop.py": ["--signal-date", target_str],
@@ -626,7 +621,6 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
     # A/C 在慢 IO 夜晚易被单步超时误杀；此时 raw/清洗数据已缓存，重试仅剩加载+选股，命中率高。
     signal_retry_scripts = {
         "run_paper_ab_filtered_daily_ops.py",
-        "run_strategy_e_signal.py",
         "run_strategy_m_signal.py",
         # ⑬既写次日停手判定，也做每日临时复核触发检查；超时/失败就地重试一次。
         "update_equity_curve_stop.py",

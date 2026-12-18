@@ -47,8 +47,8 @@ def _config(framework=FRAMEWORK_ACE_M_L):
 def _metrics():
     return {
         "framework": FRAMEWORK_ACE_M_L,
-        "legs": {leg: {"value": 0.40, "trades": 20, "as_of": DAY} for leg in ("A", "C", "E", "M", "L")},
-        "factor_health": {leg: {"months_below": 0} for leg in ("A", "C", "E")},
+        "legs": {leg: {"value": 0.40, "trades": 20, "as_of": DAY} for leg in ("A", "C", "M", "L")},
+        "factor_health": {leg: {"months_below": 0} for leg in ("A", "C")},
         "shadow_drawdown": {"value": -0.1, "peak": "20260101", "as_of": DAY},
         "combo_drawdown": {"value": -0.1, "peak": "20260101", "as_of": DAY},
         "combo_relative": {"value": 0.1, "days_behind": 0, "as_of": DAY},
@@ -80,7 +80,9 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
         ("20260417", .010805011034836554), ("20260609", -.0647783816819969),
         ("20260814", -.011713256890475754), ("20260819", .002190099398297063),
     ]
-    recent = m_recent_stats(rows, settings.m_early, "ACE+M+L")
+    # 固定 12 月 15 日那批交易与当时的基线，保留历史浮点边界复现。
+    historical = dict(settings.m_early, worst_window_return=-.2914497306574638)
+    recent = m_recent_stats(rows, historical, "ACE+M+L")
     assert recent["window_return"] == -.23456199854993598
     assert recent["worst_window_return"] == -.2914497306574638
     # C 分级后 07-16 释放 M 资格，冻结最差窗口提前到 08-14。
@@ -89,7 +91,7 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
               ("20260206", .0026607801356666183), ("20260319", -.10748239575285157),
               ("20260417", .010805011034836554), ("20260609", -.06477838168199701),
               ("20260716", -.07229316611423586), ("20260814", -.01171325689047542)]
-    graded_recent = m_recent_stats(graded, settings.m_early, "ACE+M+L")
+    graded_recent = m_recent_stats(graded, historical, "ACE+M+L")
     assert graded_recent["window_return"] == graded_recent["worst_window_return"]
     assert m_early_triggers(graded_recent) == []
     assert m_early_triggers(dict(graded_recent, window_return=-.2914497306574639)) == []
@@ -100,15 +102,28 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
         assert [t.key for t in m_early_triggers(item)] == ["m_early:window"]
 
 
+def test_no_e_m_warning_compares_current_extremes_without_rounding():
+    frozen = load_warning_settings(_config()).m_early
+    line = frozen["worst_window_return"]
+    assert line == -.07842926654584603
+    assert frozen["max_loss_streak"] == 5
+    # 只用一个负收益构造边界，正负微小浮点误差不得改变历史最差值判定。
+    rows = [("202604%02d" % day, 0.0) for day in range(8, 17)] + [("20260417", line)]
+    at_line = m_recent_stats(rows, frozen, "ACE+M+L")
+    assert m_early_triggers(at_line) == []
+    assert m_early_triggers(dict(at_line, window_return=line - 1e-16)) == []
+    assert [t.key for t in m_early_triggers(dict(at_line, window_return=line - 1e-7))] == ["m_early:window"]
+
+
 def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
     settings = load_warning_settings(_config())
     metrics = _metrics()
-    for leg in "ACE":
+    for leg in "AC":
         metrics["legs"][leg]["value"] = settings.final[leg] - 1e-16
     metrics["shadow_drawdown"]["value"] = settings.final["shadow_drawdown"] - 1e-16
     metrics["combo_drawdown"]["value"] = settings.middle["combo_drawdown"] - 1e-16
-    # E 接近历史最差值，仍然要报中级。
-    assert [t.key for t in warning_triggers(metrics, settings)] == ["warn2:leg:E"]
+    # 只差浮点误差的不算越线（E 2026-12-18 删除，原E中级线一并去掉）。
+    assert warning_triggers(metrics, settings) == []
     metrics["legs"]["A"]["value"] -= 1e-8
     metrics["shadow_drawdown"]["value"] -= 1e-8
     metrics["legs"]["M"]["value"] = -1e-16
@@ -120,10 +135,11 @@ def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
 def test_l_positive_but_below_historical_percentile_can_trigger():
     settings = load_warning_settings(_config())
     metrics = _metrics()
-    # C 分级组合回放的 L 历史第 5 百分位为 +24.07%，正收益也可能需要提醒。
-    metrics["legs"]["L"]["value"] = .25
+    # 删除 E 后组合 L 的历史第 5 百分位为 +31.37%，正收益也可能需要提醒。
+    assert settings.middle["L"] == .31372213677212746
+    metrics["legs"]["L"]["value"] = .32
     assert not warning_triggers(metrics, settings)
-    metrics["legs"]["L"]["value"] = .20
+    metrics["legs"]["L"]["value"] = .25
     assert [t.key for t in warning_triggers(metrics, settings)] == ["warn2:leg:L"]
     metrics["legs"]["L"]["value"] = .16
     found = warning_triggers(metrics, settings)
@@ -145,7 +161,7 @@ def test_as_of_report_excludes_pending_and_future_outcomes_without_touching_trad
                              outcome_observable=[True, True, False]))
     nav = pd.Series([1.2, 1.2, .9, .9, .9], index=days)
     detail = rows.iloc[:2].assign(status="EXECUTED")
-    shadow = dict(nav=nav, detail=detail, legs={"A": rows, "C": None, "E": pd.DataFrame()})
+    shadow = dict(nav=nav, detail=detail, legs={"A": rows, "C": None})
     original = deepcopy(shadow)
     early = warning_shadow_as_of(shadow, days[0])
     assert early["nav"].tolist() == [1.]
@@ -269,7 +285,7 @@ def test_rule_metrics_keep_m_and_l_separate_and_daily_health_labels_the_new_repl
     trades = pd.DataFrame([{"action_date": day, "family": leg, "ret": ret}
                            for leg, ret in (("M", 0.01), ("L", -0.02)) for day in days])
     nav = pd.Series([1.0, 1.05], index=[days[0], DAY])
-    shadow = {"legs": {leg: pd.DataFrame() for leg in ("A", "C", "E")}, "nav": nav}
+    shadow = {"legs": {leg: pd.DataFrame() for leg in ("A", "C")}, "nav": nav}
     metrics = compute_metrics(shadow, None, nav, nav, trades, settings)
     assert metrics["legs"]["M"]["value"] == pytest.approx(1.01 ** 10 - 1)
     assert metrics["legs"]["L"]["value"] == pytest.approx(0.98 ** 10 - 1)
@@ -364,15 +380,15 @@ def test_new_l_signal_resets_drought_and_expired_signal_notice_includes_l():
     expired = signal_activity({}, {}, days, {days[0]: ["300001.SZ"]})
     found = signal_drought_triggers(expired, line=settings.signal_gap_days)
     assert len(found) == 1 and found[0].action == REVIEW_ACTION
-    assert "A/C/E和M、L已连续" in found[0].detail and "L " + days[0] in found[0].detail
+    assert "A/C和M、L已连续" in found[0].detail and "L " + days[0] in found[0].detail
     assert _report(found)["level"] == "review"
 
 
 def test_old_drought_notice_bytes_stay_unchanged_without_l():
-    signals = {"gap": 23, "last_any": "20261009", "last": {"A": "20261009", "C": "", "E": "", "M": ""}}
+    signals = {"gap": 23, "last_any": "20261009", "last": {"A": "20261009", "C": "", "M": ""}}
     assert signal_drought_triggers(signals, line=22)[0].detail == (
-        "A/C/E和M已连续23个行动日没有选出一只股票（最近一次20261009，历史最长22天）：先查数据和程序，"
-        "都正常才是行情让条件长期不满足。各腿最近一次：A 20261009、C 无、E 无、M 无")
+        "A/C和M已连续23个行动日没有选出一只股票（最近一次20261009，历史最长22天）：先查数据和程序，"
+        "都正常才是行情让条件长期不满足。各腿最近一次：A 20261009、C 无、M 无")
 
 
 def _external_new_checks():

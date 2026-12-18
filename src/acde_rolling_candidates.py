@@ -1,4 +1,4 @@
-"""A/C/E三年滚动研究的风格安全候选与严格计划结果构造器。"""
+"""A/C三年滚动研究的风格安全候选与严格计划结果构造器（E 2026-12-18 删除）。"""
 
 from __future__ import annotations
 
@@ -24,11 +24,6 @@ from src.paper_candidate_generator import PaperCandidateGenerator
 from src.strategy_c_exit import resolve_c_exit_decision
 from src.trading_fees import account_return_after_fees
 from src.portfolio_ace_m import ACE_FULL_TARGET_PCT
-from src.strategy_e import (
-    build_r1_universe_from_pool,
-    resolve_exit_offset,
-    select_e_daily_picks,
-)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -85,7 +80,7 @@ def strict_signal_pool(
     signal_dates: set[str],
     allowed_signal_dates: set[str],
 ) -> pd.DataFrame:
-    """应用三腿共用的严格数据质量与前一收盘市场硬门禁。"""
+    """应用各腿共用的严格数据质量与前一收盘市场硬门禁。"""
 
     result = pool.copy()
     result["trade_date"] = (
@@ -115,7 +110,7 @@ def previous_close_market_gate(
     action_dates: Sequence[str],
     minimum_limit_up_count: int,
 ) -> tuple[set[str], set[str], pd.DataFrame]:
-    """用开仓日前一交易日收盘状态统一裁决A/C/E，避免使用当日收盘未来值。"""
+    """用开仓日前一交易日收盘状态统一裁决A/C，避免使用当日收盘未来值。"""
 
     opened = calendar.copy()
     opened["cal_date"] = (
@@ -727,279 +722,6 @@ def build_c_picks(pool: pd.DataFrame, config: dict[str, Any]) -> pd.DataFrame:
     return result
 
 
-def _e_variant_table(
-    baseline, style_filter_any_variant, style_filter_variant, ranking_variant, gate_spec, risk_gate_variant,
-):
-    """E的候选变体表（逐个列出改动轴和取值）（从 e_variants 拆出，语句原样）。"""
-    candidates = [
-        style_filter_any_variant(
-            "E_ANY_REPAIR_STATE",
-            "所属分段ice_point，或全市场处于ice_point/retreat/warming",
-            [
-                {"column": "segment_emotion_state", "values": ["ice_point"]},
-                {
-                    "column": "market_emotion_state",
-                    "values": ["ice_point", "retreat", "warming"],
-                },
-            ],
-        ),
-        style_filter_variant(
-            "E_MARKET_REPAIR_STATES",
-            "只允许全市场ice_point/retreat/warming修复状态",
-            "market_emotion_state",
-            ["ice_point", "retreat", "warming"],
-        ),
-        style_filter_variant(
-            "E_SEGMENT_ICE_POINT_ONLY",
-            "只允许所属分段处于ice_point",
-            "segment_emotion_state",
-            ["ice_point"],
-        ),
-        ranking_variant("E_RANK_TURNOVER", "最终排序只用换手率高优先", ["turnover_rate"], [False], [1.0]),
-        ranking_variant("E_RANK_AMOUNT_RATIO", "最终排序只用成交额倍率低优先", ["amount_ratio_1d"], [True], [1.0]),
-        ranking_variant(
-            "E_RANK_TURNOVER_2_AMOUNT_1",
-            "换手率与成交额倍率按2:1加权",
-            ["turnover_rate", "amount_ratio_1d"],
-            [False, True],
-            [2.0, 1.0],
-        ),
-        ranking_variant(
-            "E_RANK_TURNOVER_1_AMOUNT_2",
-            "换手率与成交额倍率按1:2加权",
-            ["turnover_rate", "amount_ratio_1d"],
-            [False, True],
-            [1.0, 2.0],
-        ),
-        ranking_variant(
-            "E_RANK_TURNOVER_FILL",
-            "换手率与成交概率等权",
-            ["turnover_rate", "fill_probability"],
-            [False, False],
-            [1.0, 1.0],
-        ),
-        ranking_variant(
-            "E_RANK_TURNOVER_FD_LOW",
-            "换手率高与封单比例低等权",
-            ["turnover_rate", "fd_amount_to_circ_mv"],
-            [False, True],
-            [1.0, 1.0],
-        ),
-        VariantDefinition(
-            "E",
-            "E_GATE_AFTER_1430",
-            "保持当前排序，第一名若13:30后首次封板则空仓且不回补",
-            gate_spec,
-            1,
-            False,
-            "时间门禁仍覆盖未显式限定冰点/退潮修复的R1分支，只能作为数学诊断候选",
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_AMOUNT_RATIO_LT08",
-            "每日第一名成交额倍率低于0.8时空仓，不回补第二名",
-            exclusions={"amount_ratio_bucket": ("lt_0_8",)},
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_LIMIT_UP_GE120",
-            "每日第一名处于全市场120只以上涨停过热区时空仓",
-            exclusions={"limit_up_count_bucket": ("120_180", "gte_180")},
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_SEGMENT_DOWN_TAILS",
-            "每日第一名所属分段跌停压力处于1~3只或15只以上时空仓",
-            exclusions={
-                "segment_limit_down_count_bucket": ("1_3", "gte_15")
-            },
-        ),
-        risk_gate_variant(
-            "E_RISK_AMOUNT_LT08_OR_LIMIT_UP_GE120",
-            "每日第一名命中成交额倍率过低或全市场过热任一风险时空仓",
-            exclusions={
-                "amount_ratio_bucket": ("lt_0_8",),
-                "limit_up_count_bucket": ("120_180", "gte_180"),
-            },
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_LEADER_RANK_11_30",
-            "每日第一名市场龙头排名在11~30名时空仓，不回补第二名",
-            exclusions={"market_leader_rank_bucket": ("rank_11_30",)},
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_LIMIT_UP_LT30",
-            "每日第一名处于全市场涨停少于30只的弱环境时空仓",
-            exclusions={"limit_up_count_bucket": ("lt_30",)},
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_AMOUNT_RATIO_3_5",
-            "每日第一名成交额倍率处于3~5倍异常放量区时空仓",
-            exclusions={"amount_ratio_bucket": ("3_5",)},
-        ),
-        risk_gate_variant(
-            "E_RISK_EXCLUDE_FD_RATIO_2_5PCT",
-            "每日第一名封单比例处于2%~5%拥挤区时空仓",
-            exclusions={"fd_ratio_bucket": ("2pct_5pct",)},
-        ),
-        risk_gate_variant(
-            "E_RISK_LEADER_11_30_OR_LIMIT_UP_LT30",
-            "每日第一名排名11~30名或全市场涨停少于30只时空仓",
-            exclusions={
-                "market_leader_rank_bucket": ("rank_11_30",),
-                "limit_up_count_bucket": ("lt_30",),
-            },
-        ),
-        risk_gate_variant(
-            "E_RISK_LEADER_11_30_OR_LIMIT_UP_OUTSIDE_30_120",
-            "每日第一名排名11~30名，或全市场涨停数不在30~120只时空仓",
-            exclusions={
-                "market_leader_rank_bucket": ("rank_11_30",),
-                "limit_up_count_bucket": ("lt_30", "120_180", "gte_180"),
-            },
-        ),
-        risk_gate_variant(
-            "E_RISK_LEADER_11_30_OR_LIMIT_UP_LT30_OR_120_180",
-            "每日第一名排名11~30名，或全市场涨停少于30只/处于120~180只时空仓",
-            exclusions={
-                "market_leader_rank_bucket": ("rank_11_30",),
-                "limit_up_count_bucket": ("lt_30", "120_180"),
-            },
-        ),
-        risk_gate_variant(
-            "E_RISK_LEADER_11_30_OR_LIMIT_UP_120_180",
-            "每日第一名排名11~30名，或全市场涨停处于120~180只时空仓",
-            exclusions={
-                "market_leader_rank_bucket": ("rank_11_30",),
-                "limit_up_count_bucket": ("120_180",),
-            },
-        ),
-    ]
-    return baseline, candidates
-
-
-def e_variants(base_spec: dict[str, Any]) -> tuple[VariantDefinition, list[VariantDefinition]]:
-    baseline = VariantDefinition(
-        "E", "E_CURRENT", "当前正式E", copy.deepcopy(base_spec), 0, False,
-        "冻结正式E基线仅用于比较；现有40条R1并集未被证明每笔都属于冰点/退潮修复",
-    )
-
-    def ranking_variant(
-        variant_id: str,
-        description: str,
-        columns: list[str],
-        ascending: list[bool],
-        weights: list[float],
-    ) -> VariantDefinition:
-        spec = copy.deepcopy(base_spec)
-        spec["final_ranking"] = {
-            **spec["final_ranking"],
-            "method": "daily_percentile_weighted_score",
-            "columns": columns,
-            "ascending": ascending,
-            "weights": weights,
-        }
-        return VariantDefinition(
-            "E", variant_id, description, spec, 1, False,
-            "排序仍覆盖未显式限定冰点/退潮修复的R1分支，只能作为数学诊断候选",
-        )
-
-    def style_filter_variant(
-        variant_id: str,
-        description: str,
-        column: str,
-        values: list[str],
-    ) -> VariantDefinition:
-        spec = copy.deepcopy(base_spec)
-        spec["rolling_research_style_filter"] = {
-            "column": column,
-            "values": values,
-        }
-        return VariantDefinition(
-            "E", variant_id, description, spec, 1, True,
-            "显式限定冰点、退潮或回暖修复状态，保持E的修复风格",
-        )
-
-    def style_filter_any_variant(
-        variant_id: str,
-        description: str,
-        filters: list[dict[str, Any]],
-    ) -> VariantDefinition:
-        spec = copy.deepcopy(base_spec)
-        spec["rolling_research_style_filter_any"] = copy.deepcopy(filters)
-        return VariantDefinition(
-            "E", variant_id, description, spec, 1, True,
-            "以信号日已知状态的并集限定冰点或修复阶段，保持E的修复风格",
-        )
-
-    def risk_gate_variant(
-        variant_id: str,
-        description: str,
-        *,
-        exclusions: Mapping[str, Sequence[str]],
-    ) -> VariantDefinition:
-        """在每日第一名确定后执行无回补风险门禁，避免偷偷换成第二名。"""
-
-        spec = copy.deepcopy(base_spec)
-        gate = spec.setdefault("entry_gate", {})
-        excluded_values = gate.setdefault("exclude_values", {})
-        for column, values in exclusions.items():
-            current_values = excluded_values.setdefault(str(column), [])
-            for value in values:
-                if str(value) not in current_values:
-                    current_values.append(str(value))
-        gate["apply_after_daily_first_pick"] = True
-        gate["fallback_to_second_candidate"] = False
-        return VariantDefinition(
-            "E", variant_id, description, spec, len(exclusions), True,
-            "冻结E的R1并集、排序与退出；第一名命中信号日尾部风险后直接空仓且不回补",
-        )
-
-    gate_spec = copy.deepcopy(base_spec)
-    excluded = gate_spec["entry_gate"]["exclude_values"].setdefault(
-        "first_time_detail_bucket", []
-    )
-    if "after_1430" not in excluded:
-        excluded.append("after_1430")
-
-    return _e_variant_table(
-        baseline, style_filter_any_variant, style_filter_variant, ranking_variant, gate_spec,
-        risk_gate_variant,
-    )
-
-
-def apply_e_research_style_filter(
-    pool: pd.DataFrame,
-    spec: Mapping[str, Any],
-) -> pd.DataFrame:
-    """只在滚动研究候选上应用E风格门禁；正式E配置不读取这些临时字段。"""
-
-    single_filter = spec.get("rolling_research_style_filter", {})
-    any_filters = spec.get("rolling_research_style_filter_any", [])
-    if single_filter and any_filters:
-        raise ValueError("E滚动研究不能同时配置单条件与任一条件风格过滤")
-    if single_filter:
-        any_filters = [single_filter]
-    if not any_filters:
-        return pool
-    if not isinstance(any_filters, list):
-        raise ValueError("E滚动研究任一条件风格过滤必须是列表")
-
-    union = pd.Series(False, index=pool.index, dtype="bool")
-    for item in any_filters:
-        if not isinstance(item, Mapping):
-            raise ValueError("E滚动研究风格过滤项必须是对象")
-        column = str(item.get("column", ""))
-        values = {str(value) for value in item.get("values", [])}
-        if not column or not values or column not in pool.columns:
-            raise ValueError("E滚动研究风格过滤字段或允许值非法")
-        union |= pool[column].astype(str).isin(values)
-    return pool.loc[union].copy()
-
-
-def build_e_picks(pool: pd.DataFrame, spec: dict[str, Any]) -> pd.DataFrame:
-    working = apply_e_research_style_filter(pool, spec)
-    universe = build_r1_universe_from_pool(working, spec, audit_readiness=True)
-    return select_e_daily_picks(universe, spec)
-
-
 class StaticOutcomeCache:
     def __init__(self) -> None:
         self._values: dict[tuple[str, str, int, str, str], Any] = {}
@@ -1026,7 +748,6 @@ def static_plan_outcomes(
     leg: str,
     cutoff: str,
     cache: StaticOutcomeCache,
-    e_spec: dict[str, Any] | None = None,
 ) -> pd.DataFrame:
     """构造计划、开仓与已实现结果三状态；更新节点后的收益完全不可见。"""
 
@@ -1044,9 +765,6 @@ def static_plan_outcomes(
             if hold not in {2, 3}:
                 raise ValueError(f"C分支退出偏移非法: {hold}")
             exit_rule = f"FIXED_T{hold}_CLOSE"
-        elif leg == "E" and e_spec is not None:
-            exit_rule = str(raw["exit_rule"])
-            hold = resolve_exit_offset(e_spec, exit_rule)
         else:
             raise ValueError(f"静态计划腿或退出规则非法：{leg}")
 

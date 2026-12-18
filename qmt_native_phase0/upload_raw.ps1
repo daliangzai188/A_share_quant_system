@@ -29,10 +29,6 @@ if (Test-Path $ops) {
     Where-Object { $_.Name.Substring(22, 8) -ge '20261009' } |
     ForEach-Object { Copy-Rel ('reports\paper_trade\ab_filtered_daily_ops\' + $_.Name) }
 }
-$ed = Join-Path $root 'reports\strategy_e'
-if (Test-Path $ed) {
-  Get-ChildItem $ed -Filter 'e_signal_202610*' | ForEach-Object { Copy-Rel ('reports\strategy_e\' + $_.Name) }
-}
 Write-Host ('files staged: ' + $count)
 $zip = Join-Path $env:TEMP 'phase0_raw.zip'
 Compress-Archive -Path ($stage + '\*') -DestinationPath $zip -Force

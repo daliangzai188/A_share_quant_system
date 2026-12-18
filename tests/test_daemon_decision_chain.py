@@ -32,7 +32,6 @@ def chain(tmp_path, monkeypatch):
         "_equity_curve_stop_block_reason": lambda *_args, **_kwargs: "",
         "_new_buy_execution_gate": lambda: (True, ""),
         "_live_plan_sizing": lambda *_args, **_kwargs: None,
-        "_load_e_signal_for_signal_date": lambda _day: None,
         "_load_readonly_candidate_for_broadcast": lambda *_args: (None, ""),
         "_ordinary_open_plan_expired": lambda *_args: False,
     }.items():
@@ -73,7 +72,7 @@ def _tagged(lines):
 def test_ace_plan_marks_step_one(chain):
     chain.orders("C")
     lines = chain.run()
-    assert _tagged(lines) == ["┃   ├─ 是 → 按A>C>E取首个计划执行" + TAG]
+    assert _tagged(lines) == ["┃   ├─ 是 → 按A>C取首个计划执行" + TAG]
 
 
 def test_ace_holding_marks_step_zero(chain):
@@ -90,12 +89,13 @@ def test_empty_plan_never_opens_an_intraday_branch(chain, mode, held):
         chain.positions = [{"strategy_leg": held, "status": "open", "ts_code": "300001.SZ", "shares": 100}]
     lines = chain.run()
     assert _tagged(lines) == ["┃   └─ 否 → ACE不开新仓" + TAG]
-    assert _line(lines, "★") == "┃ ★ 今日A/C/E均无开仓计划"
+    assert _line(lines, "★") == "┃ ★ 今日A/C均无开仓计划"
 
 
-def test_legacy_holding_blocks_ace_and_does_not_appear_as_a_candidate(chain):
+@pytest.mark.parametrize("retired", ["D", "E"])
+def test_legacy_holding_blocks_ace_and_does_not_appear_as_a_candidate(chain, retired):
     chain.orders("A")
-    chain.positions = [{"strategy_leg": "D", "status": "open", "ts_code": "000001.SZ", "shares": 100}]
+    chain.positions = [{"strategy_leg": retired, "status": "open", "ts_code": "000001.SZ", "shares": 100}]
     assert _tagged(chain.run()) == ["┃   ├─ 是 → ACE不开新仓，确认实际清仓后再等待下一候选" + TAG]
 
 
@@ -135,25 +135,23 @@ def test_legacy_pending_partial_fill_is_reconciled_not_replaced(monkeypatch):
 
 
 def test_legacy_plan_cannot_trigger_delayed_buy_after_restart(monkeypatch):
-    from src.daemon import jobs, buy
+    """E（2026-12-18删除）的旧延迟开仓决策在盘中重启后不会触发任何买入。"""
+    from src.daemon import jobs
 
-    retry = Mock()
-    decisions = pd.DataFrame([{"strategy_leg": " d ", "action": "ALLOW_E_BUY", "ts_code": "000002.SZ"}])
+    worker = Mock()
+    decisions = pd.DataFrame([{"strategy_leg": "E", "action": "ALLOW_E_BUY", "ts_code": "000001.SZ"}])
     for name, value in {
         "now_beijing": lambda: dt.datetime(2026, 11, 23, 10),
         "is_trade_day": lambda _day: True, "load_pending_buys": lambda: [],
-        "_pov_active_today": lambda: False, "_e_retry_running": lambda: False,
+        "_pov_active_today": lambda: False,
         "read_cached_combined_decisions": lambda: (decisions, None),
-        "_start_e_retry_thread": retry, "logger": Mock(return_value=Mock()),
+        "_start_pov_worker": worker, "job_opening_buy": worker, "job_premarket_buy": worker,
+        "logger": Mock(return_value=Mock()),
     }.items():
-        monkeypatch.setattr(jobs, name, value)
+        monkeypatch.setattr(jobs, name, value, raising=False)
     jobs.startup_catchup_opening_buy()
-    retry.assert_not_called()
-    assert buy._get_e_buy_ts_codes(decisions) == []
-    decisions.loc[1] = ["E", "ALLOW_E_BUY", "000001.SZ"]
-    jobs.startup_catchup_opening_buy()
-    retry.assert_called_once()
-    assert buy._get_e_buy_ts_codes(decisions) == ["000001.SZ"]
+    worker.assert_not_called()
+    assert not hasattr(jobs, "_start_e_retry_thread")
 
 
 def test_legacy_plan_is_not_presented_as_a(chain, monkeypatch):
@@ -163,7 +161,7 @@ def test_legacy_plan_is_not_presented_as_a(chain, monkeypatch):
     orders = pd.DataFrame([{"strategy_leg": "D", "round_lot_shares": 100, "reference_price": 10.0,
                             "ts_code": "000002.SZ", "name": "旧策略标的"}])
     reports._log_final_decision_summary(SIGNAL_DAY, "20261123", orders)
-    assert "A/C/E均无开仓计划" in str(chain.log.info.call_args)
+    assert "A/C均无开仓计划" in str(chain.log.info.call_args)
     assert "旧策略标的" not in str(chain.log.info.call_args)
     sizing.assert_not_called()
 

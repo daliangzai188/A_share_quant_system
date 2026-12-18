@@ -105,14 +105,6 @@ def _find_one(root: Path, pattern: str) -> Path | None:
     return paths[-1] if paths else None
 
 
-def _run_for_date(path: Path, signal_date: str) -> dict[str, Any]:
-    payload = _read_json(path, {})
-    for row in payload.get("runs", []) if isinstance(payload, dict) else []:
-        if _date(row.get("signal_date")) == signal_date:
-            return dict(row)
-    return {}
-
-
 def _base_row(release: dict[str, Any], signal_date: str, leg: str, now: str) -> dict[str, Any]:
     priority = [normalize_strategy_leg(value) for value in release.get("strategy_priority_order", LEGS)]
     leg = normalize_strategy_leg(leg)
@@ -151,38 +143,24 @@ def _candidate_from_file(
     signal_date: str,
     hold_offset: int,
     open_dates: list[str],
-    run: dict[str, Any] | None = None,
-    exit_offsets_by_rule: dict[str, int] | None = None,
 ) -> dict[str, Any]:
-    run = run or {}
     if path is None:
-        if run:
-            count = int(_float(run.get("candidate_count"), 0))
-            row.update({
-                "candidate_status": "NO_CANDIDATE" if count == 0 else "NOT_OBSERVED",
-                "candidate_reason": str(run.get("reason", run.get("note", "候选为空"))),
-                "source_status": str(run.get("status", "UNKNOWN")),
-            })
         return row
     frame = _read_csv(path)
     row["source_path"] = str(path)
-    row["source_status"] = str(run.get("status", "FILE_READY"))
+    row["source_status"] = "FILE_READY"
     if frame.empty:
         row["candidate_status"] = "NO_CANDIDATE"
-        row["candidate_reason"] = str(run.get("reason", run.get("note", "候选文件为空")))
+        row["candidate_reason"] = "候选文件为空"
         return row
     picked = frame.sort_values("candidate_rank").iloc[0] if "candidate_rank" in frame else frame.iloc[0]
     source_exit_rule = str(picked.get("exit_rule", "")).strip()
     resolved_hold_offset = int(hold_offset)
-    if source_exit_rule and exit_offsets_by_rule:
-        resolved_hold_offset = int(
-            exit_offsets_by_rule.get(source_exit_rule, resolved_hold_offset)
-        )
     row.update({
         "candidate_status": "CANDIDATE",
         "ts_code": str(picked.get("ts_code", "")),
         "name": str(picked.get("name", "")),
-        "candidate_reason": str(run.get("reason", picked.get("selection_reason", "通过本腿规则"))),
+        "candidate_reason": str(picked.get("selection_reason", "通过本腿规则")),
         "planned_buy_date": offset_trade_date(open_dates, signal_date, 1),
         "planned_exit_date": offset_trade_date(
             open_dates, signal_date, resolved_hold_offset
@@ -216,43 +194,6 @@ def _collect_ac(root: Path, release: dict[str, Any], signal_date: str, leg: str,
                 "candidate_reason": detail,
                 "counterfactual_status": "NOT_APPLICABLE",
             })
-    return row
-
-
-def _collect_standard_leg(root: Path, release: dict[str, Any], signal_date: str, leg: str,
-                          now: str, open_dates: list[str]) -> dict[str, Any]:
-    row = _base_row(release, signal_date, leg, now)
-    low = leg.lower()
-    run = _run_for_date(root / "reports" / f"strategy_{low}" / f"{low}_signal_runs_recent.json", signal_date)
-    path = root / "reports" / f"strategy_{low}" / f"{low}_signal_{signal_date}_candidates.csv"
-    exit_offsets_by_rule: dict[str, int] = {}
-    if leg == "E":
-        spec = _read_json(root / "config" / "strategy_e_r1_scenarios.json", {})
-        for rule, config in spec.get("exit_rules", {}).items():
-            if isinstance(config, dict):
-                exit_offsets_by_rule[str(rule)] = int(
-                    _float(config.get("hold_offset"), 2)
-                )
-    row = _candidate_from_file(
-        row,
-        path if path.exists() else None,
-        signal_date,
-        2,
-        open_dates,
-        run,
-        exit_offsets_by_rule=exit_offsets_by_rule,
-    )
-    if row["candidate_status"] == "NOT_OBSERVED" and run.get("ts_code"):
-        row.update({
-            "candidate_status": "CANDIDATE",
-            "ts_code": str(run.get("ts_code", "")),
-            "name": str(run.get("name", "")),
-            "planned_buy_date": offset_trade_date(open_dates, signal_date, 1),
-            "planned_exit_date": offset_trade_date(open_dates, signal_date, 2),
-            "entry_rule": "T+1_OPEN",
-            "exit_rule": "T+2_CLOSE",
-            "counterfactual_status": "WAITING_ENTRY_DATA",
-        })
     return row
 
 
@@ -293,7 +234,6 @@ def collect_signal_date(root: Path, release: dict[str, Any], signal_date: str) -
     open_dates = load_open_dates(root)
     rows = [
         _collect_ac(root, release, signal_date, "A", now, open_dates),
-        _collect_standard_leg(root, release, signal_date, "E", now, open_dates),
         _collect_ac(root, release, signal_date, "C", now, open_dates),
     ]
     rows.sort(key=lambda item: int(item["priority_rank"]))

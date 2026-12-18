@@ -10,8 +10,7 @@ New-Item -ItemType Directory -Path (Join-Path $stage 'production') | Out-Null
 $patterns = @("data\raw\limit_list\$Day.csv", "data\raw\daily\$Day.csv", "data\raw\daily_basic\$Day.csv",
               'data\processed\live_*.csv', 'data\state\equity_curve_stop_decision.json',
               'reports\equity_curve_stop\shadow_nav_latest.csv',
-              "reports\paper_trade\ab_filtered_daily_ops\*_$Day*", "reports\strategy_e\e_signal_$Day*",
-              'reports\strategy_e\*.json', "reports\live_trade\combined\*_$Day*")
+              "reports\paper_trade\ab_filtered_daily_ops\*_$Day*", "reports\live_trade\combined\*_$Day*")
 foreach ($p in $patterns) {
   Get-ChildItem -Path (Join-Path $root $p) -File -ErrorAction SilentlyContinue | ForEach-Object {
     $rel = $_.FullName.Substring($root.Length + 1)

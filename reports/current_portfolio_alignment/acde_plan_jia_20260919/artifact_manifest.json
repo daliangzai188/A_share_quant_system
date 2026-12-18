@@ -8,19 +8,15 @@
     "size_bytes": 33838
   },
   "combo_trades.csv": {
-    "sha256": "a9ce29ee674cb22f6ceaa04b914249b6dfc9d593dceffce51d4fa2bb958882a8",
-    "size_bytes": 167609
-  },
-  "e_plans.csv": {
-    "sha256": "c02c709f949fc499fe60275e838ab2e00b19880144e7e9a0627a81acfd3df221",
-    "size_bytes": 16452
+    "sha256": "cdd0b2d1fe238ce4d322f983c2766a97069ee4ab723d23fa7c45b9449205655d",
+    "size_bytes": 158669
   },
   "release_summary.json": {
-    "sha256": "84c0ca49c1e7c3879da4ea1e3654638c2580482a3abda1c9bd299135f2a0a9ac",
-    "size_bytes": 4699
+    "sha256": "0e4551848f6f60e1d3725e97da22b222cb4fff070d91c08303f68a92edb428a6",
+    "size_bytes": 4504
   },
   "shadow_nav_and_gate.csv": {
-    "sha256": "24d157f77f7e109deaa88c2bc8446791730a310aed34fa648f5426bf04f9dee3",
-    "size_bytes": 56121
+    "sha256": "64eef89a3de5c5672035777d7038462fe3454fcd7dfbcd7f11c02d6edc7ad1d1",
+    "size_bytes": 56208
   }
 }

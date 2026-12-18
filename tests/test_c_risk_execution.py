@@ -207,7 +207,7 @@ def test_recovered_l_and_m_stop_supplementing_same_stock(evidence, run):
 @pytest.mark.parametrize("decision", ["BLOCK", None, "NORMAL", "LIMIT"])
 @pytest.mark.parametrize("reduced", [True, False])
 def test_production_daily_columns_and_combined_plan(session, tmp_path, evidence, decision, reduced):
-    """实际计划列经过 CSV 读回和组合状态机，验证 C 阻断后不会误读昨日 E。"""
+    """实际计划列经过 CSV 读回和组合状态机，验证 C 阻断后 ACE 当天不开仓（E 于2026-12-18删除，不再递补）。"""
     from types import SimpleNamespace
 
     import pandas as pd
@@ -231,17 +231,14 @@ def test_production_daily_columns_and_combined_plan(session, tmp_path, evidence,
     engine.project_root = tmp_path
     engine.config.update(session.config)
     engine.load_latest_abc_orders = lambda: (session.orders_path, pd.read_csv(session.orders_path))
-    engine.load_yesterday_e_signal = Mock(side_effect=AssertionError("C 入选时不得改买 E"))
     if reduced:
         session.mode = "REDUCED"
         engine.equity_curve_stop_check = lambda _: SimpleNamespace(allowed=False, halt_valid=True, source="模拟")
     _, decisions, planned = engine.build_mode1_plan(DAY)
-    engine.load_yesterday_e_signal.assert_not_called()
     assert "c_risk" not in planned.columns
     if decision in ("BLOCK", None):
         assert planned.empty
-        assert {"BLOCK_ABC_BUY", "BLOCK_E_BUY", "BLOCK_E"}.issubset(set(decisions.action))
-        assert "ALLOW_E_SIGNAL" not in set(decisions.action)
+        assert set(decisions.action) == {"BLOCK_ABC_BUY"}
     else:
         assert len(planned) == 1 and planned.iloc[0].strategy_leg == "C"
         if decision == "LIMIT":
@@ -329,8 +326,9 @@ def test_risk_check_never_removes_existing_sell_plan_or_a_priority(tmp_path, evi
     c_row = dict(strategy_leg="C", ts_code=C, signal_date=PREV, side="BUY", planned_order_date=DAY,
                  reference_price=10., round_lot_shares=100)
     engine.load_latest_abc_orders = lambda: (None, pd.DataFrame([c_row]))
-    _, _, orders = engine.build_mode1_plan(DAY)
-    assert list(zip(orders.strategy_leg, orders.ts_code, orders.side)) == [("E", M, "SELL")]
+    _, decisions, orders = engine.build_mode1_plan(DAY)
+    # E 旧仓到期由14:55平仓流程按 positions.json 卖出（计划单本来就不执行卖出行）；旧仓未清时不开新仓。
+    assert orders.empty and set(decisions.action) == {"BLOCK_ABC_BUY"}
     engine.load_positions = lambda: []
     engine.load_latest_abc_orders = lambda: (None, pd.DataFrame([c_row, dict(c_row, strategy_leg="A", ts_code=L)]))
     _, _, orders = engine.build_mode1_plan(DAY)

@@ -29,7 +29,6 @@ EXPECTED = [
     ('score_limit_up_fill_probability.py', 600),
     ('build_live_enhanced_features.py', 600),
     ('run_paper_ab_filtered_daily_ops.py', 900),
-    ('run_strategy_e_signal.py', 900),
     ('run_strategy_m_signal.py', 900),
     ('strategy_health_monitor.py', 600),
     ('live_execution_audit.py', 600),
@@ -83,7 +82,7 @@ class StepTimeoutTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from src.daemon import pipeline
 
-        for script in ("run_paper_ab_filtered_daily_ops.py", "run_strategy_e_signal.py",
+        for script in ("run_paper_ab_filtered_daily_ops.py",
                        "run_strategy_m_signal.py", "update_equity_curve_stop.py"):
             with self.subTest(script=script), TemporaryDirectory() as directory:
                 root = Path(directory)

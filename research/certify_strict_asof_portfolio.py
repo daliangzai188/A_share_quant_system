@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成当前A>C>E研究窗口的真实开仓日严格as-of机械复利证书。
+"""生成当前A>C研究窗口的真实开仓日严格as-of机械复利证书（E于2026-12-18删除）。
 
 本脚本固定当前规则，不优化参数；只从逐日as-of成交评分源重建候选，并按
 单账户真实开仓日与占仓顺序执行 ``equity *= 1 + account_return``。输出只用于研究统计，
@@ -53,9 +53,9 @@ REPORT_PATH = OUTPUT_DIR / "strict_asof_portfolio_report.md"
 MANIFEST_PATH = OUTPUT_DIR / "strict_asof_input_manifest.json"
 DAILY_DIR = ROOT / "data" / "raw" / "daily"
 DAILY_BASIC_DIR = ROOT / "data" / "raw" / "daily_basic"
-EXPECTED_PRIORITY = ["A", "C", "E"]
+EXPECTED_PRIORITY = ["A", "C"]
 LOGGER = logging.getLogger("strict_portfolio_certifier")
-# 2026-06-30 信号的 C/E T+3 退出在极端跌停时最多继续检查 4 个交易日；
+# 2026-06-30 信号的 C T+3 退出在极端跌停时最多继续检查 4 个交易日；
 # 输入清单保守锁到 2026-07-10，覆盖正常退出和延期卖出行情。
 INPUT_END_BUFFER = "20260710"
 
@@ -66,14 +66,11 @@ CODE_FILES = [
     "research/build_ac_daily_candidates.py",
     "research/optimize_strict_acde_from_official_baseline.py",
     "scripts/run_paper_ab_filtered_daily_ops.py",
-    "scripts/run_strategy_e_signal.py",
-    "research/verify_strategy_e_alignment.py",
     "src/adjusted_returns.py",
     "research/live_certification.py",
     "src/market_rules.py",
     "src/mechanical_compound.py",
     "src/paper_candidate_generator.py",
-    "src/strategy_e.py",
     "src/strategy_optimizer.py",
     "src/strict_asof.py",
     "src/trading_fees.py",
@@ -96,10 +93,10 @@ def _write_strict_report(
     """输出与正式JSON同口径的可读报告，禁止复用旧身份回放Markdown。"""
 
     lines = [
-        "# A>C>E 真实开仓日严格 as-of 组合证书",
+        "# A>C 真实开仓日严格 as-of 组合证书",
         "",
         f"- 锚点窗口：{certification['input_start_date']}～{certification['input_end_date']}",
-        "- 复利口径：单账户逐笔机械复利，真实开仓日按A>C>E裁决，占仓82.5%",
+        "- 复利口径：单账户逐笔机械复利，真实开仓日按A>C裁决，占仓82.5%",
         "- 研究口径：STRICT_DISCOVERY（只作统计审计，不参与实盘BUY控制）",
         f"- 组合成交：{certification['executed_trade_count']}笔",
         f"- 组合复利：{certification['equity_multiple']:.12f}倍",
@@ -126,7 +123,7 @@ def _write_strict_report(
             "## 口径与限制",
             "",
             "- 2024-06-30为非交易日，首个可用信号日自然为2024-07-01；自然日边界未改写。",
-            "- A/C/E使用上一交易日收盘后计划并在buy_date开仓。",
+            "- A/C使用上一交易日收盘后计划并在buy_date开仓。",
             "- 持仓在退出日收盘后才释放，退出日不允许同一账户再开新仓。",
             "- 费用、滑点、涨跌停、T+1、跌停延期卖出均已保留。",
             "- 用户于2026-08-24明确要求：在逐笔收益、费用、T+1、成交与占仓口径核对无计算错误后，将A的1%-2%封单非一字板空缺日补位规则落地。",
@@ -143,7 +140,6 @@ def _input_files() -> list[Path]:
         strict.STRICT_SOURCE,
         ROOT / "config" / "config.json",
         strict.STRATEGY_CONFIG,
-        legacy.E_SPEC_PATH,
         legacy.TRADE_CALENDAR_PATH,
         legacy.STOCK_BASIC_PATH,
     ]
@@ -201,7 +197,7 @@ def build_strict_snapshot() -> tuple[dict[str, Any], pd.DataFrame, dict[str, pd.
     if metrics["compound_standard_id"] != mechanical.standard_id:
         raise RuntimeError("严格组合没有使用统一机械复利标准")
     if set(metrics["leg_counts"]) - set(EXPECTED_PRIORITY):
-        raise RuntimeError("研究回放中出现非 A/C/E 的交易")
+        raise RuntimeError("研究回放中出现非 A/C 的交易")
     if not mechanical.trade_count or mechanical.trade_count != sum(metrics["leg_counts"].values()):
         raise RuntimeError("组合样本数异常")
     # 旧版四腿统计不得作为新组合收益锚点。以独立信号日回放交叉核对逐笔结果。
@@ -223,7 +219,7 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         CERTIFICATION_PATH,
         {
             "schema_version": 2,
-            "scenario": "research_a_c_e",
+            "scenario": "research_a_c",
             "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
             "note": "严格as-of研究统计重建中；不参与实盘程序启停或BUY控制。",
         },
@@ -277,13 +273,13 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "window": f"{strict.START}~{strict.END}",
         "source_audit": source_audit,
-        "selection_policy": "固定当前A/C/E规则；候选只读各自决策时点可见字段，不按结果回头选规则",
+        "selection_policy": "固定当前A/C规则；候选只读各自决策时点可见字段，不按结果回头选规则",
         "execution_policy": (
-            "A/C/E为上一交易日收盘计划、buy_date开盘；"
+            "A/C为上一交易日收盘计划、buy_date开盘；"
             "跌停卖出延期；前复权链接；"
             "双边滑点、佣金、过户费、日期化印花税"
         ),
-        "portfolio_policy": "真实开仓日按A>C>E单账户占仓；每天最多一笔实际成交；退出日收盘后才释放资金",
+        "portfolio_policy": "真实开仓日按A>C单账户占仓；每天最多一笔实际成交；退出日收盘后才释放资金",
         "mechanical_compound_formula": "equity_t = equity_(t-1) * (1 + account_return_t)",
         "strict_combo": metrics,
         "strict_leg_candidate_metrics": leg_candidate_metrics,
@@ -303,7 +299,7 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         "schema_version": 2,
         "release_eligible": False,
         "current_executable": False,
-        "scenario": "research_a_c_e",
+        "scenario": "research_a_c",
         "metric_scope": "STRICT_ASOF_MECHANICAL_COMPOUND",
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "input_start_date": strict.START,
@@ -313,7 +309,6 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
         "executed_trade_count": int(metrics["trade_count"]),
         "a_trade_count": int(metrics["leg_counts"].get("A", 0)),
         "c_trade_count": int(metrics["leg_counts"].get("C", 0)),
-        "e_trade_count": int(metrics["leg_counts"].get("E", 0)),
         "strategy_priority_order": EXPECTED_PRIORITY,
         "equity_multiple": mechanical.equity_multiple,
         "total_compound_return": mechanical.total_compound_return,
@@ -342,8 +337,8 @@ def certify(*, refresh_input_manifest: bool = False) -> dict[str, Any]:
             "reports/current_portfolio_alignment/legacy_identity_alignment.json"
         ),
         "note": (
-            "这是A/C/E研究窗口的统计口径：严格as-of、单账户、逐笔机械复利。"
-            "A/C/E按上一交易日收盘计划映射到真实buy_date。"
+            "这是A/C研究窗口的统计口径：严格as-of、单账户、逐笔机械复利。"
+            "A/C按上一交易日收盘计划映射到真实buy_date。"
             "当前协议仍是STRICT_DISCOVERY；研究结果不参与实盘程序启停或BUY控制，"
         ),
     }
@@ -363,7 +358,7 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
-    parser = argparse.ArgumentParser(description="生成A/C/E严格as-of机械复利研究报告")
+    parser = argparse.ArgumentParser(description="生成A/C严格as-of机械复利研究报告")
     parser.add_argument(
         "--refresh-input-manifest",
         action="store_true",

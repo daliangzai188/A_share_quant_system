@@ -41,7 +41,7 @@ SIZING_NUMBERS = ("0.825", "0.175", "0.995", "0.85")  # ACE 82.5%/硬顶85%、M 
 SIZING_SOURCE = "src.portfolio_ace_m"                   # 仓位规则唯一出处
 # 交易所板块规则（板块、涨跌停幅度、代码后缀、申报股数）唯一出处；按代码前缀判断板块的写法只许出现在这里（2026-11-15）
 MARKET_RULES_SOURCE = "src.market_rules"
-LEG_LETTERS = {"A", "C", "E", "M", "L"}   # 策略腿；腿和腿序的唯一出处是 SIZING_SOURCE（src.portfolio_ace_m）
+LEG_LETTERS = {"A", "C", "M", "L"}   # 策略腿；腿和腿序的唯一出处是 SIZING_SOURCE（src.portfolio_ace_m）
 BOARD_PREFIX_CHECK = re.compile(r'startswith\(\(?\s*"(?:4|8|9|6|0|2|3|688|689|300|301|920|830|870|000|001|002|003)"|prefix\[:1\] in')
 
 
@@ -172,7 +172,7 @@ def metrics(root: Path = REPO) -> dict:
         for node in ast.walk(ast.parse(text)):
             if name != SIZING_SOURCE and isinstance(node, (ast.Tuple, ast.List, ast.Set)) and len(node.elts) >= 2 and all(
                     isinstance(e, ast.Constant) and e.value in LEG_LETTERS for e in node.elts):
-                leg_literals += 1  # 写死的腿组合（如 ("A", "C", "E")），应引用 src.portfolio_ace_m 的名字
+                leg_literals += 1  # 写死的腿组合（如 ("A", "C")），应引用 src.portfolio_ace_m 的名字
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.end_lineno - node.lineno + 1 > 200:
                 long_funcs += 1
             if (isinstance(node, ast.ExceptHandler) and len(node.body) == 1 and isinstance(node.body[0], ast.Pass)

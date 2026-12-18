@@ -966,7 +966,7 @@ def _start_trading_threads(resume_pov_worker, startup_has_position, log):
         name="quote-watch",
     ).start()
     if startup_has_position:
-        log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过E盘中补开仓逻辑。")
+        log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过开盘补检。")
         threading.Thread(
             target=_print_account_status,
             args=(log,),
@@ -1108,7 +1108,7 @@ def main() -> None:
         except Exception as e:
             log.error("启动补检开仓任务异常：%s", e)
     else:
-        log.info("启动补检：已有持仓，跳过E延迟开仓补启动。")
+        log.info("启动补检：已有持仓，跳过开盘补检。")
 
     # 到这里才代表账户门禁、启动持仓核对、任务线程和补检全部完成。
     # 统一在“程序调度+账户查询”双就绪后通知；不再在QMT刚握手成功时提前通知。

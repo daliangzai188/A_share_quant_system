@@ -16,7 +16,6 @@ from src.equity_curve_stop import (completed_month_returns, load_regime_buckets,
                                    load_weekly_report_settings, open_dates_from_calendar)
 from src.factor_health import (FORWARD_HOLD, attach_forward_returns, condition_mask,
                                load_settings, monthly_edge, parse_condition_profiles, rolling_health)
-from src.strategy_e import load_e_spec
 
 
 TRAIN_START, TRAIN_END = "202308", "202607"
@@ -209,7 +208,7 @@ def compute_health_baselines(config, root: Path, dataset: Path, shadow, ace_allo
             or (counts < 0).any() or (counts % 1 != 0).any()):
         raise ValueError("全市场涨停数与交易日历不一致或数值异常")
     strategy = json.loads((root / "config/strategy_config.json").read_text(encoding="utf-8"))
-    profiles = parse_condition_profiles(strategy, load_e_spec(root))
+    profiles = parse_condition_profiles(strategy)
     fields = {col for branches in profiles.values() for branch in branches for col, _ in branch}
     pool = pd.read_csv(dataset / "strict_feature_pool.csv", dtype={"trade_date": str, "ts_code": str},
                        usecols=sorted(fields | {"trade_date", "ts_code"}), low_memory=False)

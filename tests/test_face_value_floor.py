@@ -12,7 +12,6 @@ import src.strategy_l as SL
 import src.strategy_m as SM
 from src.market_rules import FACE_VALUE_FLOOR, below_face_value, keep_face_value
 from src.paper_candidate_generator import PaperCandidateGenerator
-from src.strategy_e import apply_live_base_filters
 from tests.test_ace_m_portfolio import _daily_frame
 from tests.test_strategy_l import _bar, _board_row, _inputs, _seats
 
@@ -51,13 +50,6 @@ def test_ac_candidate_universe_drops_below_floor():
 
 def test_live_limit_pool_drops_below_floor():
     assert list(live_pool.apply_universe_filters(_ac_rows(), {"universe": {}}).ts_code) == ["000002.SZ"]
-
-
-def test_e_base_filter_drops_below_floor():
-    common = dict(limit_data_quality="full", strategy_compatible=True, allow_buy_reliable=True,
-                  is_fill_score_reliable=True, is_fd_amount_abnormal=False, is_st=False, name="正常股")
-    pool = pd.DataFrame([dict(common, ts_code="300001.SZ", close=1.15), dict(common, ts_code="300002.SZ", close=5.0)])
-    assert list(apply_live_base_filters(pool, {}).ts_code) == ["300002.SZ"]
 
 
 def test_l_candidate_below_floor_is_cancelled():

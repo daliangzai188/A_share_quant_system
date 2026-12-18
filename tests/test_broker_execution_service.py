@@ -322,8 +322,8 @@ class IntentBrokerExecutionServiceTests(unittest.TestCase):
             service.shutdown()
 
     def test_m_and_ace_buys_do_not_block_each_other(self) -> None:
-        """2026-11-18：M 09:20竞价单未成交时，E 09:24竞价单被 ACTIVE_BUY_INTENT_EXISTS:M 拒绝。
-        ACE和M资金分开、各自开仓；同一族内仍然只许一笔未终态买单。"""
+        """2026-11-18：M 09:20竞价单未成交时，ACE 竞价单被 ACTIVE_BUY_INTENT_EXISTS:M 拒绝。
+        ACE和M资金分开、各自开仓；同一族内仍然只许一笔未终态买单（E 于2026-12-18删除，改用 C 单）。"""
         from dataclasses import replace as dc_replace
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -336,19 +336,21 @@ class IntentBrokerExecutionServiceTests(unittest.TestCase):
                                   strategy_name="A_SYSTEM_%s" % leg, remark=key)
 
             m_first = proxy.place_order(order("M", "301288.SZ", "M_AUCTION|20260817|301288.SZ"))
-            e_auction = proxy.place_order(order("E", "002652.SZ", "E_AUCTION|20260817|002652.SZ"))
+            c_auction = proxy.place_order(order("C", "002652.SZ", "C-open-1"))
             m_second = proxy.place_order(order("M", "300001.SZ", "M_AUCTION|20260817|300001.SZ"))
-            a_while_e = proxy.place_order(order("A", "000001.SZ", "A-open-1"))
+            a_while_c = proxy.place_order(order("A", "000001.SZ", "A-open-1"))
             self.assertTrue(m_first.accepted)
-            self.assertTrue(e_auction.accepted, e_auction.message)
+            self.assertTrue(c_auction.accepted, c_auction.message)
             self.assertFalse(m_second.accepted)
             self.assertIn("ACTIVE_BUY_INTENT_EXISTS:M:301288.SZ", m_second.message)
-            self.assertFalse(a_while_e.accepted)
-            self.assertIn("ACTIVE_BUY_INTENT_EXISTS:E:002652.SZ", a_while_e.message)
+            self.assertFalse(a_while_c.accepted)
+            self.assertIn("ACTIVE_BUY_INTENT_EXISTS:C:002652.SZ", a_while_c.message)
+            with self.assertRaisesRegex(RuntimeError, "非在用策略"):
+                proxy.place_order(order("E", "002653.SZ", "E_AUCTION|20260817|002653.SZ"))
             service.shutdown()
 
     def test_l_is_its_own_fund_family(self) -> None:
-        """2026-11-26 ACE+M+L：L 资金与 ACE、M 分开，L 的09:20竞价单不能挡住 E 的09:24竞价单或 M 的预挂单；
+        """2026-11-26 ACE+M+L：L 资金与 ACE、M 分开，L 的09:20竞价单不能挡住 ACE 的竞价单或 M 的预挂单；
         L 自己同一时间仍只许一笔未终态买单。"""
         from dataclasses import replace as dc_replace
 
@@ -362,11 +364,11 @@ class IntentBrokerExecutionServiceTests(unittest.TestCase):
                                   strategy_name="A_SYSTEM_ABC", remark=key)
 
             l_first = proxy.place_order(order("L", "300100.SZ", "L_AUCTION|20260817|300100.SZ"))
-            e_auction = proxy.place_order(order("E", "002652.SZ", "E_AUCTION|20260817|002652.SZ"))
+            c_auction = proxy.place_order(order("C", "002652.SZ", "C-open-1"))
             m_auction = proxy.place_order(order("M", "301288.SZ", "M_AUCTION|20260817|301288.SZ"))
             l_second = proxy.place_order(order("L", "300001.SZ", "L_POV|20260817|300001.SZ|1"))
             self.assertTrue(l_first.accepted, l_first.message)
-            self.assertTrue(e_auction.accepted, e_auction.message)
+            self.assertTrue(c_auction.accepted, c_auction.message)
             self.assertTrue(m_auction.accepted, m_auction.message)
             self.assertFalse(l_second.accepted)
             self.assertIn("ACTIVE_BUY_INTENT_EXISTS:L:300100.SZ", l_second.message)
