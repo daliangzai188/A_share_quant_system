@@ -19,6 +19,7 @@ from src.portfolio_ace_m import (
 )
 from src.daemon.common import (
     PROJECT_ROOT,
+    _sleep_until_slice,
     _entry_amount_text,
     _floor_buy_quantity_by_amount,
     _fmt_wan,
@@ -42,6 +43,7 @@ from src.daemon.plans import (
     read_cached_combined_decisions,
     st_open_forbidden,
 )
+from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS
 from src.daemon.qmt import (
     buy_quote_stale_skip,
     stale_skip_text,
@@ -366,8 +368,12 @@ def _m_pick_candidate(
             logger().warning("M候选 %s %s 名称含ST/退，跳过。", code, name)
             continue
         quote = quotes.get(code)
-        if require_open and buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item) is not None:
-            return None, True
+        if require_open:
+            blocked = buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item, open_retry=True)
+            if blocked is not None:
+                if blocked.retry_soon and item is not None:
+                    item["open_quote_pending"] = True  # 开盘头一分钟行情还是竞价快照：几秒后重查，不算一片
+                return None, True
         if quote is None or bool(getattr(quote, "suspended", False)):
             logger().info("M候选 %s %s 无行情或停牌，跳过。", code, name)
             continue
@@ -602,6 +608,7 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     log = logger()
     deadline = open_buy_pov_submit_deadline(now_beijing())
     item = state["items"][0]
+    item.pop("open_quote_pending", None)  # 只反映本次执行；开盘行情还是竞价快照时下面重新标上
     lt = config.get("live_trade", {})
     chase = float(lt.get("pov_chase_cap", 0.02))
     part = float(lt.get("pov_participation", 0.10))
@@ -660,7 +667,10 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     if quote is None:
         return
     # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
-    if buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item) is not None:
+    blocked = buy_quote_stale_skip("M开盘补仓", code, name, quote, M_STALE_RESUME, item, open_retry=True)
+    if blocked is not None:
+        if blocked.retry_soon:
+            item["open_quote_pending"] = True  # 开盘头一分钟行情还是竞价快照：几秒后重查，不算一片
         return
     open_px = float(getattr(quote, "open_price", 0.0) or 0.0) or float(item.get("auction_open_price", 0.0) or 0.0)
     item["open_price"] = open_px
@@ -753,6 +763,7 @@ def _m_pov_worker() -> None:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         broker_cfg = config.get("broker", {})
         today_str = today_beijing().strftime("%Y%m%d")
+        open_retries = 0
         while True:
             now = now_beijing()
             with _m_state_lock:
@@ -775,16 +786,22 @@ def _m_pov_worker() -> None:
                 continue
             with _m_state_lock:
                 _m_pov_round(state, broker_cfg, config, today_str)
+                retry_soon = bool(item.pop("open_quote_pending", False))
                 remaining = float(item.get("target_amount", 0.0) or 0.0) - float(item.get("auction_cost", 0.0) or 0.0) - float(item.get("cost_amt", 0.0) or 0.0)
                 if item.get("stage") == "pov" and item.get("ts_code") and remaining < 1.0:
                     item["done"], item["done_reason"] = True, "目标金额已买足"
                 _m_save_state(state)
+            if retry_soon and not item.get("done") and open_retries < OPEN_QUOTE_MAX_RETRIES:
+                # 开盘头一分钟行情还是09:25竞价快照：几秒后重查，09:31起按原来的行情过时处理（2026-12-18起）
+                open_retries += 1
+                time.sleep(OPEN_QUOTE_RETRY_SECONDS)
+                continue
             now2 = now_beijing()
             base = datetime.datetime.combine(now2.date(), M_POV_START_TIME, tzinfo=now2.tzinfo)
             k = int((now2 - base).total_seconds() // 300) + 1
             nxt = min(base + datetime.timedelta(seconds=k * 300),
                       datetime.datetime.combine(now2.date(), M_POV_END_TIME, tzinfo=now2.tzinfo))
-            time.sleep(max(1.0, (nxt - now_beijing()).total_seconds()))
+            _sleep_until_slice(nxt, minimum=1.0)  # 按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
     except Exception as exc:
         log.error("[M POV] 线程异常退出（不影响ACE；已成交部分以券商为准，收盘对账核对）：%s", exc)
 

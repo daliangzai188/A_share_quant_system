@@ -6,6 +6,10 @@ QMT内置行情的timetag是这只股票最近一笔行情的时间（收盘后�
 - 卖出：14:55到期卖出看持仓的行情时间，过时改走收盘集合竞价（src/daemon/sell_pov.py，2026-12-09起）。
 - 买入：按实时价挂买单前看这只票的行情时间，连续竞价时段内超过BUY_STALE_QUOTE_SECONDS秒没更新就不按旧价
   挂单，等行情恢复再补（ACE/M/L开盘补仓、E延迟开仓）。
+- 开盘第一片（2026-12-18起，用户要求对齐回测）：09:30开盘头十几秒，QMT里个股行情常常还停在09:25竞价快照
+  （12-15、12-18两天开盘补仓的4只票都是），原来直接等到09:35那一片，12-18 L因此没在开盘价附近补齐缺口。
+  ACE/M/L开盘补仓改成09:31前每OPEN_QUOTE_RETRY_SECONDS秒重查，拿到连续竞价行情（时效标准不变）就挂单；
+  到09:31仍是竞价快照才按行情过时处理（推送、计跳过、等下一片）。
 只做判断，不下单、不推送。
 """
 from __future__ import annotations
@@ -18,6 +22,9 @@ from typing import Any, Iterable
 from src.utils.time_utils import BEIJING_TZ, now_beijing
 
 BUY_STALE_QUOTE_SECONDS = 30.0
+OPEN_QUOTE_WAIT_END = datetime.time(9, 31)
+OPEN_QUOTE_RETRY_SECONDS = 2.0
+OPEN_QUOTE_MAX_RETRIES = 30  # 2秒×30次=60秒，盖住09:30:10~09:31:00；判断里另有09:31截止，这里只防循环失控
 OPEN_AUCTION_START = datetime.time(9, 15)
 OPEN_AUCTION_RESULT = datetime.time(9, 25)
 # 连续竞价时段。14:57起是收盘集合竞价，没有逐笔成交，行情时间不再前进，不算落后。
@@ -31,6 +38,7 @@ CONTINUOUS_SESSIONS = (
 class QuoteBlock:
     detail: str
     age: float | None = None
+    retry_soon: bool = False  # True=开盘行情还停在竞价快照，几秒后重查，不算行情过时
 
 
 def _beijing_time(value: datetime.datetime | None) -> datetime.datetime:
@@ -105,6 +113,20 @@ def buy_quote_block(
     if session is None:
         return QuoteBlock("当前不在连续竞价时段")
     return _quote_block(quote, current, earliest=session.time(), limit=limit)
+
+
+def opening_auction_quote_pending(quote: Any, now: datetime.datetime | None = None) -> bool:
+    """开盘头一分钟（09:30:00~09:31:00）这只票的行情还停在当日09:25~09:30的竞价快照：再等几秒重查。
+
+    只认当日09:25以后的竞价结果；没有时间戳、不是当日、早于09:25或已经过了09:31，一律按原来的行情过时处理。
+    """
+    current = _beijing_time(now)
+    session_open = CONTINUOUS_SESSIONS[0][0]
+    if not (session_open <= current.time() < OPEN_QUOTE_WAIT_END):
+        return False
+    stamp = quote_timestamp(quote)
+    return (stamp is not None and stamp.date() == current.date()
+            and OPEN_AUCTION_RESULT <= stamp.time() < session_open)
 
 
 def auction_open_quote_block(quote: Any, now: datetime.datetime | None = None) -> QuoteBlock | None:

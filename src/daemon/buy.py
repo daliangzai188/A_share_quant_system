@@ -25,6 +25,13 @@ from src.daemon.common import (
     E_CAPACITY_FILE,
     LEGACY_E_CAPACITY_FILE,
     PROJECT_ROOT,
+    _calculate_pov_buy_quantity,
+    _e_auction_seed_quantity,
+    _effective_single_order_cap,
+    _pov_auction_seed_quantity,
+    _pov_auction_share_for,
+    _retry_open_quote_waiting,
+    _sleep_until_slice,
     _entry_amount_text,
     _entry_pct_text,
     _floor_buy_quantity_by_amount,
@@ -766,43 +773,6 @@ def resize_buy_orders_for_live_account(
     return adjusted
 
 
-def _effective_single_order_cap(live_cfg: dict[str, Any]) -> float:
-    """统一单笔限额语义：配置<=0表示不限额，由现金、仓位和流动性上限接管。"""
-    configured_cap = float(live_cfg.get("max_single_order_amount", 0) or 0)
-    return configured_cap if configured_cap > 0 else float("inf")
-
-
-def _calculate_pov_buy_quantity(
-    *,
-    target_amount: float,
-    hard_cap_amount: float,
-    confirmed_actual_amount: float,
-    available_cash: float,
-    cash_buffer: float,
-    slice_budget: float,
-    order_price: float,
-    lot_size: int = 100,
-) -> tuple[int, float, float, float]:
-    """按累计实际成交额计算一片POV买单。
-
-    返回(委托股数, 距本次目标的缺口, 距本次硬顶的空间, 本片金额上限)。
-    股数使用本片真实委托价计算，而不是最新价或09:20参考价，因此即使整笔按
-    委托上限价成交，“累计实际成交额+本片最坏成交额”也不会突破本次硬顶。
-    """
-    actual = max(float(confirmed_actual_amount or 0.0), 0.0)
-    target_gap = max(float(target_amount or 0.0) - actual, 0.0)
-    hard_room = max(float(hard_cap_amount or 0.0) - actual, 0.0)
-    cash_room = max(float(available_cash or 0.0) - float(cash_buffer or 0.0), 0.0)
-    order_amount_cap = min(
-        target_gap,
-        hard_room,
-        cash_room,
-        max(float(slice_budget or 0.0), 0.0),
-    )
-    quantity = _floor_buy_quantity_by_amount(order_amount_cap, order_price, lot_size)
-    return quantity, target_gap, hard_room, order_amount_cap
-
-
 def _record_e_capacity_and_alert(records: list[dict[str, Any]], live_cfg: dict) -> None:
     """E 容量档案与关停预警。必须在 09:24 关键窗口结束后调用（含共享盘IO与推送）。
 
@@ -1176,67 +1146,6 @@ def _e_auction_buy_worker(e_rows: list[Any], broker_cfg: dict, today_str: str) -
 #   10:30收口,未完成放弃——宁可仓位不满,不追高破坏回测口径。
 # 2026-08-03起，无论盘前估算是否需要拆分，开盘后都用同一POV状态按实际
 # 成交额复核本次目标；已达目标则零下单结束，未达才分片补足。
-
-def _pov_auction_share_for(sig_amt: float, lt: dict) -> float:
-    """竞价段占信号日成交额的比例——按信号日成交额分档(2026-07-16 用户观察+数据证实:
-    竞价占比随规模递减,75笔实测中位 2-5亿=2.41%/5-10亿=1.40%/>10亿=1.00%)。
-    档位取25分位×10%参与率(保守:四分之三的日子实际竞价参与率≤10%红线)。
-    tiers格式 [[信号日成交额上限(元), share], ...],兜底 pov_auction_share。"""
-    tiers = lt.get("pov_auction_share_tiers")
-    fallback = float(lt.get("pov_auction_share", 0.001))
-    if not isinstance(tiers, list):
-        return fallback
-    try:
-        for cap_amt, share in tiers:
-            if sig_amt <= float(cap_amt):
-                return float(share)
-        return float(tiers[-1][1])
-    except Exception:
-        return fallback
-
-
-def _e_auction_seed_quantity(*, capacity_amount: float, capacity_price: float,
-                             limit_price: float, hard_cap_amount: float,
-                             total_target_qty: int, lot_size: int = 100) -> int:
-    """E竞价股数：参考成交容量、最坏冻结资金和原计划股数分别约束。"""
-    if capacity_price <= 0 or limit_price <= 0 or lot_size <= 0:
-        return 0
-    return min(
-        _floor_buy_quantity_by_amount(capacity_amount, capacity_price, lot_size),
-        _floor_buy_quantity_by_amount(hard_cap_amount, limit_price, lot_size),
-        max(int(total_target_qty), 0) // lot_size * lot_size,
-    )
-
-
-def _pov_auction_seed_quantity(
-    *,
-    total_target_qty: int,
-    reference_price: float,
-    signal_day_amount: float,
-    live_cfg: dict[str, Any],
-    lot_size: int = 100,
-) -> tuple[int, float, float]:
-    """计算正常09:20竞价种子单，返回(竞价股数、竞价金额容量、参与比例)。
-
-    这里只负责“竞价买多少”；本次目标减去竞价真实成交额后的缺口由POV负责。
-    信号日成交额缺失时无法可靠计算竞价容量，竞价段按0股fail-closed，完整目标
-    交给开盘后POV；绝不能把本次目标股数误当成竞价挂单量。异常错过整个竞价
-    窗口的场景同样以auction_planned_qty=0把全部实际金额缺口交给POV。
-    """
-
-    target_qty = max(int(total_target_qty or 0), 0)
-    ref_price = max(float(reference_price or 0.0), 0.0)
-    sig_amount = max(float(signal_day_amount or 0.0), 0.0)
-    lot = max(int(lot_size or 100), 1)
-    if target_qty <= 0 or ref_price <= 0 or sig_amount <= 0:
-        return 0, 0.0, 0.0
-    share = _pov_auction_share_for(sig_amount, live_cfg)
-    auction_cap = sig_amount * share
-    if target_qty * ref_price <= auction_cap:
-        return target_qty, auction_cap, share
-    auction_qty = int(auction_cap // ref_price // lot) * lot
-    return max(auction_qty, 0), auction_cap, share
-
 
 POV_EXEC_LOG = PROJECT_ROOT / "reports" / "pov_execution_log.csv"
 _pov_thread_lock = threading.Lock()
@@ -1683,6 +1592,25 @@ def _pov_submit_buy_slice(
     return False, None
 
 
+def _pov_quote_blocked(it: dict[str, Any], ts_code: str, name_s: str, quote: Any, slice_no: int) -> bool:
+    """行情过时不计片数、不更新成交额基线，第一片有效时仍按首片预算计算。
+
+    开盘头一分钟行情还停在09:25竞价快照时只标记open_quote_pending，线程几秒后只重跑这一只（2026-12-18起）。
+    """
+    blocked_quote = buy_quote_stale_skip(
+        "ACE开盘补仓", ts_code, name_s, quote,
+        "行情恢复后下个固定时点按首片规则复查，仍到10:30收口" if slice_no == 0
+        else "行情恢复后下一片按累计成交额补回，仍到10:30收口", it, open_retry=True,
+    )
+    if blocked_quote is None:
+        return False
+    if blocked_quote.retry_soon:
+        it["open_quote_pending"] = True
+    else:
+        _pov_log_slice(_pov_slice_row(it, note=f"{blocked_quote.detail},不按旧价挂单,本片跳过"))
+    return True
+
+
 def _pov_execute_slice(
     it: dict[str, Any],
     broker_cfg: dict,
@@ -1699,6 +1627,7 @@ def _pov_execute_slice(
     """按累计实际成交额执行一片POV，并在下单前锁死本次最坏委托金额硬顶。"""
     from src.broker_adapter import OrderRequest
 
+    it.pop("open_quote_pending", None)  # 只反映本次执行；开盘行情还是竞价快照时下面重新标上
     if str(it.get("strategy_leg", "")).strip().upper() in _EXIT_ONLY_LEGS:
         log.warning("策略已退役，按已确认的成交收口，不恢复 %s 补买。", it.get("ts_code", ""))
         _pov_finalize_item(it, log, "策略已退役，停止补买")
@@ -1724,14 +1653,7 @@ def _pov_execute_slice(
         if quote is None:
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
-        # 行情过时不计片数、不更新成交额基线，第一片有效时仍按首片预算计算。
-        blocked_quote = buy_quote_stale_skip(
-            "ACE开盘补仓", ts_code, name_s, quote,
-            "行情恢复后下个固定时点按首片规则复查，仍到10:30收口" if slice_no == 0
-            else "行情恢复后下一片按累计成交额补回，仍到10:30收口", it
-        )
-        if blocked_quote is not None:
-            _pov_log_slice(_pov_slice_row(it, note=f"{blocked_quote.detail},不按旧价挂单,本片跳过"))
+        if _pov_quote_blocked(it, ts_code, name_s, quote, slice_no):
             return
         open_p = float(getattr(quote, "open_price", 0.0) or getattr(quote, "open", 0.0) or 0.0)
         if not math.isfinite(open_p) or open_p <= 0:
@@ -2076,23 +1998,25 @@ def _pov_worker() -> None:
                 time.sleep(min((base_dt - now).total_seconds(), 60))
                 continue
             # 当前处于某片时刻(或恢复启动晚到):立即执行一片
-            for it in todo:
-                _pov_execute_slice(
-                    it, broker_cfg, part, first_share, chase, today_str, log,
-                    cash_buffer=cash_buffer,
-                    max_position_pct=max_position_pct,
-                    lot_size=lot_size, config=config,
-                )
-                if it.get("done") and not it.get("finalized"):
-                    _pov_finalize_item(it, log, str(it.get("done_reason", "完成")))
-            _pov_save_state(state)
-            # 对齐下一个5分钟网格
+            def run_slices(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+                for it in items:
+                    _pov_execute_slice(
+                        it, broker_cfg, part, first_share, chase, today_str, log,
+                        cash_buffer=cash_buffer,
+                        max_position_pct=max_position_pct,
+                        lot_size=lot_size, config=config,
+                    )
+                    if it.get("done") and not it.get("finalized"):
+                        _pov_finalize_item(it, log, str(it.get("done_reason", "完成")))
+                waiting = [it for it in items if it.pop("open_quote_pending", False) and not it.get("done")]
+                _pov_save_state(state)
+                return waiting
+
+            _retry_open_quote_waiting(run_slices, run_slices(todo))
+            # 对齐下一个5分钟网格，按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
             now2 = now_beijing()
             k = int((now2 - base_dt).total_seconds() // 300) + 1
-            next_dt = min(base_dt + datetime.timedelta(seconds=k * 300), end_dt)
-            sleep_s = (next_dt - now2).total_seconds()
-            if sleep_s > 0:
-                time.sleep(sleep_s)
+            _sleep_until_slice(min(base_dt + datetime.timedelta(seconds=k * 300), end_dt))
     except Exception as e:
         log.error("POV平滑执行线程异常退出：%s", e)
         _notify("system_error", "❌ POV平滑执行线程异常",

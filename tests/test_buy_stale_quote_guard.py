@@ -203,10 +203,15 @@ def test_timestamp_conflict_logs_both_without_bypassing_stale_guard():
     snapshot = quote(tick, last_price=21.5, open_price=21.5)
     snapshot.raw.update(timetag="20261211 09:30:09", private_data="DO_NOT_LOG")
     submit = Mock()
-    with patch.object(qmt, "logger") as log:
-        _, notify, _ = _ace_slice(item, tick, now=at(9, 30, 10), submit=submit, snapshot=snapshot)
+    # 09:31前：按time字段（09:25竞价快照）判断，较新的timetag不能放行；只标记几秒后重查，不推送
+    _, notify, _ = _ace_slice(item, tick, now=at(9, 30, 10), submit=submit, snapshot=snapshot)
     submit.assert_not_called()
-    assert item["slice_no"] == 0 and len(_pauses(notify)) == 1
+    assert item["open_quote_pending"] is True and _pauses(notify) == [] and "stale_skips" not in item
+    # 09:31仍是竞价快照：按原来的行情过时处理，并记下两个字段供核对
+    with patch.object(qmt, "logger") as log:
+        _, notify, _ = _ace_slice(item, tick, now=at(9, 31), submit=submit, snapshot=snapshot)
+    submit.assert_not_called()
+    assert item["slice_no"] == 0 and len(_pauses(notify)) == 1 and "open_quote_pending" not in item
     rows = str(log.return_value.info.call_args_list)
     assert "20261211 09:25:00.000" in rows and "20261211 09:30:09.000" in rows
     assert "DO_NOT_LOG" not in rows and "timetag" not in _pauses(notify)[0]
@@ -215,11 +220,15 @@ def test_timestamp_conflict_logs_both_without_bypassing_stale_guard():
 def test_ace_first_slice_reports_actual_auction_time_and_keeps_first_budget():
     item = dict(ACE_ITEM, slice_no=0)
     submit = Mock()
-    _adapter, notify, _log = _ace_slice(item, ms(9, 25, 2), now=at(9, 30, 10), submit=submit)
+    _adapter, notify, slice_log = _ace_slice(item, ms(9, 25, 2), now=at(9, 30, 10), submit=submit)
     submit.assert_not_called()
-    assert item["slice_no"] == 0 and item["stale_worst"] == 308.0
+    assert item["slice_no"] == 0 and item["open_quote_pending"] is True
+    assert _pauses(notify) == [] and "stale_worst" not in item and slice_log.call_args_list == []
+    _adapter, notify, _log = _ace_slice(item, ms(9, 25, 2), now=at(9, 31), submit=submit)
+    submit.assert_not_called()
+    assert item["slice_no"] == 0 and item["stale_worst"] == 358.0
     body = _pauses(notify)[0]
-    assert "行情09:25:02，检查09:30:10，落后308.0秒" in body
+    assert "行情09:25:02，检查09:31:00，落后358.0秒" in body
     assert "按首片规则复查" in body
 
 
@@ -411,10 +420,14 @@ def test_first_opening_pov_does_not_trade_from_the_0925_auction_tick(run_round):
             "auction_filled_qty": 400, "auction_open_price": 10.0, "auction_cost": 4000.0,
             "last_market_amount": 50_000.0}
     quotes = {"300001.SZ": quote(ms(9, 25), last_price=10.0, open_price=10.0, upper_limit=12.0, amount=2.0e7)}
-    adapter, _ = run_round(item, quotes, now=at(9, 30, 10))
+    adapter, notify = run_round(item, quotes, now=at(9, 30, 10))
     adapter.place_order.assert_not_called()
-    assert item["last_market_amount"] == 50_000.0
-    assert item["stale_skips"] == 1 and not item.get("done")
+    assert item["last_market_amount"] == 50_000.0 and item["open_quote_pending"] is True
+    assert "stale_skips" not in item and _pauses(notify) == [] and not item.get("slices")
+    adapter, notify = run_round(item, quotes, now=at(9, 31))
+    adapter.place_order.assert_not_called()
+    assert item["last_market_amount"] == 50_000.0 and "open_quote_pending" not in item
+    assert item["stale_skips"] == 1 and len(_pauses(notify)) == 1 and not item.get("done")
 
 
 @pytest.mark.parametrize("tick, expected_done", [

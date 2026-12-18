@@ -39,6 +39,7 @@ from src.portfolio_ace_m import (
 from src.daemon.common import (
     PROJECT_ROOT,
     _load_calendar,
+    _sleep_until_slice,
     _entry_amount_text,
     _floor_buy_quantity_by_amount,
     _fmt_wan,
@@ -80,7 +81,7 @@ from src.daemon.qmt import (
     _qmt_lock,
     _strategy_only_market_value,
 )
-from src.quote_freshness import auction_open_quote_block
+from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, auction_open_quote_block
 from src.daemon.orders import _confirm_fill, _try_cancel_order
 
 L_POV_END_TIME = datetime.time(10, 30)
@@ -779,6 +780,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     log = logger()
     deadline = open_buy_pov_submit_deadline(now_beijing())
     item = state["items"][0]
+    item.pop("open_quote_pending", None)  # 只反映本次执行；开盘行情还是竞价快照时下面重新标上
     lt = config.get("live_trade", {})
     chase = float(lt.get("pov_chase_cap", 0.02))
     part = float(lt.get("pov_participation", 0.10))
@@ -809,9 +811,12 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         # 行情过时不拿旧行情判断开盘涨停（判成涨停就当天放弃L），下一片再查（2026-12-11起）。
         quote = quotes.get(code)
         name = str(signal.get("name", ""))
-        if buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME,
-                                item) is not None:
-            _l_note_slice(item, "stale_quote")
+        blocked = buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item, open_retry=True)
+        if blocked is not None:
+            if blocked.retry_soon:
+                item["open_quote_pending"] = True  # 开盘头一分钟行情还是竞价快照：几秒后重查，不算一片
+            else:
+                _l_note_slice(item, "stale_quote")
             return
         _, open_px, upper = _l_opened_limit_up(quote, code, name)
         if not bool(getattr(quote, "suspended", False)) and (open_px <= 0 or upper <= 0):
@@ -847,8 +852,12 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         _l_note_slice(item, "no_quote")
         return
     # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
-    if buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item) is not None:
-        _l_note_slice(item, "stale_quote")
+    blocked = buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item, open_retry=True)
+    if blocked is not None:
+        if blocked.retry_soon:
+            item["open_quote_pending"] = True  # 开盘头一分钟行情还是竞价快照：几秒后重查，不算一片
+        else:
+            _l_note_slice(item, "stale_quote")
         return
     limit_up, first_open, upper = _l_opened_limit_up(quote, code, name)
     if not int(item.get("auction_filled_qty", 0) or 0):
@@ -1076,6 +1085,7 @@ def _l_pov_worker() -> None:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         broker_cfg = config.get("broker", {})
         today_str = today_beijing().strftime("%Y%m%d")
+        open_retries = 0
         while True:
             now = now_beijing()
             with _l_state_lock:
@@ -1098,6 +1108,7 @@ def _l_pov_worker() -> None:
                 continue
             _l_pov_round(state, broker_cfg, config, today_str)
             with _l_state_lock:
+                retry_soon = bool(item.pop("open_quote_pending", False))
                 remaining = (float(item.get("target_amount", 0.0) or 0.0) - float(item.get("auction_cost", 0.0) or 0.0)
                              - float(item.get("cost_amt", 0.0) or 0.0))
                 if item.get("stage") == "pov" and item.get("ts_code") and remaining < 1.0:
@@ -1108,12 +1119,17 @@ def _l_pov_worker() -> None:
                 _l_save_state(state)
                 if item.get("done"):
                     return
+            if retry_soon and open_retries < OPEN_QUOTE_MAX_RETRIES:
+                # 开盘头一分钟行情还是09:25竞价快照：几秒后重查，09:31起按原来的行情过时处理（2026-12-18起）
+                open_retries += 1
+                time.sleep(OPEN_QUOTE_RETRY_SECONDS)
+                continue
             now2 = now_beijing()
             base = datetime.datetime.combine(now2.date(), L_POV_START_TIME, tzinfo=now2.tzinfo)
             k = int((now2 - base).total_seconds() // 300) + 1
             nxt = min(base + datetime.timedelta(seconds=k * 300),
                       datetime.datetime.combine(now2.date(), L_POV_END_TIME, tzinfo=now2.tzinfo))
-            time.sleep(max(1.0, (nxt - now_beijing()).total_seconds()))
+            _sleep_until_slice(nxt, minimum=1.0)  # 按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
     except Exception as exc:
         log.error("[L POV] 线程异常退出（不影响ACE和M；已成交部分以券商为准，收盘对账核对）：%s", exc)
 

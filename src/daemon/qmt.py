@@ -18,7 +18,14 @@ from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
-from src.quote_freshness import QuoteBlock, buy_quote_block, quote_timestamp
+from src.quote_freshness import (
+    OPEN_QUOTE_RETRY_SECONDS,
+    OPEN_QUOTE_WAIT_END,
+    QuoteBlock,
+    buy_quote_block,
+    opening_auction_quote_pending,
+    quote_timestamp,
+)
 from src.broker_execution_service import IntentBrokerExecutionService
 from src.qmt_adapter import ACTIVE_ORDER_STATUSES, BrokerPositionsUnknownError
 from src.trade_recovery import RecoveryOutcome, TradeRecoveryCoordinator, normalize_broker_positions
@@ -2490,10 +2497,26 @@ def buy_quote_stale_skip(
     quote: Any,
     resume: str,
     item: dict[str, Any] | None = None,
+    *,
+    open_retry: bool = False,
 ) -> QuoteBlock | None:
-    """按该股票的可信时间戳判断能否使用实时价买入。"""
+    """按该股票的可信时间戳判断能否使用实时价买入。
+
+    open_retry=True（ACE/M/L开盘补仓）：09:31前行情还停在当日09:25竞价快照时，返回retry_soon=True的拦截，
+    不推送、不计跳过，由调用方几秒后重查（2026-12-18起）；时效标准不变，09:31起按原来的行情过时处理。
+    """
     now = now_beijing()
     block = buy_quote_block(quote, now)
+    if block is not None and open_retry and opening_auction_quote_pending(quote, now):
+        if item is None or not item.get("open_quote_wait_logged"):
+            stamp = quote_timestamp(quote)
+            logger().info("[开盘行情待更新] %s %s %s 行情还停在开盘竞价快照（行情%s，检查%s），每%.0f秒重查，"
+                          "最晚到%s；拿到连续竞价行情就照常挂单。", path, ts_code, name,
+                          stamp.strftime("%H:%M:%S") if stamp else "?", now.strftime("%H:%M:%S"),
+                          OPEN_QUOTE_RETRY_SECONDS, OPEN_QUOTE_WAIT_END.strftime("%H:%M:%S"))
+            if item is not None:
+                item["open_quote_wait_logged"] = True
+        return QuoteBlock("开盘行情还停在竞价快照", block.age, retry_soon=True)
     if block is not None:
         # 单独解析两个字段，仅留诊断证据。禁止选较新的字段绕过原来的时效拦截。
         raw = getattr(quote, "raw", None)

@@ -15,7 +15,7 @@ import threading
 import time
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 import sys as _sys
 import platform as _platform
 
@@ -24,6 +24,7 @@ from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.execution_completion_tracker import ExecutionCompletionTracker
 from src.market_rules import normalize_ts_code
+from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS
 
 
 # 项目根目录。本文件在 src/daemon/ 下，所以是 parents[2]（原 scripts/trading_daemon.py 里是 parents[1]，同一个目录）。
@@ -531,6 +532,105 @@ def _floor_buy_quantity_by_amount(amount: float, price: float, lot_size: int = 1
     return max(quantity, 0)
 
 
+# 以下五个下单股数计算原在src/daemon/buy.py，2026-12-18为把buy.py控制在3000行内原样移到这里，buy.py照旧导入同名函数。
+def _effective_single_order_cap(live_cfg: dict[str, Any]) -> float:
+    """统一单笔限额语义：配置<=0表示不限额，由现金、仓位和流动性上限接管。"""
+    configured_cap = float(live_cfg.get("max_single_order_amount", 0) or 0)
+    return configured_cap if configured_cap > 0 else float("inf")
+
+
+def _calculate_pov_buy_quantity(
+    *,
+    target_amount: float,
+    hard_cap_amount: float,
+    confirmed_actual_amount: float,
+    available_cash: float,
+    cash_buffer: float,
+    slice_budget: float,
+    order_price: float,
+    lot_size: int = 100,
+) -> tuple[int, float, float, float]:
+    """按累计实际成交额计算一片POV买单。
+
+    返回(委托股数, 距本次目标的缺口, 距本次硬顶的空间, 本片金额上限)。
+    股数使用本片真实委托价计算，而不是最新价或09:20参考价，因此即使整笔按
+    委托上限价成交，“累计实际成交额+本片最坏成交额”也不会突破本次硬顶。
+    """
+    actual = max(float(confirmed_actual_amount or 0.0), 0.0)
+    target_gap = max(float(target_amount or 0.0) - actual, 0.0)
+    hard_room = max(float(hard_cap_amount or 0.0) - actual, 0.0)
+    cash_room = max(float(available_cash or 0.0) - float(cash_buffer or 0.0), 0.0)
+    order_amount_cap = min(
+        target_gap,
+        hard_room,
+        cash_room,
+        max(float(slice_budget or 0.0), 0.0),
+    )
+    quantity = _floor_buy_quantity_by_amount(order_amount_cap, order_price, lot_size)
+    return quantity, target_gap, hard_room, order_amount_cap
+
+
+def _pov_auction_share_for(sig_amt: float, lt: dict) -> float:
+    """竞价段占信号日成交额的比例——按信号日成交额分档(2026-07-16 用户观察+数据证实:
+    竞价占比随规模递减,75笔实测中位 2-5亿=2.41%/5-10亿=1.40%/>10亿=1.00%)。
+    档位取25分位×10%参与率(保守:四分之三的日子实际竞价参与率≤10%红线)。
+    tiers格式 [[信号日成交额上限(元), share], ...],兜底 pov_auction_share。"""
+    tiers = lt.get("pov_auction_share_tiers")
+    fallback = float(lt.get("pov_auction_share", 0.001))
+    if not isinstance(tiers, list):
+        return fallback
+    try:
+        for cap_amt, share in tiers:
+            if sig_amt <= float(cap_amt):
+                return float(share)
+        return float(tiers[-1][1])
+    except Exception:
+        return fallback
+
+
+def _e_auction_seed_quantity(*, capacity_amount: float, capacity_price: float,
+                             limit_price: float, hard_cap_amount: float,
+                             total_target_qty: int, lot_size: int = 100) -> int:
+    """E竞价股数：参考成交容量、最坏冻结资金和原计划股数分别约束。"""
+    if capacity_price <= 0 or limit_price <= 0 or lot_size <= 0:
+        return 0
+    return min(
+        _floor_buy_quantity_by_amount(capacity_amount, capacity_price, lot_size),
+        _floor_buy_quantity_by_amount(hard_cap_amount, limit_price, lot_size),
+        max(int(total_target_qty), 0) // lot_size * lot_size,
+    )
+
+
+def _pov_auction_seed_quantity(
+    *,
+    total_target_qty: int,
+    reference_price: float,
+    signal_day_amount: float,
+    live_cfg: dict[str, Any],
+    lot_size: int = 100,
+) -> tuple[int, float, float]:
+    """计算正常09:20竞价种子单，返回(竞价股数、竞价金额容量、参与比例)。
+
+    这里只负责“竞价买多少”；本次目标减去竞价真实成交额后的缺口由POV负责。
+    信号日成交额缺失时无法可靠计算竞价容量，竞价段按0股fail-closed，完整目标
+    交给开盘后POV；绝不能把本次目标股数误当成竞价挂单量。异常错过整个竞价
+    窗口的场景同样以auction_planned_qty=0把全部实际金额缺口交给POV。
+    """
+
+    target_qty = max(int(total_target_qty or 0), 0)
+    ref_price = max(float(reference_price or 0.0), 0.0)
+    sig_amount = max(float(signal_day_amount or 0.0), 0.0)
+    lot = max(int(lot_size or 100), 1)
+    if target_qty <= 0 or ref_price <= 0 or sig_amount <= 0:
+        return 0, 0.0, 0.0
+    share = _pov_auction_share_for(sig_amount, live_cfg)
+    auction_cap = sig_amount * share
+    if target_qty * ref_price <= auction_cap:
+        return target_qty, auction_cap, share
+    auction_qty = int(auction_cap // ref_price // lot) * lot
+    return max(auction_qty, 0), auction_cap, share
+
+
 def to_float(value: Any, default: float = 0.0) -> float:
     try:
         if value is None or value == "":
@@ -721,6 +821,27 @@ def _sleep_until_beijing(target: datetime.time, *, max_wait: float = 300.0) -> N
             )
             return
         time.sleep(min(wait, remaining_budget, 0.2))
+
+
+def _sleep_until_slice(target: datetime.datetime, *, minimum: float = 0.0) -> None:
+    """按固定时点分片的线程（ACE/L/M开盘补仓）睡到下一片：先睡到点附近，再按墙钟复核确实到点。
+
+    time.sleep醒来时墙钟可能还差几毫秒没到点（Windows墙钟约15.6毫秒跳一次）。按早醒的时刻算出的
+    本片截止就是本片开始时间，单子送到时已过期（2026-12-18 ACE 09:35、09:40两片没发出去）。
+    """
+    wait = (target - now_beijing()).total_seconds()
+    if wait > 0 or minimum > 0:
+        time.sleep(max(wait, minimum))
+    _sleep_until_beijing(target.time(), max_wait=5.0)
+
+
+def _retry_open_quote_waiting(run: Callable[[list], list], waiting: list) -> None:
+    """开盘头一分钟行情还停在09:25竞价快照的标的：每隔几秒只重跑它们，09:31起按原来的行情过时处理（2026-12-18起）。"""
+    for _ in range(OPEN_QUOTE_MAX_RETRIES):
+        if not waiting:
+            return
+        time.sleep(OPEN_QUOTE_RETRY_SECONDS)
+        waiting = run(waiting)
 
 
 def _load_qmt_last_success() -> dict[str, Any]:
