@@ -198,7 +198,7 @@ def test_ace_pov_never_submits_with_suspended_or_inconsistent_open():
 
 def test_timestamp_conflict_logs_both_without_bypassing_stale_guard():
     from src.daemon import qmt
-    item = dict(ACE_ITEM, slice_no=0)
+    item = dict(ACE_ITEM, slice_no=0, open_ladder_done=True)  # 开盘阶梯挂单没挂上之后（2026-12-18起）
     tick = ms(9, 25, 0)
     snapshot = quote(tick, last_price=21.5, open_price=21.5)
     snapshot.raw.update(timetag="20261211 09:30:09", private_data="DO_NOT_LOG")
@@ -218,7 +218,8 @@ def test_timestamp_conflict_logs_both_without_bypassing_stale_guard():
 
 
 def test_ace_first_slice_reports_actual_auction_time_and_keeps_first_budget():
-    item = dict(ACE_ITEM, slice_no=0)
+    # 开盘阶梯挂单没挂上之后（2026-12-18起）回到原来的第一片：行情还是竞价快照就重查，不按旧价挂
+    item = dict(ACE_ITEM, slice_no=0, open_ladder_done=True)
     submit = Mock()
     _adapter, notify, slice_log = _ace_slice(item, ms(9, 25, 2), now=at(9, 30, 10), submit=submit)
     submit.assert_not_called()
@@ -416,9 +417,10 @@ def test_l_does_not_judge_open_limit_up_with_stale_quote():
 
 @pytest.mark.parametrize("run_round", [_m_round, _l_round])
 def test_first_opening_pov_does_not_trade_from_the_0925_auction_tick(run_round):
+    # 开盘阶梯挂单没挂上之后（2026-12-18起）回到原来的第一片：行情还是竞价快照就重查，不按旧价挂
     item = {"stage": "pov", "ts_code": "300001.SZ", "name": "模拟", "target_amount": 100_000.0,
             "auction_filled_qty": 400, "auction_open_price": 10.0, "auction_cost": 4000.0,
-            "last_market_amount": 50_000.0}
+            "last_market_amount": 50_000.0, "open_ladder_done": True}
     quotes = {"300001.SZ": quote(ms(9, 25), last_price=10.0, open_price=10.0, upper_limit=12.0, amount=2.0e7)}
     adapter, notify = run_round(item, quotes, now=at(9, 30, 10))
     adapter.place_order.assert_not_called()

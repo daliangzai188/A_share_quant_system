@@ -10,6 +10,9 @@ QMT内置行情的timetag是这只股票最近一笔行情的时间（收盘后�
   （12-15、12-18两天开盘补仓的4只票都是），原来直接等到09:35那一片，12-18 L因此没在开盘价附近补齐缺口。
   ACE/M/L开盘补仓改成09:31前每OPEN_QUOTE_RETRY_SECONDS秒重查，拿到连续竞价行情（时效标准不变）就挂单；
   到09:31仍是竞价快照才按行情过时处理（推送、计跳过、等下一片）。
+- 开盘第一片阶梯挂单（2026-12-18起，用户同意）：开盘价在09:25竞价时就定了，第一片不等行情更新，09:30:00起
+  按开盘价+2% → 开盘价 → 开盘价−2%从高到低各试一次（src/market_rules.open_ladder_prices）。这里只判断开盘价
+  能不能用（当日09:25以后的竞价结果）；三档都被拒或没发出，再回到上面的行情重查。
 只做判断，不下单、不推送。
 """
 from __future__ import annotations
@@ -127,6 +130,14 @@ def opening_auction_quote_pending(quote: Any, now: datetime.datetime | None = No
     stamp = quote_timestamp(quote)
     return (stamp is not None and stamp.date() == current.date()
             and OPEN_AUCTION_RESULT <= stamp.time() < session_open)
+
+
+def open_ladder_ready(quote: Any, now: datetime.datetime | None = None) -> bool:
+    """开盘第一片阶梯挂单可以开始：现在是09:30:00~09:31:00，这只票有当日09:25以后的竞价结果（开盘价已定）。"""
+    current = _beijing_time(now)
+    if not (CONTINUOUS_SESSIONS[0][0] <= current.time() < OPEN_QUOTE_WAIT_END):
+        return False
+    return quote is not None and auction_open_quote_block(quote, current) is None
 
 
 def auction_open_quote_block(quote: Any, now: datetime.datetime | None = None) -> QuoteBlock | None:

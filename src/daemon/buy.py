@@ -16,16 +16,22 @@ from typing import Any
 from src.config_check import new_entry_block_reason
 from src.e_signal_inputs import e_position_block_reason
 from qmt_inner.protocol import broker_rejection_message
-from src.market_rules import open_buy_pov_submit_deadline, pov_buy_limit
-from src.quote_freshness import auction_indication_quote_block
+from src.market_rules import next_open_buy_pov_slice, open_buy_pov_submit_deadline, open_ladder_prices, pov_buy_limit
+from src.quote_freshness import auction_indication_quote_block, open_ladder_ready
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
 from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits
 from src.daemon.common import (
     E_CAPACITY_FILE,
     LEGACY_E_CAPACITY_FILE,
+    LADDER_PLACED,
+    LADDER_STOP,
+    POV_FIRST_SLICE_TIME,
     PROJECT_ROOT,
     _calculate_pov_buy_quantity,
+    _ladder_hold_seconds,
+    _ladder_outcome,
+    _run_open_ladder,
     _e_auction_seed_quantity,
     _effective_single_order_cap,
     _pov_auction_seed_quantity,
@@ -1498,7 +1504,7 @@ def _limited_c_committed_cost(item, broker_positions, actual: float) -> float:
 
 def _pov_submit_buy_slice(
     it, broker_cfg, today_str, log, lot_size, actual_amount, OrderRequest, qty, last, ts_code, name_s, price,
-    target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline="",
+    target_amount, slice_no, budget, open_p, order_amount_cap, submit_deadline="", source_key="", ladder_step=0,
 ):
     """提交一片买入POV委托，确认成交（未成撤单再确认终态），累计实际成交额并判断是否完成（从 _pov_execute_slice 拆出，语句原样）。"""
     request = OrderRequest(
@@ -1511,7 +1517,7 @@ def _pov_submit_buy_slice(
         signal_date=str(it.get("signal_date", "")),
         planned_exit_date=str(it.get("planned_exit_date", "")),
         purpose="OPEN",
-        source_key=f"BUY_POV|{today_str}|{ts_code}|{slice_no + 1}",
+        source_key=source_key or f"BUY_POV|{today_str}|{ts_code}|{slice_no + 1}",
         submit_deadline=submit_deadline,
         metadata={
             "execution_channel": "买入POV",
@@ -1525,8 +1531,11 @@ def _pov_submit_buy_slice(
         adapter = _qmt_get(broker_cfg)
     result = adapter.place_order(request)
     if not result.accepted:
-        log.error("❌ [POV] %s 片%d提交失败：%s（%d股，委托%.2f，取价时最新%.2f，开盘%.2f）",
-                  ts_code, slice_no + 1, result.message, qty, price, last, open_p)
+        if ladder_step:
+            it["_ladder_result"] = _ladder_outcome(False, result.message)
+        (log.warning if ladder_step else log.error)(
+            "❌ [POV] %s 片%d%s提交失败：%s（%d股，委托%.2f，取价时最新%.2f，开盘%.2f）", ts_code, slice_no + 1,
+            f"开盘阶梯第{ladder_step}档" if ladder_step else "", result.message, qty, price, last, open_p)
         _pov_log_slice(_pov_slice_row(it, last_price=last, order_qty=qty, note=f"提交失败:{result.message}"))
         return True, None
     oid = str(result.order_id or "")
@@ -1535,7 +1544,7 @@ def _pov_submit_buy_slice(
         oid,
         qty,
         f"POV片{slice_no + 1}",
-        timeout_sec=90,
+        timeout_sec=_ladder_hold_seconds(submit_deadline, 90) if ladder_step else 90,  # 阶梯挂单挂到下一片前
         poll_sec=5,
     )
     if fill.filled_qty < qty and not fill.is_terminal:
@@ -1551,6 +1560,8 @@ def _pov_submit_buy_slice(
         )
     fq = int(fill.filled_qty or 0)
     fp = float(fill.avg_price) if float(getattr(fill, "avg_price", 0) or 0) > 0 else last
+    if ladder_step:
+        it["_ladder_result"] = _ladder_outcome(True, "", fq, getattr(fill, "status_code", None))
     confirmed_after = actual_amount
     if fq > 0:
         it["filled_qty"] = int(it.get("filled_qty", 0)) + fq
@@ -1611,6 +1622,46 @@ def _pov_quote_blocked(it: dict[str, Any], ts_code: str, name_s: str, quote: Any
     return True
 
 
+def _pov_open_ladder(it: dict[str, Any], broker_cfg: dict, log: Any, quote: Any, ctx: dict[str, Any]) -> None:
+    """开盘第一片阶梯挂单（2026-12-18起，用户同意）：开盘价09:25就定了，不等QMT行情更新，09:30:00起按
+    开盘价+2% → 开盘价 → 开盘价−2%从高到低各试一次，券商明确拒单才试下一档，同一时间只有一张单。
+    受理的那一档确认成交，没成交挂到下一片前15秒再撤（开盘冲高常在第2分钟回落），之后09:35:10起的片照常补。
+    三档都被拒、没发出或没有可挂的档，回到原来的第一片：09:31前每2秒重查行情，拿到连续竞价行情按现价挂。
+    """
+    from src.broker_adapter import OrderRequest
+
+    ts_code, name_s = str(it["ts_code"]), str(it.get("name", ""))
+    prices = open_ladder_prices(ctx["open_p"], ctx["chase"], float(getattr(quote, "upper_limit", 0.0) or 0.0),
+                                float(getattr(quote, "lower_limit", 0.0) or 0.0))
+
+    def try_price(price: float, step: int) -> str:
+        qty, _gap, _room, amount_cap = _calculate_pov_buy_quantity(
+            target_amount=ctx["target"], hard_cap_amount=ctx["hard_cap"], confirmed_actual_amount=ctx["actual"],
+            available_cash=ctx["cash"], cash_buffer=ctx["cash_buffer"], slice_budget=ctx["budget"],
+            order_price=price, lot_size=ctx["lot"],
+        )
+        if qty < ctx["lot"] or ctx["actual"] + qty * price > ctx["hard_cap"] + 1e-6 or st_open_forbidden(ts_code, name_s):
+            return LADDER_STOP
+        it.pop("_ladder_result", None)
+        _pov_submit_buy_slice(
+            it, broker_cfg, ctx["today"], log, ctx["lot"], ctx["actual"], OrderRequest, qty, ctx["last"], ts_code,
+            name_s, price, ctx["target"], 0, ctx["budget"], ctx["open_p"], amount_cap, ctx["deadline"],
+            source_key=f"BUY_POV|{ctx['today']}|{ts_code}|1|LADDER{step}", ladder_step=step,
+        )
+        return str(it.pop("_ladder_result", LADDER_STOP))
+
+    outcome = _run_open_ladder(prices, try_price)
+    it["open_ladder_done"] = True
+    if outcome == LADDER_PLACED:
+        return
+    it["slice_no"] = 0
+    it["open_quote_pending"] = True
+    text = "没有可挂的档" if not prices else ("各档都被券商拒单" if outcome != LADDER_STOP else "没挂上")
+    log.warning("[POV] %s %s 开盘阶梯挂单%s（开盘%.2f，挂价%s），改为09:31前每2秒重查行情、按现价挂。",
+                ts_code, name_s, text, ctx["open_p"], "/".join(f"{x:.2f}" for x in prices) or "无")
+    _pov_log_slice(_pov_slice_row(it, open_price=ctx["open_p"], note=f"开盘阶梯挂单{text},改等行情"))
+
+
 def _pov_execute_slice(
     it: dict[str, Any],
     broker_cfg: dict,
@@ -1653,7 +1704,8 @@ def _pov_execute_slice(
         if quote is None:
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
-        if _pov_quote_blocked(it, ts_code, name_s, quote, slice_no):
+        ladder = slice_no == 0 and not it.get("open_ladder_done") and open_ladder_ready(quote, now_beijing())
+        if not ladder and _pov_quote_blocked(it, ts_code, name_s, quote, slice_no):
             return
         open_p = float(getattr(quote, "open_price", 0.0) or getattr(quote, "open", 0.0) or 0.0)
         if not math.isfinite(open_p) or open_p <= 0:
@@ -1731,6 +1783,11 @@ def _pov_execute_slice(
             _pov_log_slice(_pov_slice_row(it, last_price=last, budget=round(budget, 0),
                                           note="无现价或预算为0,本片跳过"))
             return
+        if ladder:
+            return _pov_open_ladder(it, broker_cfg, log, quote, dict(
+                open_p=open_p, chase=chase, target=target_amount, hard_cap=hard_cap_amount, actual=actual_amount,
+                cash=float(getattr(account, "available_cash", 0.0) or 0.0), cash_buffer=cash_buffer, budget=budget,
+                lot=lot_size, last=last, today=today_str, deadline=submit_deadline))
         if upper > 0 and last >= upper - 1e-6:
             _pov_log_slice(_pov_slice_row(it, last_price=last, note="涨停,不追,本片跳过"))
             return
@@ -1942,7 +1999,7 @@ def _finalize_expired_pov_for_startup() -> int:
 
 
 def _pov_worker() -> None:
-    """POV平滑段执行线程:09:30:10起每5分钟一片,10:30收口。
+    """POV平滑段执行线程:09:30:00开盘第一片阶梯挂单,之后09:35:10起每5分钟一片,10:30收口。
 
     礼让式QMT访问(短锁),与止盈线程同款;只做BUY,与卖出链路零交叠
     (平滑段10:30前结束,14:40撤买单/14:55平仓在其之后)。
@@ -1979,9 +2036,10 @@ def _pov_worker() -> None:
         lot_size = int(lt.get("round_lot_size", 100))
         today_str = today_beijing().strftime("%Y%m%d")
         end_dt = now_beijing().replace(hour=10, minute=30, second=0, microsecond=0)
-        base_dt = now_beijing().replace(hour=9, minute=30, second=10, microsecond=0)
-        log.info("POV平滑执行线程启动：每5分钟一片,参与率%.0f%%,首片基数%.0f%%,追价保护+%.0f%%,10:30收口。",
-                 part * 100, first_share * 100, chase * 100)
+        first_dt = now_beijing().replace(hour=POV_FIRST_SLICE_TIME.hour, minute=POV_FIRST_SLICE_TIME.minute,
+                                         second=0, microsecond=0)
+        log.info("POV平滑执行线程启动：09:30:00开盘第一片阶梯挂单,之后每5分钟一片,参与率%.0f%%,首片基数%.0f%%,"
+                 "追价保护+%.0f%%,10:30收口。", part * 100, first_share * 100, chase * 100)
         while True:
             now = now_beijing()
             state = _pov_load_state()
@@ -1994,8 +2052,8 @@ def _pov_worker() -> None:
                     _pov_finalize_item(it, log, "10:30收口,放弃剩余")
                 _pov_save_state(state)
                 return
-            if now < base_dt:
-                time.sleep(min((base_dt - now).total_seconds(), 60))
+            if now < first_dt:
+                time.sleep(min((first_dt - now).total_seconds(), 60))
                 continue
             # 当前处于某片时刻(或恢复启动晚到):立即执行一片
             def run_slices(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -2013,10 +2071,8 @@ def _pov_worker() -> None:
                 return waiting
 
             _retry_open_quote_waiting(run_slices, run_slices(todo))
-            # 对齐下一个5分钟网格，按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
-            now2 = now_beijing()
-            k = int((now2 - base_dt).total_seconds() // 300) + 1
-            _sleep_until_slice(min(base_dt + datetime.timedelta(seconds=k * 300), end_dt))
+            # 对齐下一个5分钟网格（第一片09:30:00之后是09:35:10），按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
+            _sleep_until_slice(min(next_open_buy_pov_slice(now_beijing()), end_dt))
     except Exception as e:
         log.error("POV平滑执行线程异常退出：%s", e)
         _notify("system_error", "❌ POV平滑执行线程异常",

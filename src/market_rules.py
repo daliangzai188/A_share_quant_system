@@ -334,11 +334,41 @@ def order_cancel_allowed(now: _dt.datetime) -> bool:
             or _dt.time(13, 0) <= clock < _dt.time(14, 57))
 
 
-def open_buy_pov_submit_deadline(now: _dt.datetime) -> str:
-    """冻结正在计算的开盘买入片截止，慢查询或重试不能把旧价格带进下一片。"""
+def next_open_buy_pov_slice(now: _dt.datetime) -> _dt.datetime:
+    """开盘买入补仓的下一片时点（09:35:10、09:40:10……10:30收口）。09:30:10之前（开盘第一片）一律是09:35:10。"""
     start = now.replace(hour=9, minute=30, second=10, microsecond=0)
     end = now.replace(hour=10, minute=30, second=0, microsecond=0)
     interval = 300
     slot = int(max((now - start).total_seconds(), 0.0)) // interval + 1
-    boundary = min(end, start + _dt.timedelta(seconds=slot * interval))
-    return boundary.strftime("%H:%M:%S")
+    return min(end, start + _dt.timedelta(seconds=slot * interval))
+
+
+def open_buy_pov_submit_deadline(now: _dt.datetime) -> str:
+    """冻结正在计算的开盘买入片截止，慢查询或重试不能把旧价格带进下一片。"""
+    return next_open_buy_pov_slice(now).strftime("%H:%M:%S")
+
+
+def open_ladder_prices(open_price: float, chase: float, upper: float = 0.0, lower: float = 0.0) -> list[float]:
+    """开盘第一片阶梯挂价（2026-12-18起，用户同意）：开盘价×(1+追价上限) → 开盘价 → 开盘价×(1−追价上限)。
+
+    交易所价格笼子只限制买价不能高于卖一价的102%（主板、创业板也可以是卖一价+0.1元），不限制挂低：
+    股价在开盘价以上时第一档就挂得上（现价在上限内立刻成交，高于上限就挂着等回落）；跌破开盘价时第一档
+    被拒，第二档开盘价、第三档再低2%接着试。从高到低、去掉取整后相同的档；不超过涨停价−0.01（同回测
+    “涨停买不进”），不低于跌停价。开盘价无效或开盘就涨停时返回空表。
+    """
+    try:
+        o, up, lo, rate = float(open_price or 0.0), float(upper or 0.0), float(lower or 0.0), float(chase or 0.0)
+    except (TypeError, ValueError, OverflowError):
+        return []
+    if not all(math.isfinite(x) for x in (o, up, lo, rate)) or o <= 0 or rate < 0:
+        return []
+    if up > 0 and o >= up - 1e-6:
+        return []
+    top = round_stock_price(up - PRICE_TICK) if up > 0 else math.inf
+    prices: list[float] = []
+    for raw in (o * (1 + rate), o, o * (1 - rate)):
+        price = min(round_stock_price(raw), top)
+        if price <= 0 or (lo > 0 and price < lo - 1e-9) or (prices and abs(price - prices[-1]) < 1e-9):
+            continue
+        prices.append(price)
+    return prices

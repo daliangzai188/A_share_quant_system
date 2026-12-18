@@ -835,6 +835,60 @@ def _sleep_until_slice(target: datetime.datetime, *, minimum: float = 0.0) -> No
     _sleep_until_beijing(target.time(), max_wait=5.0)
 
 
+# 开盘补仓第一片的时点：开盘价09:25就定了，阶梯挂单不等行情，09:30:00连续竞价一开始就挂（2026-12-18起）。
+# 之后的片仍按09:35:10、09:40:10……（src/market_rules.next_open_buy_pov_slice），10:30收口。
+POV_FIRST_SLICE_TIME = datetime.time(9, 30)
+LADDER_PLACED, LADDER_REJECTED, LADDER_STOP, LADDER_ALL_REJECTED = "placed", "rejected", "stop", "all_rejected"
+
+
+def _ladder_outcome(accepted: bool, message: Any, filled_qty: int = 0, status_code: Any = None) -> str:
+    """阶梯挂单一档的结果：券商明确拒单且零成交才能试下一档；受理了就按受理处理；没发出等别的原因停下。"""
+    if accepted:
+        return LADDER_REJECTED if int(filled_qty or 0) == 0 and status_code == 57 else LADDER_PLACED
+    return LADDER_REJECTED if str(message or "").startswith("BROKER_REJECTED") else LADDER_STOP
+
+
+LADDER_HOLD_MARGIN_SECONDS = 15
+
+
+def _ladder_hold_seconds(deadline: str, default: float) -> float:
+    """开盘阶梯挂单受理后挂多久：一直挂到下一片（本片截止）前15秒再撤，不短于原来一片的时长（2026-12-18起）。
+
+    开盘冲高的票常在第2分钟回落到开盘价+2%以内；挂60~90秒就撤会接不住（回放：第一档只挂1分钟，五年复利
+    164.6万倍降到128.8万倍；挂到09:35前与挂2分钟结果相同）。留15秒撤单、复查，09:35:10那一片照常补。
+    """
+    try:
+        hh, mm, ss = (int(x) for x in str(deadline).split(":"))
+        now = now_beijing()
+        until = now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+    except ValueError:
+        return float(default)
+    until -= datetime.timedelta(seconds=LADDER_HOLD_MARGIN_SECONDS)
+    return max(float(default), (until - now).total_seconds())
+
+
+def _restore_market_amount(item: dict, prev_amt: float) -> None:
+    """开盘阶梯挂单没挂上时还原成交额基线：回到原来的第一片仍按开盘以来的累计成交额算这一片。"""
+    if prev_amt > 0:
+        item["last_market_amount"] = prev_amt
+    else:
+        item.pop("last_market_amount", None)
+
+
+def _run_open_ladder(prices: list[float], try_price: Callable[[float, int], str]) -> str:
+    """开盘第一片阶梯挂单：按价格从高到低每档只试一次，同一时间只有一张单（2026-12-18起，用户同意）。
+
+    try_price(价格, 第几档) 必须等这一档有了确定结果才返回：LADDER_REJECTED（券商明确拒单、零成交，才试下一档）、
+    LADDER_PLACED（受理了，成交、撤单都已处理完）或 LADDER_STOP（没发出、结果不明或别的原因，不再往下试）。
+    返回最后一档的结果；全部被拒返回 LADDER_ALL_REJECTED，没有可挂的档也算全部被拒。
+    """
+    for step, price in enumerate(prices, 1):
+        outcome = try_price(price, step)
+        if outcome != LADDER_REJECTED:
+            return outcome
+    return LADDER_ALL_REJECTED
+
+
 def _retry_open_quote_waiting(run: Callable[[list], list], waiting: list) -> None:
     """开盘头一分钟行情还停在09:25竞价快照的标的：每隔几秒只重跑它们，09:31起按原来的行情过时处理（2026-12-18起）。"""
     for _ in range(OPEN_QUOTE_MAX_RETRIES):

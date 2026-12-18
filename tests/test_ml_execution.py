@@ -97,7 +97,9 @@ def test_reselect_or_rejection_preserves_original_cap_after_restart(market, reje
     adapter.query_account = lambda: SimpleNamespace(total_asset=110_000, available_cash=110_000)
     item = pov_order(case, adapter)
     assert item["target_amount"] == pytest.approx(44_775)
-    assert (adapter.orders[-1].ts_code, adapter.orders[-1].quantity) == ("300200.SZ", 4400)
+    # 竞价没成交也走开盘阶梯挂单，第一档=开盘价+2%，股数按这一档价格算（2026-12-18起）
+    assert (adapter.orders[-1].ts_code, adapter.orders[-1].quantity) == ("300200.SZ", 4300)
+    assert adapter.orders[-1].source_key.endswith("|1|LADDER1")
 
 
 @pytest.mark.parametrize("source", ["plan", "finalized", "select", "filled"])
@@ -119,7 +121,9 @@ def test_missing_m_auction_recovers_from_plan_or_l_state(market, source):
     case._run(buy_m.job_m_after_auction, adapter, now=RESULT, positions=positions)
     item = pov_order(case, adapter, positions=positions)
     assert item["target_amount"] == pytest.approx(44_775)
-    assert (adapter.orders[-1].ts_code, adapter.orders[-1].quantity) == ("300200.SZ", 4400)
+    # 竞价没成交也走开盘阶梯挂单，第一档=开盘价+2%，股数按这一档价格算（2026-12-18起）
+    assert (adapter.orders[-1].ts_code, adapter.orders[-1].quantity) == ("300200.SZ", 4300)
+    assert adapter.orders[-1].source_key.endswith("|1|LADDER1")
 
 
 @pytest.mark.parametrize("scenario, expected", [

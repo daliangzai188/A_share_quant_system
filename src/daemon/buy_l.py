@@ -22,7 +22,10 @@ from typing import Any
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
-from src.market_rules import BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment, open_buy_pov_submit_deadline
+from src.market_rules import (
+    BOARD_LOT_SHARES, STAR_MIN_ORDER_SHARES, market_segment, next_open_buy_pov_slice, open_buy_pov_submit_deadline,
+    open_ladder_prices,
+)
 from src.broker_execution_service import release_next_order_job
 from src.portfolio_ace_m import (
     CL_LEGS,
@@ -37,8 +40,15 @@ from src.portfolio_ace_m import (
     position_in_family,
 )
 from src.daemon.common import (
+    LADDER_PLACED,
+    LADDER_STOP,
+    POV_FIRST_SLICE_TIME,
     PROJECT_ROOT,
+    _ladder_hold_seconds,
+    _ladder_outcome,
     _load_calendar,
+    _restore_market_amount,
+    _run_open_ladder,
     _sleep_until_slice,
     _entry_amount_text,
     _floor_buy_quantity_by_amount,
@@ -81,11 +91,13 @@ from src.daemon.qmt import (
     _qmt_lock,
     _strategy_only_market_value,
 )
-from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, auction_open_quote_block
+from src.quote_freshness import (
+    OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, auction_open_quote_block, open_ladder_ready,
+)
 from src.daemon.orders import _confirm_fill, _try_cancel_order
 
 L_POV_END_TIME = datetime.time(10, 30)
-L_POV_START_TIME = datetime.time(9, 30, 10)
+L_POV_START_TIME = POV_FIRST_SLICE_TIME  # 09:30:00开盘第一片阶梯挂单，之后09:35:10起每5分钟一片（2026-12-18起）
 _l_state_lock = threading.RLock()
 _l_pov_thread: threading.Thread | None = None
 _l_pending_auction: dict[str, Any] = {}
@@ -582,13 +594,13 @@ def job_l_premarket_buy() -> None:
         if qty <= 0:
             item["stage"] = "pov"
             item["note"] = "竞价时可用资金被ACE涨停价预挂单冻结，一手都挂不了"
-            log.warning("[L] %s %s 竞价时可用资金被ACE涨停价预挂单冻结，一手都挂不了；开盘没涨停则09:30:10起按可用资金走POV。",
+            log.warning("[L] %s %s 竞价时可用资金被ACE涨停价预挂单冻结，一手都挂不了；开盘没涨停则09:30起按可用资金走POV。",
                         code, name)
         elif not ok:
             item["stage"] = "pov"
             item["note"] = f"竞价预挂未受理：{message}"
             log.error("[L] %s %s 竞价预挂未受理：%s（%d股，限价%.2f，需%.2f，核定可用%.2f），"
-                      "开盘没涨停则09:30:10起走POV。", code, name, message, qty, price, qty * price,
+                      "开盘没涨停则09:30起走POV。", code, name, message, qty, price, qty * price,
                       budget["auction_available"])
         else:
             item["auction_order_id"] = order_id
@@ -601,7 +613,7 @@ def job_l_premarket_buy() -> None:
                          "L竞价资金被ACE冻结，转开盘后POV" if qty <= 0 else "L竞价未受理，转开盘后POV")
         note = ("方案甲停手期" if _ace_gate_mode_for(today_str) == "REDUCED" else "ACE正常期") + \
             ("" if item["l_allowed"] else f"、L自身停手基础目标{L_SELF_STOP_TARGET_PCT:.0%}") + ("" if streak >= 1.0 else "、连亏降仓×%.1f" % streak)
-        rest = ("；竞价先挂%d股（ACE按涨停价预挂，暂时多冻结了资金），缺口09:30:10起按实际成交额和可用资金走POV" % qty
+        rest = ("；竞价先挂%d股（ACE按涨停价预挂，暂时多冻结了资金），缺口09:30起按实际成交额和可用资金走POV" % qty
                 if cash_limited and qty > 0 else "")
         budget_text = "预算%s（%s，规则比例上限%.2f%%）" % (_entry_amount_text(budget["amount"], total_asset), note,
                                                     budget["pct"] * 100)
@@ -614,14 +626,14 @@ def job_l_premarket_buy() -> None:
         elif qty <= 0:
             _notify("buy_result", "⏳ L竞价没挂，等开盘后POV",
                     f"策略=L {code} {name}：此刻可用资金被ACE按涨停价预挂的买单冻结，竞价一手都挂不了；{budget_text}；"
-                    f"开盘没涨停则09:30:10起按目标金额和可用资金走POV，限价不超过开盘价+2%；"
+                    f"开盘没涨停则09:30起按目标金额和可用资金走POV，限价不超过开盘价+2%；"
                     f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
     except Exception as exc:
         log.error("[L] 集合竞价预挂异常（L今日不开仓，不影响ACE和M）：%s", exc)
 
 
 def job_l_after_auction() -> None:
-    """09:26 确认竞价结果，处理竞价残单；新买单由 09:30:10 起的 POV 执行。"""
+    """09:26 确认竞价结果，处理竞价残单；新买单由 09:30 起的 POV 执行。"""
     log = logger()
     today_str = today_beijing().strftime("%Y%m%d")
     try:
@@ -851,8 +863,15 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     if quote is None:
         _l_note_slice(item, "no_quote")
         return
+    auction_open = float(item.get("auction_open_price", 0.0) or 0.0)
+    # 阶梯挂价的开盘价：竞价成交价，竞价没成交就用当天09:25竞价结果里的开盘价（open_ladder_ready已核对时间）
+    ladder_open = auction_open or float(getattr(quote, "open_price", 0.0) or 0.0)
+    ladder = (not int(item.get("slice_no", 0) or 0) and not item.get("open_ladder_done") and ladder_open > 0
+              and open_ladder_ready(quote, now_beijing()))
     # 行情过时不按旧价挂单，也不更新成交额基线，行情恢复后下一片按这段时间的真实成交额补回（2026-12-11起）。
-    blocked = buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item, open_retry=True)
+    # 开盘第一片阶梯挂单例外：只用09:25就定了的开盘价挂，不用旧行情价（2026-12-18起，用户同意）。
+    blocked = None if ladder else buy_quote_stale_skip("L开盘补仓", code, name, quote, L_STALE_RESUME, item,
+                                                       open_retry=True)
     if blocked is not None:
         if blocked.retry_soon:
             item["open_quote_pending"] = True  # 开盘头一分钟行情还是竞价快照：几秒后重查，不算一片
@@ -868,7 +887,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             item["done"], item["done_reason"] = True, "L首选开盘涨停（按回测口径买不进），不递补"
             log.info("[L] %s %s %s", code, name, item["done_reason"])
             return
-    open_px = first_open or float(item.get("auction_open_price", 0.0) or 0.0)
+    open_px = (ladder_open if ladder else first_open) or auction_open
     item["open_price"] = open_px
     last = float(getattr(quote, "last_price", 0.0) or 0.0)
     filled_amount = float(item.get("auction_cost", 0.0) or 0.0) + float(item.get("cost_amt", 0.0) or 0.0)
@@ -884,7 +903,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     # 委托价和没取整的上限比，开盘价×1.02 向上取整时卖一价一到上限就整片跳过，现价在上限内也补不上）
     cap_price = _round_stock_price(open_px * (1 + chase))
     price = _round_stock_price(min(x for x in (ask1 or last, cap_price, upper - 0.01) if x > 0))
-    if last >= upper - 1e-6 or last > cap_price + 1e-6:
+    if not ladder and (last >= upper - 1e-6 or last > cap_price + 1e-6):
         log.info("[L POV] %s 现价%.2f超过开盘价+%.0f%%（上限%.2f）或涨停，本片不追。", code, last, chase * 100, cap_price)
         _l_note_slice(item, "over_chase", last=last, cap=cap_price, pct=chase, limit_up=last >= upper - 1e-6)
         return
@@ -895,6 +914,10 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     slice_amount = min(remaining, max(part * flow, 0.0))
     by_flow = _l_buy_quantity(code, slice_amount, price)
     qty = _l_cash_capped_quantity(code, by_flow, price, account, config)   # 2026-12-02：不超过此刻可用资金
+    if qty > 0 and ladder:   # 按成交额和资金这一片买得到才走阶梯；买不到一手照原来记原因、等下一片
+        if not _l_open_ladder(item, broker_cfg, config, account, quote, today_str, deadline, chase, slice_amount):
+            _restore_market_amount(item, prev_amt)
+        return
     if qty <= 0:
         if _l_buy_quantity(code, remaining, price) <= 0:
             item["done"], item["done_reason"] = True, "剩余目标不足最小申报量"
@@ -904,17 +927,57 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             _l_note_slice(item, "small_flow", flow=flow, pct=part)
         return
     item["slice_no"] = int(item.get("slice_no", 0)) + 1
+    _l_place_slice(item, broker_cfg, qty, price, today_str, deadline, f"L_POV|{today_str}|{code}|{item['slice_no']}")
+
+
+def _l_open_ladder(item: dict[str, Any], broker_cfg: dict, config: dict, account: Any, quote: Any, today_str: str,
+                   deadline: str, chase: float, slice_amount: float) -> bool:
+    """L开盘第一片阶梯挂单（2026-12-18起，用户同意）：竞价成交价就是开盘价，不等QMT行情更新，09:30:00起按
+    开盘价+2% → 开盘价 → 开盘价−2%从高到低各试一次，券商明确拒单才试下一档，同一时间只有一张单。
+    受理的那一档挂到下一片前15秒再撤（开盘冲高常在第2分钟回落）；各档都被拒、没发出或没有可挂的档，回到行情重查（09:31前每2秒）。
+    """
+    code, name = str(item["ts_code"]), str(item.get("name", ""))
+    prices = open_ladder_prices(float(item["open_price"]), chase, float(getattr(quote, "upper_limit", 0.0) or 0.0),
+                                float(getattr(quote, "lower_limit", 0.0) or 0.0))
+    item["slice_no"] = 1
+
+    def try_price(price: float, step: int) -> str:
+        qty = _l_cash_capped_quantity(code, _l_buy_quantity(code, slice_amount, price), price, account, config)
+        if qty <= 0:
+            return LADDER_STOP
+        return _l_place_slice(item, broker_cfg, qty, price, today_str, deadline,
+                              f"L_POV|{today_str}|{code}|1|LADDER{step}", ladder_step=step)
+
+    outcome = _run_open_ladder(prices, try_price)
+    item["open_ladder_done"] = True
+    if outcome == LADDER_PLACED:
+        return True
+    item["slice_no"] = 0
+    item["open_quote_pending"] = True  # 回到行情重查：09:31前每2秒查，拿到连续竞价行情按现价挂
+    logger().warning("[L POV] %s %s 开盘阶梯挂单没挂上（%s，挂价%s），改为09:31前每2秒重查行情、按现价挂。", code, name,
+                     outcome, "/".join(f"{x:.2f}" for x in prices) or "无")
+    _l_note_slice(item, "ladder_missed", outcome=outcome)
+    return False
+
+
+def _l_place_slice(item: dict[str, Any], broker_cfg: dict, qty: int, price: float, today_str: str, deadline: str,
+                   source_key: str, ladder_step: int = 0) -> str:
+    """提交一片L补仓买单并确认成交（没成交撤单再复查）；返回阶梯挂单用的结果（成交与否都记进收口汇总）。"""
+    log = logger()
+    code, name = str(item["ts_code"]), str(item.get("name", ""))
     ok, order_id, message = _l_submit_buy(
         broker_cfg, ts_code=code, name=name, qty=qty, price=price, signal_date=str(item.get("signal_date", "")),
         today_str=today_str, exit_date=str(item.get("exit_date", "")),
-        source_key=f"L_POV|{today_str}|{code}|{item['slice_no']}", channel="买入POV", submit_deadline=deadline)
+        source_key=source_key, channel="买入POV", submit_deadline=deadline)
     if not ok:
-        log.error("[L POV] %s 第%d片未受理：%s", code, item["slice_no"], message)
-        _l_note_slice(item, "rejected", message=str(message)[:40])
-        return
+        (log.warning if ladder_step else log.error)("[L POV] %s 第%d片%s未受理：%s", code, item["slice_no"],
+                                                     f"开盘阶梯第{ladder_step}档{price:.2f}" if ladder_step else "", message)
+        _l_note_slice(item, "ladder_rejected" if ladder_step else "rejected", message=str(message)[:40])
+        return _ladder_outcome(False, message)
     item.setdefault("order_ids", []).append(order_id)
     item.setdefault("pov_order_ids", []).append(order_id)
-    fill = _confirm_fill(broker_cfg, order_id, qty, "L买入POV", timeout_sec=60)
+    fill = _confirm_fill(broker_cfg, order_id, qty, "L买入POV",
+                         timeout_sec=_ladder_hold_seconds(deadline, 60) if ladder_step else 60)  # 阶梯挂单挂到下一片前
     if int(getattr(fill, "filled_qty", 0) or 0) < qty and not bool(getattr(fill, "is_terminal", False)):
         _try_cancel_order(broker_cfg, order_id, code)
         time.sleep(2)
@@ -933,6 +996,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         _l_note_slice(item, "filled", qty=fq, price=avg, traded_at=str(getattr(fill, "traded_at", "") or ""))
     else:
         _l_note_slice(item, "unfilled", price=price)
+    return _ladder_outcome(True, "", fq, getattr(fill, "status_code", None))
 
 
 def _l_note_slice(item: dict[str, Any], result: str, **detail: Any) -> None:
@@ -970,6 +1034,8 @@ _L_SLICE_WHY = {
     "no_cash": "可用资金暂时不够（ACE的买单还冻结着资金）",
     "rejected": "委托未受理",
     "unfilled": "委托后没成交，已撤单",
+    "ladder_rejected": "开盘阶梯挂单这一档被券商拒单（股价已低于这一档能申报的范围），改挂下一档",
+    "ladder_missed": "开盘阶梯挂单各档都没挂上，改为重查行情、按现价挂",
 }
 
 
@@ -1048,7 +1114,7 @@ def _l_fill_summary(item: dict[str, Any], reason: str) -> str:
         if got:
             why.append("成交的片：" + "、".join("%s %d股@%.2f" % (x["t"], int(x.get("qty", 0)), float(x.get("price", 0)))
                                              for x in got))
-        text += "没补上的原因（09:30:10起每5分钟一片，10:30收口，共%d片）：%s。" % (len(slices), "；".join(why))
+        text += "没补上的原因（09:30:00开盘第一片阶梯挂单，之后每5分钟一片，10:30收口，共%d片）：%s。" % (len(slices), "；".join(why))
     elif gap and item.get("stage") == "pov":
         text += "开盘后补仓一片都没执行到（可能是程序重启或行情异常），请看日志。"
     return text + "收口：%s。" % reason
@@ -1125,9 +1191,7 @@ def _l_pov_worker() -> None:
                 time.sleep(OPEN_QUOTE_RETRY_SECONDS)
                 continue
             now2 = now_beijing()
-            base = datetime.datetime.combine(now2.date(), L_POV_START_TIME, tzinfo=now2.tzinfo)
-            k = int((now2 - base).total_seconds() // 300) + 1
-            nxt = min(base + datetime.timedelta(seconds=k * 300),
+            nxt = min(next_open_buy_pov_slice(now2),  # 第一片09:30:00之后是09:35:10
                       datetime.datetime.combine(now2.date(), L_POV_END_TIME, tzinfo=now2.tzinfo))
             _sleep_until_slice(nxt, minimum=1.0)  # 按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
     except Exception as exc:

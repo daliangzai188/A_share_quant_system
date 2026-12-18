@@ -259,8 +259,9 @@ class LSizingBesideAceTests(unittest.TestCase):
         self.assertNotIn("last_market_amount", item)
         self._first_pov(adapter)
         order = adapter.orders[-1]
-        # 同样的累计成交额也可参与第一片，委托价看实时卖一/现价。
-        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 900, 10.5))
+        # 同样的累计成交额也可参与第一片；第一片先按开盘阶梯挂单第一档=开盘价+2%挂（2026-12-18起）。
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 900, 10.71))
+        self.assertTrue(order.source_key.endswith("|1|LADDER1"))
 
     def _first_pov(self, adapter):
         state = {"date": "20260921", "items": [self._item()]}
@@ -277,7 +278,7 @@ class LSizingBesideAceTests(unittest.TestCase):
         self.assertEqual((item["stage"], item["auction_cash_limited"]), ("pov", True))
         self.assertAlmostEqual(item["target_amount"], 16_500.0)
         self.assertIn("竞价没挂", notes[0][0])
-        self.assertIn("09:30:10", notes[0][1])
+        self.assertIn("09:30起", notes[0][1])
         adapter.quotes["300100.SZ"] = self._quote(open_price=10.5, last=10.5)
         adapter.account.update(available_cash=18_000.0, frozen_cash=0.0)
         self._at(td.job_l_after_auction, adapter, 9, 26)
@@ -285,7 +286,8 @@ class LSizingBesideAceTests(unittest.TestCase):
         self._first_pov(adapter)
         self.assertEqual(len(adapter.orders), 1)
         order = adapter.orders[0]
-        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 1500, 10.5))
+        # 竞价没挂也走开盘阶梯挂单：第一档=开盘价+2%（2026-12-18起）
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 1500, 10.71))
 
     def test_no_auction_order_and_open_limit_up_means_no_buy(self) -> None:
         adapter = self._adapter(available_cash=500.0, frozen_cash=99_500.0)

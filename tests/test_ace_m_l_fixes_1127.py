@@ -343,10 +343,12 @@ class MOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
         finally:
             for p in reversed(ps):
                 p.stop()
-        self.assertEqual(order_times, [datetime.time(9, 30, 10)])
+        self.assertEqual(order_times, [datetime.time(9, 30)])  # 2026-12-18起第一片09:30:00开盘阶梯挂单
         order = adapter.orders[1]
-        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("M_POV", 600, 10.0))
-        self.assertEqual(self._state()["filled_qty"], 600)
+        # 阶梯第一档=开盘价+2%，股数按这一档价格算（同样预算按10.20算是500股）
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("M_POV", 500, 10.2))
+        self.assertTrue(order.source_key.endswith("|1|LADDER1"))
+        self.assertEqual(self._state()["filled_qty"], 500)
 
     def _seed_legacy_prefill(self, adapter, fills):
         order_id = "legacy-prefill"
@@ -355,8 +357,9 @@ class MOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
             state = td._m_load_state()
             item = state["items"][0]
             item["order_ids"].append(order_id)
+            # 旧版预挂单只出现在阶梯挂单之前的版本里，这里测的是原来的片（2026-12-18起阶梯挂单之后）
             item.update(prefill_order_id=order_id, prefill_qty=6300, prefill_price=10.2,
-                        pov_order_ids=[order_id], last_market_amount=50_000)
+                        pov_order_ids=[order_id], last_market_amount=50_000, open_ladder_done=True)
             buy_m._m_save_state(state)
         return order_id
 
@@ -429,10 +432,12 @@ class LOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
         finally:
             for p in reversed(ps):
                 p.stop()
-        self.assertEqual(order_times, [datetime.time(9, 30, 10)])
-        self.assertEqual((adapter.orders[1].source_key.split("|")[0], adapter.orders[1].quantity), ("L_POV", 700))
+        self.assertEqual(order_times, [datetime.time(9, 30)])  # 2026-12-18起第一片09:30:00开盘阶梯挂单
+        # 阶梯第一档=开盘价+2%，股数按这一档价格算（同样预算按10.20算是600股）
+        self.assertEqual((adapter.orders[1].source_key.split("|")[0], adapter.orders[1].quantity), ("L_POV", 600))
+        self.assertEqual((adapter.orders[1].price, adapter.orders[1].source_key.rsplit("|", 1)[1]), (10.2, "LADDER1"))
         self.assertEqual(self._state()["auction_filled_qty"], 1800)
-        self.assertEqual(self._state()["filled_qty"], 700)
+        self.assertEqual(self._state()["filled_qty"], 600)
 
     def test_legacy_prefill_fill_is_still_counted(self) -> None:
         adapter = self._flow(prefill_fill=SimpleNamespace(filled_qty=600, avg_price=10.05, is_terminal=True))
