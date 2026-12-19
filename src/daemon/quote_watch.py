@@ -1,116 +1,202 @@
-"""盘中行情落后检查（2026-12-10 起，用户要求：QMT行情线路12-07~12-10连续几天下午落后，盘中就要知道，不能等到收盘）。
-
-交易时间（09:31~11:29、13:01~14:57）每分钟取几只成交连续的大票的实时行情，看其中最新的一只行情时间离现在多久：
-连续两次报价过时或无法核验时告警，之后连续两次达到买入时效门槛才推恢复。
-只读、只推送；到期卖出由平仓链按标的行情、价格边界和竞价容量独立处理；
-按实时价的买入在行情超过30秒没更新时不挂单、等恢复再补，由各买入路径自己判断（src/quote_freshness.py，2026-12-11起）。
-"""
+"""盘中只读检查。在原有轮询里批量取参考股、计划和持仓，不产生交易动作。"""
 from __future__ import annotations
 
+import csv
 import datetime
+import json
+import re
 import time
 from typing import Any
 
 from src.quote_freshness import BUY_STALE_QUOTE_SECONDS, quote_timestamp
+from src.rolling_signal_store import latest_signal_for_buy_date
 from src.utils.config import load_json_config
 from src.utils.time_utils import BEIJING_TZ, now_beijing
 from src.daemon.common import PROJECT_ROOT, _notify, is_trade_day, logger
 from src.daemon.qmt import _qmt_get, _qmt_lock
+from src.daemon.state import load_positions
+from src.daemon.plans import L_SIGNAL_RECENT_PATH
+from src.daemon.buy_m import M_SIGNAL_RECENT_PATH
 
-# 成交连续的大票：只要其中一只的行情是新的，就说明行情线路在走。
-QUOTE_WATCH_CODES = ("600036.SH", "601318.SH", "000001.SZ", "300750.SZ")
+REFERENCE_GROUPS = {
+    "沪主板": ("600036.SH", "601318.SH"), "深主板": ("000001.SZ", "000333.SZ"),
+    "创业板": ("300750.SZ", "300059.SZ"), "科创板": ("688981.SH", "688008.SH"),
+    "北交所": ("920799.BJ", "920982.BJ"),
+}
+QUOTE_WATCH_CODES = tuple(c for group in REFERENCE_GROUPS.values() for c in group)
 QUOTE_WATCH_SECONDS = 60
 QUOTE_LAG_ALERT_SECONDS = 120
 CONFIRM_TICKS = 2
 WINDOWS = ((datetime.time(9, 31), datetime.time(11, 29)), (datetime.time(13, 1), datetime.time(14, 57)))
-
-_state: dict[str, Any] = {"day": "", "bad": 0, "good": 0, "alerted": False, "worst": 0.0}
+_state: dict[str, Any] = {"day": ""}
 
 
 def _in_window(now: datetime.datetime) -> bool:
     return is_trade_day(now.date()) and any(a <= now.time() < b for a, b in WINDOWS)
 
 
+def _age(quote, now):
+    stamp = quote_timestamp(quote)
+    if stamp and stamp.date() == now.date() and stamp <= now:
+        return (now - stamp).total_seconds()
+    return None
+
+
 def freshest_quote_age(quote_map: Any, now: datetime.datetime) -> float | None:
-    """返回最新的当日报价年龄。None表示全组行情无法核验。"""
+    """仅用于描述整组落后程度，不能用来判断局部恢复。"""
     current = now.replace(tzinfo=BEIJING_TZ) if now.tzinfo is None else now.astimezone(BEIJING_TZ)
-    stamps = (quote_timestamp((quote_map or {}).get(code)) for code in QUOTE_WATCH_CODES)
-    latest = max((stamp for stamp in stamps if stamp and stamp.date() == current.date() and stamp <= current),
-                 default=None)
-    return (current - latest).total_seconds() if latest else None
+    ages = (_age((quote_map or {}).get(code), current) for code in QUOTE_WATCH_CODES)
+    return min((a for a in ages if a is not None), default=None)
 
 
-def _fetch_quotes() -> Any:
+def _targets(now):
+    """只读已保存的计划和持仓，不触发计划重算、账户查询或持仓清理。"""
+    day = now.strftime("%Y%m%d")
+    codes = set()
+    errors = []
+    try:
+        for p in load_positions():
+            if str(p.get("status", "")).lower() in ("open", "sell_pending"):
+                codes.add(str(p["ts_code"]))
+    except Exception as exc:
+        errors.append("持仓")
+        logger().warning("行情检查读取持仓失败：%s", exc)
+    if now.time() <= datetime.time(10, 30):
+        orders = PROJECT_ROOT / "reports" / "live_trade" / "combined" / ("combined_planned_orders_%s.csv" % day)
+        try:
+            if orders.is_file():
+                with orders.open(encoding="utf-8-sig") as handle:
+                    codes.update(str(row["ts_code"]) for row in csv.DictReader(handle) if row.get("ts_code"))
+        except Exception as exc:
+            errors.append("组合计划")
+            logger().warning("行情检查读取计划失败：%s", exc)
+        for path in (M_SIGNAL_RECENT_PATH, L_SIGNAL_RECENT_PATH):
+            try:
+                sig = latest_signal_for_buy_date(path, day)
+                if sig is None and path.is_file():
+                    data = json.loads(path.read_text(encoding="utf-8-sig"))
+                    rows = data.get("signals") if isinstance(data, dict) else data
+                    if not isinstance(rows, list) or any(not isinstance(x, dict) for x in rows):
+                        raise ValueError("信号文件结构异常")
+                if sig and sig.get("status") == "SIGNAL_READY":
+                    for item in [sig] + list(sig.get("candidates") or []):
+                        if isinstance(item, dict) and item.get("ts_code"):
+                            codes.add(str(item["ts_code"]))
+            except Exception as exc:
+                errors.append(path.stem)
+                logger().warning("行情检查读取信号失败：%s", exc)
+    valid = {c for c in codes if re.fullmatch(r"\d{6}\.(SH|SZ|BJ)", c)}
+    if codes - valid:
+        errors.append("标的代码")
+    return valid, errors
+
+
+def _fetch_quotes(codes) -> Any:
     config = load_json_config(PROJECT_ROOT / "config" / "config.json")
     if not (config.get("broker_adapter_enabled") and config.get("qmt_enabled")):
         return None
     try:
         with _qmt_lock:
-            return _qmt_get(config.get("broker", {})).get_full_tick(list(QUOTE_WATCH_CODES)) or {}
+            return _qmt_get(config.get("broker", {})).get_full_tick(list(codes)) or {}
     except Exception as exc:
         logger().warning("盘中行情检查无法读取QMT报价：%s", exc)
         return {}
 
 
-def quote_watch_tick(now: datetime.datetime | None = None, quote_map: Any = None) -> str:
-    """做一次检查，返回这一次的结论（测试用）。"""
+def _watch_status(now, quotes, targets, errors):
+    """时间不可核、停牌和低频成交不等同于整条线路断开。"""
+    labels = {code: group for group, codes in REFERENCE_GROUPS.items() for code in codes}
+    labels.update({c: "持仓或计划" for c in targets})
+    bad = {name: "范围无法核验" for name in errors}
+    waiting = set()
+    ages = []
+    for code, label in labels.items():
+        quote = quotes.get(code)
+        age = _age(quote, now)
+        if getattr(quote, "suspended", False):
+            bad[code] = label + "停牌"
+        elif age is None:
+            bad[code] = label + "时间无法核验"
+        else:
+            ages.append(age)
+            if age > QUOTE_LAG_ALERT_SECONDS:
+                bad[code] = "%s落后%.0f秒" % (label, age)
+            elif age > BUY_STALE_QUOTE_SECONDS:
+                waiting.add(code)
+    return bad, waiting, ages
+
+
+def quote_watch_tick(now: datetime.datetime | None = None, quote_map: Any = None, *, targets=None) -> str:
+    realtime = now is None and quote_map is None
     now = now or now_beijing()
+    now = now.replace(tzinfo=BEIJING_TZ) if now.tzinfo is None else now.astimezone(BEIJING_TZ)
     day = now.strftime("%Y%m%d")
     if _state["day"] != day:
-        _state.update({"day": day, "bad": 0, "good": 0, "alerted": False, "worst": 0.0})
+        _state.update(day=day, previous=set(), reported=set(), good=0, alerted=False, worst=0.0, scope=set())
     if not _in_window(now):
+        _state.update(previous=set(), good=0)
         return "idle"
+    errors = []
     if quote_map is None:
-        quote_map = _fetch_quotes()
+        targets, errors = _targets(now)
+        quote_map = _fetch_quotes(QUOTE_WATCH_CODES + tuple(sorted(targets - set(QUOTE_WATCH_CODES))))
         if quote_map is None:
+            _state.update(previous=set(), good=0)
             return "disabled"
-    age = freshest_quote_age(quote_map, now)
-    if age is None or age > QUOTE_LAG_ALERT_SECONDS:
-        _state["bad"] += 1
+    if realtime:
+        now = now_beijing()
+        if now.strftime("%Y%m%d") != day or not _in_window(now):
+            _state.update(previous=set(), good=0)
+            return "idle"
+    targets = set(targets or ())
+    bad, waiting, ages = _watch_status(now, quote_map, targets, errors)
+    current = set(bad)
+    persistent = current & _state["previous"]
+    _state["previous"] = current
+    if _state["scope"] != targets:
+        _state.update(scope=targets, good=0)
+    if bad or waiting:
         _state["good"] = 0
-        if age is None:
-            title = "⚠️ QMT行情无法核验"
-            detail = "参考股票均缺少有效的当日报价时间"
-        else:
-            _state["worst"] = max(float(_state["worst"]), age)
-            title = "⚠️ QMT行情落后%.0f分钟" % (age / 60.0)
-            detail = "参考股票里最新一只的行情也落后%.0f秒" % age
-        logger().warning("盘中行情检查：%s（%s）", detail, "、".join(QUOTE_WATCH_CODES))
-        if _state["bad"] >= CONFIRM_TICKS and not _state["alerted"]:
-            _state["alerted"] = _notify(
-                "system_error",
-                title,
-                f"{now:%H:%M} {detail}。按实时价买入仍需通过单只标的的行情时效检查。"
-                f"14:55平仓逐只核验报价，收盘集合竞价补挂以价格和容量检查为准。"
-                f"参考行情连续两次恢复到{BUY_STALE_QUOTE_SECONDS:g}秒内后会再推送。",
-                level="timeSensitive",
-            )
-            if _state["alerted"]:
+    if bad:
+        age = freshest_quote_age(quote_map, now)
+        _state["worst"] = max(_state["worst"], max(ages, default=0.0))
+        details = "、".join(c + " " + bad[c] for c in sorted(current, key=lambda c: (c not in targets, c)))
+        source_times = {c: str(quote_timestamp(quote_map.get(c)) or "未知") for c in sorted(current)}
+        logger().warning("盘中行情检查：%s；收到时间=%s，行情时间=%s", details, now.isoformat(), source_times)
+        if persistent - _state["reported"]:
+            if age is None:
+                title = "⚠️ QMT参考行情无法核验"
+            elif age > QUOTE_LAG_ALERT_SECONDS:
+                title = "⚠️ QMT行情落后%.0f分钟" % (age / 60.0)
+            else:
+                title = "⚠️ QMT部分行情异常"
+            if _notify("system_error", title,
+                       f"{now:%H:%M} {details}。个股停牌或成交稀疏也可能导致报价不更新。"
+                       "买入逐股检查，14:55平仓逐只核验，收盘集合竞价仍检查价格和容量。"
+                       "当前检查范围连续两次全部达到时效要求后再报恢复。", level="timeSensitive"):
+                _state["alerted"] = True
+                _state["reported"].update(persistent)
                 return "alerted"
         return "unknown" if age is None else "lagging"
-    _state["bad"] = 0
-    if age > BUY_STALE_QUOTE_SECONDS:
-        _state["good"] = 0
+    if waiting:
         return "lagging"
     _state["good"] += 1
     if _state["alerted"] and _state["good"] >= CONFIRM_TICKS:
-        worst = float(_state["worst"])
+        worst = _state["worst"]
         history = f"此次落后最多约{worst / 60.0:.0f}分钟。" if worst else ""
-        if _notify(
-            "system_error",
-            "✅ QMT行情已恢复",
-            f"{now:%H:%M} 参考股票的最新行情为{age:.0f}秒前，已连续两次达到时效要求。{history}",
-            level="active",
-        ):
-            _state["alerted"] = False
-            _state["worst"] = 0.0
-            logger().info("盘中行情检查：QMT行情已恢复（最新行情%.0f秒前）", age)
+        removed = _state["reported"] - targets - set(QUOTE_WATCH_CODES)
+        note = ("已退出检查范围或重新可读的项目：" + "、".join(sorted(removed)) + "。") if removed else ""
+        if _notify("system_error", "✅ QMT当前检查范围行情已恢复",
+                   f"{now:%H:%M} 五组参考股及当前持仓和计划连续两次均在{BUY_STALE_QUOTE_SECONDS:g}秒内，"
+                   f"最旧报价{max(ages):.0f}秒前。{note}{history}", level="active"):
+            _state.update(alerted=False, worst=0.0, reported=set())
+            logger().info("盘中行情检查：当前范围已恢复（最旧报价%.0f秒前）", max(ages))
             return "recovered"
     return "ok"
 
 
 def quote_watch_loop() -> None:
-    """后台线程：每分钟检查一次；任何异常只记日志，不影响交易。"""
+    """后台线程每分钟检查一次，异常只记日志，不影响交易。"""
     while True:
         try:
             quote_watch_tick()

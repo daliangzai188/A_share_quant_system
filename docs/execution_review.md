@@ -36,7 +36,7 @@ python -m research.execution_review --day 20261215 --root "$SOURCE" --out "$OUTP
 ```
 
 * `--orders` 可选。UTF-8 CSV 需要 action_date、leg、code、qty、gross、budget 六列，同一回放版本每个键仅一条。输入应包含未成交计划。数量和金额须同时为零或同时为正。
-* `--bars` 可重复。JSON 的键为“日期|股票代码”，值含 signal、base、up、prev_close、prev_amt、op、m。盘前参考日期必须早于开仓日期。m 按 09:30 至 10:31 共 62 行存开高低收、股数和金额，首行是竞价。冲突和不合法的行情会报错。
+* `--bars` 可重复。JSON 的键为“日期|股票代码”，值含 signal、base、up、prev_close、prev_amt、op、m。盘前参考日期必须早于开仓日期。m 按 09:31 至 10:31 存开高低收、股数和金额元。独立竞价使用 --opening-auctions 指定盘后核验的 opening_auctions_YYYYMMDD.json，可重复传入。此时忽略 09:30 行。如使用旧格式的 09:30 行，必须在该票的外层标明 first_row_phase 为 09:25 且该行仅含竞价成交。没有独立证据则不作同日估算。详见 [多行情源复核](market_review.md)。冲突和不合法的行情会报错。
 * `--funds` 可选。按 YYYYMMDD 存当日盘前 available 和 asset，必须与当天冻结预算配套。缺少时尝试盘前日志。缺依据、旧策略占款或同日还有未闭合开仓路径时不做同预算撮合。未提供分钟资料时只做账本核对。
 * 复核输出保留全部原始精度的 JSON 和便于复查的 CSV。导出不含账户、意图 ID、密码或原始错误请求。计划股数和按开盘价估算的股数含义不同。
 

@@ -19,6 +19,7 @@ from qmt_native_phase0.qn_execution_review import (
 from qmt_native_phase0.qn_review_evidence import number, shares
 from research.causality.auction import Order, match, minute_rows
 from src.daemon import buy_l, buy_m, common
+from src.market_data_quality import OPENING_SOURCES, digest, trading_date
 from src.portfolio_ace_m import ACE_HARD_MARGIN_PCT
 
 
@@ -129,6 +130,9 @@ def dual_match(result, bars, funds, config):
             reason = "同日另有未成交计划，冻结路径不完整"
         if set(cash_info.get(day, {}).get("legs", [])) - set(ACTIVE):
             reason = "存在旧策略竞价，不能忽略其资金占用"
+        if not reason and any(bars[day + "|" + t["code"]].get("auction") is None and
+                              bars[day + "|" + t["code"]].get("first_row_phase") != "09:25" for t in group):
+            reason = "缺独立竞价成交，同日不估算"
         if reason:
             records.extend(dict(day=day, leg=t["leg"], code=t["code"], status=reason) for t in group)
             continue
@@ -139,7 +143,7 @@ def dual_match(result, bars, funds, config):
         prepared = []
         for t in sorted(group, key=lambda item: "ACLM".index(item["leg"])):
             b = bars[day + "|" + t["code"]]
-            minute_rows(b, day)
+            minute_rows(b, day, t["code"])
             if abs(b["op"] - t["open"]) > 0.005 or any(
                 number(b[k]) == 0 for k in ("base", "up", "prev_amt", "prev_close")
             ):
@@ -266,11 +270,30 @@ def export_tables(report, folder):
                 writer.writerow(fields)
 
 
+def merge_opening(bars, batch):
+    day = trading_date(batch["trade_date"])
+    records = batch["records"]
+    data = json.dumps(records, ensure_ascii=False, allow_nan=False, sort_keys=True, separators=(",", ":")).encode()
+    if (batch.get("source") not in OPENING_SOURCES or batch.get("sha256") != digest(data)
+            or batch.get("contract", {}).get("version") != 1):
+        raise ValueError("独立竞价批次版本、来源或摘要不符")
+    for code, row in records.items():
+        key = day + "|" + code
+        if row.get("source") != batch["source"] or row.get("trade_date") != day or row.get("ts_code") != code:
+            raise ValueError("独立竞价记录来源、日期或标的不符 " + key)
+        if key in bars:
+            if "auction" in bars[key] and bars[key]["auction"] != row:
+                raise ValueError("独立竞价记录冲突 " + key)
+            bars[key]["auction"] = row
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--day", required=True)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--opening-auctions", type=Path, action="append", default=[],
+                        help="可重复传入盘后独立竞价归档，各文件按日期和代码匹配")
     parser.add_argument("--bars", type=Path, action="append", default=[])
     parser.add_argument("--funds", type=Path)
     parser.add_argument("--orders", type=Path)
@@ -303,6 +326,8 @@ def main():
                 if k in bars and bars[k] != v:
                     raise ValueError("分钟数据冲突 " + k)
                 bars[k] = v
+        for path in args.opening_auctions:
+            merge_opening(bars, read(path))
         report["minutes"] = dual_match(report, bars, read(args.funds) if args.funds else {}, config)
     save_review(report, args.out)
     write_account(report, args.out / "account_daily_verified.csv")

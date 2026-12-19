@@ -23,7 +23,7 @@ python -m research.causality.signals L 20210801 20260731 /tmp/checked_l.json
 |---|---|
 | c_risks | 按日期和代码锁定的 C 风险记录 |
 | bars | 键为 YYYYMMDD 加竖线和证券代码，值有 signal、base、up、prev_close、prev_amt、op、m。依次为信号日、行情昨收、涨停价、信号日收盘、信号日成交额元、开盘价、分钟表 |
-| m | 09:30 至 10:31 的 62 行，键为 HH:MM，值为开高低收、股数及金额元。09:30 为竞价。日期、证券代码与原始明细对应后才允许入库 |
+| m | 09:31 至 10:31，键为 HH:MM，值为开高低收、股数及金额元。另给同标的同交易日的 auction 独立竞价记录，或显式标明 first_row_phase 为 09:25 并提供纯竞价的 09:30 行。禁止用混合量替代竞价。详见 [多行情源复核](market_review.md)。日期、证券代码与原始明细对应后才允许入库 |
 | live_config、nominal | 冻结的 live_trade 参数与每笔折算金额。不得读取实盘账户 |
 | start、end | 分钟回放闭区间。更早历史按原规则预热，日历要延伸到最后一笔退出 |
 | fees | commission_rate、minimum_commission、transfer_rate、stamp_schedule |

@@ -7,6 +7,27 @@ from pathlib import Path
 
 from research.causality.names import HistoricalNames
 from scripts import run_strategy_l_signal as signal
+from src.market_data_quality import market_scope, unique_day
+
+
+class ListedBars(signal.BarCache):
+    """选股历史及市场均值均排除缺上市日或上市前的北交所行情。"""
+    def __init__(self, listed):
+        super().__init__(keep=65)
+        self.listed = listed
+        self.excluded = {}
+
+    def day(self, day):
+        if day in self._data:
+            return super().day(day)
+        frame = signal.read_csv(signal.RAW / "daily" / (day + ".csv"), dtype={"ts_code": str})
+        unique_day(frame, day)
+        clean, removed = market_scope(day, frame.set_index("ts_code").to_dict("index"), self.listed)
+        self.excluded[day] = len(removed)
+        self._data[day] = clean
+        while len(self._data) > self._keep:
+            self._data.popitem(last=False)
+        return clean
 
 
 def require_same(label, full, sliced):
@@ -35,8 +56,8 @@ def scan(leg, start, end):
     if leg == "M":
         ref = names.m_reference()
     else:
-        cache = signal.BarCache(keep=65)
         _, listed = signal.load_names()
+        cache = ListedBars(listed)
         hist = {}
         for date in days[idx[0]-61:idx[-1]]:
             board = checked_pair(date)[0]
@@ -59,7 +80,8 @@ def scan(leg, start, end):
         picks[buy] = codes(b)
         if j % 100 == 0:
             print(leg, buy, j, flush=True)
-    return {"leg": leg, "picks": picks, "missing_names": sorted(names.missing)}
+    return {"leg": leg, "picks": picks, "missing_names": sorted(names.missing),
+            "excluded_bj_rows": sum(cache.excluded.values()) if leg == "L" else 0}
 
 
 def main():

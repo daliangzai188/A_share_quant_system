@@ -83,7 +83,7 @@ def test_theme_append_tomorrow_cannot_modify_yesterday():
 
 
 def bar(post=100000, base=10., up=12.):
-    return dict(signal="20240112", base=base, up=up, op=base, prev_close=base, prev_amt=1e9,
+    return dict(signal="20240112", first_row_phase="09:25", base=base, up=up, op=base, prev_close=base, prev_amt=1e9,
                 m={minute_key(i): [base, base, base, base, post if i else 1e5, (post if i else 1e5)*base]
                    for i in range(62)})
 

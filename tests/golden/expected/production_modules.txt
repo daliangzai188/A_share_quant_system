@@ -1,6 +1,8 @@
 phase0.qmt_external_checks
 phase0.qmt_notify_forwarder
 phase0.qn_execution_review
+phase0.qn_market_replay
+phase0.qn_market_review
 phase0.qn_review_evidence
 phase0.qn_state_sink
 qmt_inner.engine
@@ -93,6 +95,7 @@ src.live_alignment
 src.live_order_gateway
 src.live_performance
 src.live_trade_ledger
+src.market_data_quality
 src.market_emotion
 src.market_rules
 src.mechanical_compound

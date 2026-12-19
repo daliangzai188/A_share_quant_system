@@ -1,5 +1,5 @@
 """分钟回放。盘前预算只接收冻结快照与此前已提交的限价和股数，不接收早盘成交。
-分钟数据沿用研究库格式。09:30 行为竞价，09:31 行为连续竞价第一分钟。
+09:25 独立成交与 09:31 起的连续竞价分开。09:30 行只有明确注明纯竞价才可直接使用。
 """
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import math
 from types import SimpleNamespace
 
 from src import market_rules as rules
+from src.market_data_quality import opening_bar, trading_date
 from src.daemon import buy_l, buy_m, common
 from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, l_budget, m_budget
 
@@ -31,19 +32,34 @@ def minute_key(i):
     return "%02d:%02d" % divmod(570 + i, 60)
 
 
-def minute_rows(bar, day):
-    if not bar["signal"] < day:
+def minute_rows(bar, day, code=None):
+    if not trading_date(bar["signal"]) < trading_date(day):
         raise ValueError(f"{day} 定量参考日期未早于买入日")
-    rows = [bar["m"][minute_key(i)] for i in range(62)]
+    start = 1 if bar.get("auction") is not None else 0
+    rows = [bar["m"][minute_key(i)] for i in range(start, 62)]
     if not math.isfinite(bar["op"]) or bar["op"] <= 0:
         raise ValueError(f"{day} 无效开盘价")
     for o, h, low, close, v, amount in rows:
         if not (all(map(math.isfinite, (o, h, low, close, v, amount))) and
-                0 < low <= min(o, close) <= max(o, close) <= h and v >= 0 and amount >= 0):
+                0 < low <= min(o, close) <= max(o, close) <= h and v >= 0 and amount >= 0
+                and float(v).is_integer() and (v == 0) == (amount == 0)
+                and (v == 0 or low - .010001 <= amount / v <= h + .010001)):
             raise ValueError(f"{day} 无效分钟数据")
-    # 竞价量为零时该行只是占位，价格不能当成成交。
-    if rows[0][4] > 0 and abs(rows[0][0] - bar["op"]) > 0.005:
-        raise ValueError(f"{day} 竞价与开盘价不一致")
+    if bar.get("auction") is not None:
+        if code is None:
+            raise ValueError("核对独立竞价必须有订单标的")
+        rows.insert(0, opening_bar(bar["auction"], day, code, bar["op"]))
+    else:
+        if bar.get("first_row_phase") != "09:25":
+            raise ValueError(f"{day} 缺独立竞价或纯竞价标识，不能用09:30混合成交量")
+        o, h, low, close, qty, amount = rows[0]
+        if qty == 0:
+            if amount != 0:
+                raise ValueError("零量竞价不能有成交额")
+            rows[0] = [bar["op"]] * 4 + [0, 0]
+        elif (abs(o - bar["op"]) > .005 or h != low or not float(qty).is_integer()
+              or abs(o * qty - amount) > max(.02, amount * 1e-8)):
+            raise ValueError("竞价行有多个价格或数量金额不符")
     return rows
 
 
@@ -133,7 +149,7 @@ class AuctionReplay:
 
 def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=(), conservative=False):
     """先定量，再观察下一分钟区间。分钟 OHLC 不能还原盘口和排队。"""
-    rows = minute_rows(bar, order.day)
+    rows = minute_rows(bar, order.day, order.code)
     op, up, code = bar["op"], bar["up"], order.code
     lower = rules.limit_down_price(bar["base"], rules.price_limit_pct(code, trade_date=order.day))
     cap = rules.round_stock_price(op * (1 + cfg["pov_chase_cap"]))

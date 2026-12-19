@@ -15,8 +15,9 @@ def at(hhmm: str, day: str = "20261211") -> dt.datetime:
     return dt.datetime.strptime(day + hhmm, "%Y%m%d%H%M").replace(tzinfo=BJ)
 
 
-def quotes(clock: str | None, day: str = "20261211", stale_other: str = "13:00:00") -> dict:
-    """第一只参考股票的行情时间是clock，其余几只更旧（检查看最新的那一只）。"""
+def quotes(clock: str | None, day: str = "20261211", stale_other: str | None = None) -> dict:
+    """默认全部同步更新，stale_other 用于模拟部分停更。"""
+    stale_other = stale_other or clock
     out = {code: SimpleNamespace(raw={"timetag": "%s %s" % (day, stale_other)}) for code in QW.QUOTE_WATCH_CODES}
     if clock is not None:
         out[QW.QUOTE_WATCH_CODES[0]] = SimpleNamespace(raw={"timetag": "%s %s" % (day, clock)})
@@ -34,7 +35,7 @@ def pushes(monkeypatch):
 
 def test_freshest_quote_decides_and_missing_times_are_ignored():
     now = at("1430")
-    assert QW.freshest_quote_age(quotes("14:29:58"), now) == pytest.approx(2.0)
+    assert QW.freshest_quote_age(quotes("14:29:58", stale_other="13:00:00"), now) == pytest.approx(2.0)
     assert QW.freshest_quote_age({}, now) is None
     assert QW.freshest_quote_age({QW.QUOTE_WATCH_CODES[0]: SimpleNamespace(raw={})}, now) is None
 
@@ -94,3 +95,41 @@ def test_retries_alert_and_recovery_when_push_fails(monkeypatch, pushes):
     assert QW.quote_watch_tick(at("1431"), quotes("14:30:50")) == "ok"
     assert QW.quote_watch_tick(at("1432"), quotes("14:31:50")) == "recovered"
     assert len(pushes) == 4
+
+
+def test_single_fresh_cannot_clear_outage_and_partial_missing_is_detected(pushes):
+    for minute in ("1425", "1426"):
+        QW.quote_watch_tick(at(minute), quotes("14:20:00"))
+    for minute in ("1427", "1428"):
+        snapshot = quotes(f"14:{minute[2:]}:00", stale_other="14:20:00")
+        assert QW.quote_watch_tick(at(minute), snapshot) == "lagging"
+    assert len(pushes) == 1
+    for minute in ("1429", "1430"):
+        QW.quote_watch_tick(at(minute), quotes(f"14:{minute[2:]}:00"))
+    assert len(pushes) == 2
+    for minute in ("1431", "1432"):
+        ticks = quotes(f"14:{minute[2:]}:00")
+        QW.quote_watch_tick(at(minute), {c: v for c, v in ticks.items() if not c.endswith(".SZ")})
+    assert len(pushes) == 3 and "深主板" in pushes[-1][1] and "创业板" in pushes[-1][1]
+
+
+def test_same_batch_covers_plan_positions_and_suspension(monkeypatch, pushes, tmp_path):
+    monkeypatch.setattr(QW, "PROJECT_ROOT", tmp_path)
+    monkeypatch.setattr(QW, "load_positions", lambda: [{"ts_code": "920222.BJ", "status": "open"}])
+    monkeypatch.setattr(QW, "latest_signal_for_buy_date", lambda p, d: {
+        "status": "SIGNAL_READY", "candidates": [{"ts_code": "300741.SZ"}]})
+    folder = tmp_path / "reports/live_trade/combined"
+    folder.mkdir(parents=True)
+    (folder / "combined_planned_orders_20261211.csv").write_text("ts_code\n300977.SZ\n")
+    calls = []
+
+    def fetch(codes):
+        calls.append(codes)
+        row = quotes("09:35:00")
+        row["920222.BJ"] = SimpleNamespace(suspended=True)
+        return row
+    monkeypatch.setattr(QW, "_fetch_quotes", fetch)
+    QW.quote_watch_tick(at("0935"))
+    QW.quote_watch_tick(at("0936"))
+    assert len(calls) == 2 and {"920222.BJ", "300741.SZ", "300977.SZ"} <= set(calls[0])
+    assert "停牌" in pushes[0][1] and "300977.SZ" in pushes[0][1]

@@ -331,6 +331,20 @@ def _log_health(day, health, error, align, align_error, slip, slip_error, ace_sl
                                                    ensure_ascii=False, default=str)), flush=True)
 
 
+def market_review(day, dates, config, triggers):
+    """单项失败只在原日报注明，不影响其他检查、现有报警和交易门禁。"""
+    try:
+        from qmt_native_phase0.qn_market_review import after_close, notice
+        result = after_close(ROOT, BASE, day, dates, config)
+        trigger = notice(result)
+        if trigger is not None:
+            triggers.append(trigger)
+        return result['summary']
+    except Exception as exc:
+        print('MARKET_REVIEW_FAILED', type(exc).__name__, flush=True)
+        return '行情复核未完成（%s），未判定双源一致。' % type(exc).__name__
+
+
 def run(args) -> int:
     try:
         from dotenv import load_dotenv
@@ -458,6 +472,7 @@ def run(args) -> int:
         )
     if not args.no_push:
         execution_review(day, config, align if not align_error else None, start, section)
+    market_line = market_review(day, dates, config, triggers) if not args.no_push and not args.skip_collect else ''
     _log_health(day, health, error, align, align_error, slip, slip_error, ace_slip, ace_slip_error,
                 coverage, coverage_error)
     health_context = _strategy_health_context(config, day, warn_metrics, warn_error, triggers)
@@ -491,6 +506,8 @@ def run(args) -> int:
     }
     report = build_daily_report(day, triggers, acknowledged, recheck, state.get('first_seen', {}), value_lines(values),
                                 final_standard=final_standard)
+    if market_line:
+        report['body'] += '\n' + market_line
     print('STRATEGY_DAILY %s level=%s active=%d acknowledged=%d：%s' % (
         day, report['level'], len(triggers), sum(1 for t in triggers if t.key in acknowledged),
         '；'.join(t.detail for t in triggers) or '无'), flush=True)
