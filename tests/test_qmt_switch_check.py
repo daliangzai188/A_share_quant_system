@@ -559,5 +559,98 @@ class RetireEMigrationTests(unittest.TestCase):
             qsc.main(["--release", "new", "--confirm3-reference", str(path), "--retire-e-reference", str(path)])
 
 
+
+class CalendarAndReleaseTests(unittest.TestCase):
+    """2026-12-19 周六换版：钟点不等于盘中、周末券商维护不等于换版失败、写错发布号要直接说。"""
+    FRI, SAT, MON = "20261218", "20261219", "20261221"
+    WEEKEND = {FRI: True, SAT: False, "20261220": False, MON: True}
+    REL = "202612191314-d857e9b44c99"
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def entries(self, at: str = "14:27:43", status: tuple[str, ...] = (), monday: bool = False) -> list:
+        old = [head("2026-12-18 15:00:00", "[A_SYSTEM] started: mode=live release=202612181533-1b835c11629d")]
+        old += run("2026-12-18", "16:41", self.FRI, normal=True)
+        old += box("2026-12-18 17:12:08", self.FRI, self.MON)
+        new = switch("2026-12-19", at, release=self.REL)
+        new += [head("2026-12-19 %s" % at, "[A_SYSTEM] %s trade account status: m_strStatus=%s" % (at, s))
+                for s in status]
+        new += run("2026-12-19", at[:5], self.FRI, normal=False)
+        new += box("2026-12-19 %s:59:00" % at[:2], self.FRI, self.MON)  # 补跑完成后的第一个计划框
+        files = [("XtClient_FormulaOutput_%s.log" % self.FRI, old), ("XtClient_FormulaOutput_%s.log" % self.SAT, new)]
+        if monday:
+            files.append(("XtClient_FormulaOutput_%s.log" % self.MON, [log("2026-12-21 08:30:00", "账户心跳")]))
+        paths = []
+        for name, lines in files:
+            path = self.dir / name
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            paths.append(path)
+        return qsc.read_entries(paths)
+
+    def test_weekend_daytime_switch_is_not_intraday(self) -> None:
+        report = qsc.check(self.entries(), self.REL, open_days=self.WEEKEND)
+        text = "\n".join(report.lines)
+        self.assertEqual(report.code, 0, text)
+        self.assertIn("✅ 计划框一致", text)
+        self.assertNotIn("盘中换版", text)
+        trading = qsc.check(self.entries(), self.REL, open_days=dict(self.WEEKEND, **{self.SAT: True}))
+        self.assertIn("盘中换版", "\n".join(trading.lines))
+
+    def test_missing_calendar_day_falls_back_to_clock(self) -> None:
+        report = qsc.check(self.entries(), self.REL, open_days={})
+        text = "\n".join(report.lines)
+        self.assertIn("交易日历里没有 20261219，按钟点判断是否盘中", text)
+        self.assertIn("盘中换版", text)
+
+    def test_weekend_account_failure_waits_instead_of_failing(self) -> None:
+        report = qsc.check(self.entries("16:27:43", ("登录失败",)), self.REL, open_days=self.WEEKEND)
+        self.assertEqual(report.code, 3, report.lines)
+        self.assertIn("交易账户恢复登录成功", report.lines[-1])
+        self.assertIn("非交易日", "\n".join(report.lines))
+        recovered = qsc.check(self.entries("16:27:43", ("登录失败", "登录成功")), self.REL, open_days=self.WEEKEND)
+        self.assertEqual(recovered.code, 0, recovered.lines)
+        self.assertIn("期间出现交易登录失败", "\n".join(recovered.lines))
+
+    def test_account_failure_still_fails_on_trading_day(self) -> None:
+        trading = dict(self.WEEKEND, **{self.SAT: True})
+        report = qsc.check(self.entries("16:27:43", ("登录失败",)), self.REL, open_days=trading)
+        self.assertEqual(report.code, 1)
+        self.assertIn("交易账户未恢复", report.lines[-1])
+        # 周六断开、到周一日志里还是登录失败：按最新一行的日期判断，周一是交易日就判不通过
+        still = qsc.check(self.entries("16:27:43", ("登录失败",), monday=True), self.REL, open_days=self.WEEKEND)
+        self.assertEqual(still.code, 1)
+        self.assertIn("交易账户未恢复", still.lines[-1])
+
+    def test_wrong_release_with_same_code_is_reported(self) -> None:
+        report = qsc.check(self.entries(), "202612191126-d857e9b44c99", open_days=self.WEEKEND)
+        self.assertEqual(report.code, 4)
+        self.assertIn("发布号很可能写错了", "\n".join(report.lines))
+        self.assertIn(self.REL, report.lines[0])
+        waiting = qsc.check(self.entries(), "202612192000-ffffffffffff", open_days=self.WEEKEND)
+        self.assertEqual(waiting.code, 3)
+        self.assertIn("日志里最近一次启动：2026-12-19 14:27:43 release %s" % self.REL, "\n".join(waiting.lines))
+
+    def test_migration_blockers_are_named(self) -> None:
+        self.assertEqual(qsc._migration_blockers("new", "new", "new", True, None, "20261218"),
+                         "新旧发布号相同；交易日盘中启动；换版前缺信号日 20261218 的计划框")
+        self.assertEqual(qsc._migration_blockers(None, "", "new", False, object(), "20261218"),
+                         "没有指定 --release；换版前那次找不到发布号")
+
+    def test_calendar_file_is_read(self) -> None:
+        path = self.dir / "cal.csv"
+        path.write_text("\ufeffexchange,cal_date,is_open,pretrade_date\nSSE,20261219,0,20261218\nSSE,20261221,1,20261218\n",
+                        encoding="utf-8")
+        self.assertEqual(qsc.load_open_days(path), {"20261219": False, "20261221": True})
+        self.assertEqual(qsc.load_open_days(self.dir / "missing.csv"), {})
+        real = qsc.load_open_days()
+        self.assertIs(real.get("20261219"), False)
+        self.assertIs(real.get("20261218"), True)
+
+
 if __name__ == "__main__":
     unittest.main()

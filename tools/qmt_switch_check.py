@@ -23,12 +23,17 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
      增强因子、A/C、M 信号）、⑬停手判定、信号就绪审计与明日开盘因子检查两个完整段落的每一行
      （市场环境、数据口径、A/C 逐层漏斗、停止点、漏斗统计、明日因子检查）。
   4. 换版前最后一个和补跑完成后第一个“决策优先级流程图/开仓决策链”计划框（信号日、操作日相同）逐行相同；框里有
-     A/C 每条腿的结论和最终开仓计划。盘中（09:15–15:00）启动的，框会随成交变化，只列出、不比对。
+     A/C 每条腿的结论和最终开仓计划。交易日盘中（09:15–15:00）启动的，框会随成交变化，只列出、不比对；
+     周末和节假日按交易日历（data/raw/trade_calendar.csv）不算盘中，照常比对（日历读不了才按钟点判断）。
+  5. 最新交易账户状态是“登录成功”。交易日没恢复判不通过；非交易日（券商常做维护）没恢复时结论是“还没出结果”，
+     等恢复登录成功再判，不会判通过。
 只提示、不判失败的差异（换版前后运行方式或账户状态不同时本来就会变，结论已由第 4 项的计划框严格比对）：
   - 正常收盘才打印的“【明日候选】”和开仓计划推送（补跑时账户门禁还没通过，不打印）；
   - 取决于当时持仓的说明行：E策略优先级结论、E信号脚本说明（E 2026-12-18 删除前的旧日志才有）；
   - “特征已加载 … 行数”（QMT 重启后内存里的特征表只补最近几天，行数比正常收盘少；用到的结果行仍逐字比对）。
 启动到补跑后第一个计划框之间的 ERROR 行全部列出，供人看一眼。
+
+发布号写错时（日志里有代码摘要相同、时间戳不同的启动行）直接报出来，不空等。
 
 退出码：0 通过；1 有不一致或失败；3 还没出结果（还没看到新版本的启动行、补跑没完成，或补跑后的第一个计划框还没打印）；
 4 没有可比的基准（缺换版前的日志，或换版前同一目标日的流水线被这次重启打断、没跑完）。
@@ -36,6 +41,7 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import math
 import re
@@ -48,6 +54,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_LOG_DIR = ROOT / "reports" / "qmt_native"
+TRADE_CALENDAR = ROOT / "data" / "raw" / "trade_calendar.csv"
 STRATEGY = "A_SYSTEM_QMT_INNER"  # 实盘副本的策略文件名（QMT 日志 reqid 里带它）
 
 HEAD = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}),\d{3} \[\w+\] \[0x[0-9a-fA-F]+\] reqid = (.*?), output = (.*)$")
@@ -428,16 +435,45 @@ def _retire_e_expected(
     return steps, expected, results, account, plan
 
 
+def load_open_days(path: Path = TRADE_CALENDAR) -> dict[str, bool]:
+    """交易日历：YYYYMMDD → 是否开市。读不了返回空表，调用方按钟点判断（和 2026-12-19 之前一样）。"""
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            return {row["cal_date"]: row["is_open"].strip() == "1" for row in csv.DictReader(f) if row.get("cal_date")}
+    except (OSError, KeyError, ValueError, AttributeError):
+        return {}
+
+
+def _day(qmt_time: str) -> str:
+    return qmt_time[:10].replace("-", "")
+
+
+def _code_part(release: str) -> str:
+    """发布号“YYYYMMDDHHMM-代码摘要”里的代码摘要；同一份代码回归时和部署时时间戳不同、摘要相同。"""
+    return release.split("-", 1)[1] if "-" in release else ""
+
+
 def check(entries: list[Entry], release: str | None = None, *,
-          confirm3_reference: dict | None = None, retire_e_reference: dict | None = None) -> Report:
+          confirm3_reference: dict | None = None, retire_e_reference: dict | None = None,
+          open_days: dict[str, bool] | None = None) -> Report:
     out: list[str] = []
-    starts = [(e, STARTED.match(e.payload)) for e in entries if STARTED.match(e.payload)]
-    if release:
-        starts = [s for s in starts if s[1].group(2) == release]
+    if open_days is None:
+        open_days = load_open_days()
+    all_starts = [(e, STARTED.match(e.payload)) for e in entries if STARTED.match(e.payload)]
+    starts = [s for s in all_starts if s[1].group(2) == release] if release else all_starts
     if not starts:
-        if release:  # 新版本刚启动、日志副本还没同步过来时会这样，等下一次复制
-            return Report(3, ["还没看到发布号 %s 的启动行（[A_SYSTEM] started: …）" % release,
-                              "结论：还没出结果（等：新版本启动）"])
+        if release:
+            same_code = [(e.qmt_time, m.group(2)) for e, m in all_starts
+                         if _code_part(release) and _code_part(m.group(2)) == _code_part(release)]
+            if same_code:  # 2026-12-19：把回归时的时间戳当成发布号，空等了 20 分钟
+                return Report(4, ["没有发布号 %s 的启动行，但 %s 启动了代码摘要相同的 %s" % ((release,) + same_code[-1]),
+                                  "发布号很可能写错了（回归时的时间戳和部署时的发布号不同），"
+                                  "用实盘策略文件第 2 行的 release 再核对一次",
+                                  "结论：发布号对不上，没有核对"])
+            lines = ["还没看到发布号 %s 的启动行（[A_SYSTEM] started: …）" % release]
+            if all_starts:  # 新版本刚启动、日志副本还没同步过来时会这样，等下一次复制
+                lines.append("  日志里最近一次启动：%s release %s" % (all_starts[-1][0].qmt_time, all_starts[-1][1].group(2)))
+            return Report(3, lines + ["结论：还没出结果（等：新版本启动）"])
         return Report(4, ["日志里没有找到启动行（[A_SYSTEM] started: …）"])
     start, sm = starts[-1]
     mode, rel = sm.group(1), sm.group(2)
@@ -472,8 +508,14 @@ def check(entries: list[Entry], release: str | None = None, *,
     states = [(e.qmt_time, m.group(1)) for e in after
               if (m := re.match(r"^\[A_SYSTEM\] \S+ trade account status: m_strStatus=(\S+)", e.payload))]
     if states and states[-1][1] != "登录成功":
-        out.append("  ❌ 最新交易账户状态：%s %s" % states[-1])
-        fails.append("交易账户未恢复")
+        latest_day = _day(entries[-1].qmt_time)  # 状态只在变化时打印，按日志最新一行的日期判断现在是不是交易日
+        if open_days.get(latest_day) is False:
+            out.append("  … 最新交易账户状态：%s %s（%s 非交易日，券商常做维护，等恢复登录成功再判）"
+                       % (states[-1] + (latest_day,)))
+            pending.append("交易账户恢复登录成功")
+        else:
+            out.append("  ❌ 最新交易账户状态：%s %s" % states[-1])
+            fails.append("交易账户未恢复")
     elif any(state == "登录失败" for _, state in states):
         out.append("  ⚠️ 期间出现交易登录失败，最近一次登录成功 %s" % states[-1][0])
 
@@ -530,7 +572,10 @@ def check(entries: list[Entry], release: str | None = None, *,
         dates = old_box.dates
     new_box = next((b for b in boxes if new.end_seq is not None and b.seq > new.end_seq
                     and (next_start is None or b.seq < next_start.seq)), None)
-    intraday = "09:15:00" <= start.qmt_time[11:19] < "15:00:00"
+    start_open = open_days.get(_day(start.qmt_time))  # None：日历没有这一天或读不了
+    if start_open is None:
+        out.append("  ⚠️ 交易日历里没有 %s，按钟点判断是否盘中" % _day(start.qmt_time))
+    intraday = start_open is not False and "09:15:00" <= start.qmt_time[11:19] < "15:00:00"
     expected_box = old_box.lines if old_box else []
     expected_stop = old.stop_decision
     expected_steps = old.steps_done
@@ -540,7 +585,8 @@ def check(entries: list[Entry], release: str | None = None, *,
         return _finish(out, fails + ["两种迁移核对不能同时使用"], pending)
     if retire_e_reference is not None:
         if not release or not old_rel or old_rel == rel or intraday or not old_box:
-            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框"], pending)
+            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框（%s）" % _migration_blockers(
+                release, old_rel, rel, intraday, old_box, target)], pending)
         try:
             expected_steps, expected_stop, old_res, old_account, expected_box = _retire_e_expected(
                 old, old_res, old_account, old_box, retire_e_reference)
@@ -554,7 +600,8 @@ def check(entries: list[Entry], release: str | None = None, *,
             out.append("  ❌ 新版本还在输出 E：" + "；".join(x[:80] for x in leftover[:3]))
     if confirm3_reference is not None:
         if not release or not old_rel or old_rel == rel or intraday or not old_box:
-            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框"], pending)
+            return _finish(out, fails + ["迁移核对需要不同的新旧发布号、盘后基准和完整计划框（%s）" % _migration_blockers(
+                release, old_rel, rel, intraday, old_box, target)], pending)
         try:
             expected_stop, old_res, old_blk, expected_box = _confirm3_expected(
                 old, old_res, old_blk, old_box, confirm3_reference)
@@ -623,6 +670,21 @@ def check(entries: list[Entry], release: str | None = None, *,
     if retire_e_reference is not None and report.code == 0:
         report.lines[-1] = "结论：✅ 通过，E 已移除，⑬判定与独立回放一致，其余核对项一致"
     return report
+
+
+def _migration_blockers(release, old_rel, rel, intraday, old_box, target) -> str:
+    reasons = []
+    if not release:
+        reasons.append("没有指定 --release")
+    if not old_rel:
+        reasons.append("换版前那次找不到发布号")
+    elif old_rel == rel:
+        reasons.append("新旧发布号相同")
+    if intraday:
+        reasons.append("交易日盘中启动")
+    if not old_box:
+        reasons.append("换版前缺信号日 %s 的计划框" % target)
+    return "；".join(reasons)
 
 
 def _finish(out: list[str], fails: list[str], pending: list[str]) -> Report:
