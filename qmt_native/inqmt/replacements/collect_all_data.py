@@ -52,8 +52,8 @@ HISTORY_DAYS = 60
 TICK_RETRY_ROUNDS = 6
 TICK_RETRY_WAIT = 30
 TICK_PROGRESS_EVERY = 20  # progress line while fetching limit-up candidates' ticks (output only)
-ENSURE_DAYS = 15  # recent open days whose raw tables step 13 and strategy E read back
-M_LOOKBACK_DAYS = 20  # strategy M: daily tables of the 19 open days before the signal date (plus E's 5)
+ENSURE_DAYS = 15  # recent open days whose raw tables step 13 reads back (strategy E, removed 2026-12-18, also did)
+M_LOOKBACK_DAYS = 20  # strategy M: daily tables of the 19 open days before the signal date
 
 
 def parse_args():
@@ -273,8 +273,7 @@ def main():
         print('QMT原生采集：%s 之前因快照过时拒绝生成，现在当天日线有 %d 只来自QMT服务器、%d 只来自Tushare，照常生成' % (
             end, from_qmt, len(from_reference)))
 
-    # Strategy E reads the raw daily table of the 5 open days before the signal date and strategy M
-    # (2026-11-12 ACE+M) the 19 before it (20-day average amount, 5-day return); after a cold start
+    # Strategy M (2026-11-12 ACE+M) reads the raw daily tables of the 19 open days before the signal date (20-day average amount, 5-day return); after a cold start
     # those files may be missing, so they are rebuilt from the same QMT bars. A rebuilt day must be
     # complete (>= 4000 rows), otherwise it is not written and M fails closed for the day.
     for day in calendar[max(0, calendar.index(targets[0]) - M_LOOKBACK_DAYS):calendar.index(targets[0])]:
@@ -286,7 +285,7 @@ def main():
             write_frame(rows, DAILY_COLUMNS, RAW / 'daily' / ('%s.csv' % day))
             write_frame(build_daily_basic_rows(bars, details, day), BASIC_COLUMNS,
                         RAW / 'daily_basic' / ('%s.csv' % day))
-            print('QMT原生采集：补齐 %s 日线（供E量比、M成交额与涨幅回看）' % day)
+            print('QMT原生采集：补齐 %s 日线（供M成交额与涨幅回看）' % day)
     # Strategy M: current names (ST check) and listing dates of the whole universe on the end date.
     name_rows = []
     for code in sorted(universe):

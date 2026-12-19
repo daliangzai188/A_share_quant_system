@@ -33,7 +33,8 @@ def pack(data):
 
 
 EQ_SEED = Path(os.environ['QN_EQ_SEED']) if os.environ.get('QN_EQ_SEED') else None
-ACE_M_L_EQ_REL = 'qn_state/equity_stop_ace_m_l_confirm3'
+# 2026-12-18 E removed: the A/C-only shadow continues in its own namespace; older ones stay for rollback.
+ACE_M_L_EQ_REL = 'qn_state/equity_stop_ace_m_l_ac'
 ACE_M_L_EQ_FILES = ('asof_base.csv', 'asof_dtypes.json', 'seed_limit_up_merged.csv',
                      'seed_compact_daily.csv', 'seed_market_sentiment.csv',
                      'seed_market_emotion.csv', 'sentiment_history.csv', 'state.json')
@@ -52,7 +53,7 @@ def ace_m_l_seed_files():
     selected = os.environ.get('QN_EQ_SEED_ACE_M_L')
     if not selected and str(config.get('portfolio_framework') or 'ace_m').strip().lower() != 'ace_m_l':
         return {}
-    root = Path(selected) if selected else HERE / 'eqseed_prod_ace_m_l_confirm3'
+    root = Path(selected) if selected else HERE / 'eqseed_prod_ace_m_l_ac'
     versioned = root / ACE_M_L_EQ_REL
     source = versioned if versioned.exists() else root / 'qn_state/equity_stop'
     nav = source / 'shadow_nav.csv' if source == versioned else root / 'reports/equity_curve_stop/shadow_nav_latest.csv'

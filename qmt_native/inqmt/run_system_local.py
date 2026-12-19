@@ -84,10 +84,6 @@ def seed_files():
     add('data/processed/stock_theme_reference.csv', os.path.join(BASE, 'ref15/data/processed/stock_theme_reference.csv'))
     add('data/state/equity_curve_stop_decision.json', os.path.join(REPO, 'data/state/equity_curve_stop_decision.json'))
     add('reports/equity_curve_stop/shadow_nav_latest.csv', os.path.join(REPO, 'reports/equity_curve_stop/shadow_nav_latest.csv'))
-    for f in ('e_signal_runs_recent.json', 'e_signals_recent.json'):
-        p = os.path.join(REPO, 'reports/strategy_e', f)
-        if os.path.exists(p):
-            add('reports/strategy_e/' + f, p)
     return seed
 
 

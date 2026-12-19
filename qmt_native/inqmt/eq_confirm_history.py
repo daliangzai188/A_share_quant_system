@@ -9,7 +9,9 @@ import hashlib
 import json
 import math
 
-SCHEMA = 'ace_confirmed_3_v1'
+# The former ace_confirmed_3_v1 prefix includes E. Its dates, cash and NAV can
+# agree with each other even though they belong to the wrong strategy universe.
+SCHEMA = 'ac_confirmed_3_v2'
 
 
 def _chain(events, dates):
@@ -37,6 +39,8 @@ def _digest(state):
 
 def checkpoint(state, events):
     """Only call at a NO_PLAN boundary, after a complete replay."""
+    if 'confirmation_schema' in state and state['confirmation_schema'] != SCHEMA:
+        raise ValueError('Cannot migrate a legacy shadow prefix without a full A/C replay')
     result = dict(state)
     restart = result['replay_start']
     prefix = [(start, end) for start, end in events if start < restart]
@@ -52,7 +56,7 @@ def combined_executions(state, dates, nav, tail):
     if (state.get('confirmation_schema') != SCHEMA
             or not isinstance(state.get('execution_prefix'), (list, tuple))
             or state.get('confirmation_sha256') != _digest(state)):
-        raise ValueError('Missing or corrupt ACE confirmation checkpoint; full replay seed required')
+        raise ValueError('Legacy, missing or corrupt A/C confirmation checkpoint; full replay seed required')
     restart = state['replay_start']
     if (not dates or dates != sorted(set(dates)) or len(nav) != len(dates)
             or restart not in dates or not all(math.isfinite(v) and v > 0 for v in nav)):

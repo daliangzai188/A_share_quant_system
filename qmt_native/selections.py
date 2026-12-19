@@ -45,7 +45,6 @@ def extract(ws):
             'c_candidates': _codes(ops / (PREFIX + day + '_c_candidates.csv')),
             'selected': _codes(ops / (PREFIX + day + '_selected.csv')),
             'planned_orders': sorted(orders),
-            'e_candidates': _codes(ws / 'reports/strategy_e' / ('e_signal_%s_candidates.csv' % day)),
         }
     json.dump(out, open(ws / 'selections.json', 'w'), ensure_ascii=False, indent=1)
     return out
@@ -53,8 +52,8 @@ def extract(ws):
 
 def diff(base, other):
     a, b = extract(base), extract(other)
-    keys = ('planned_orders', 'selected', 'a_candidates', 'c_candidates', 'e_candidates')
-    lines = ['| 信号日 | 计划单一致 | 选中一致 | A候选 | C候选 | E候选 |', '|---|---|---|---|---|---|']
+    keys = ('planned_orders', 'selected', 'a_candidates', 'c_candidates')  # E removed 2026-12-18
+    lines = ['| 信号日 | 计划单一致 | 选中一致 | A候选 | C候选 |', '|---|---|---|---|---|']
     same_orders = 0
     for day in sorted(set(a) | set(b)):
         x, y = a.get(day, {}), b.get(day, {})
@@ -73,7 +72,7 @@ if __name__ == '__main__':
     if len(sys.argv) == 2:
         sel = extract(sys.argv[1])
         for day, s in sel.items():
-            print(day, s['ac_leg'] or '-', 'orders=%s' % s['planned_orders'], 'A=%d C=%d E=%d' % (
-                len(s['a_candidates']), len(s['c_candidates']), len(s['e_candidates'])))
+            print(day, s['ac_leg'] or '-', 'orders=%s' % s['planned_orders'], 'A=%d C=%d' % (
+                len(s['a_candidates']), len(s['c_candidates'])))
     else:
         print(diff(sys.argv[1], sys.argv[2]))

@@ -66,8 +66,7 @@ def steps_for(day, start):
                 '--input-trades-path', LIVE['scored'], '--fill-scored-path', LIVE['scored'],
                 '--market-emotion-features-path', LIVE['emotion'],
                 '--theme-heat-features-path', LIVE['theme']]),
-        ('e', ['scripts/run_strategy_e_signal.py', '--signal-date', day]),
-    ]
+    ]  # E's step removed on 2026-12-18
 
 
 def main():
@@ -102,9 +101,6 @@ def main():
             snap = ws / 'snapshots' / day
             snap.mkdir(parents=True, exist_ok=True)
             for rel in LIVE.values():
-                if (ws / rel).exists():
-                    (snap / Path(rel).name).write_bytes((ws / rel).read_bytes())
-            for rel in ['reports/strategy_e/e_signal_runs_recent.json']:
                 if (ws / rel).exists():
                     (snap / Path(rel).name).write_bytes((ws / rel).read_bytes())
     json.dump(results, open(ws / 'replay_status.json', 'w'), indent=1)

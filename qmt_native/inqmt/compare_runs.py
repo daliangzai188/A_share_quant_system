@@ -84,8 +84,6 @@ def main():
             pairs.append(('snapshot', day, f, run / 'snapshots' / day / f.name))
         for f in sorted((ref / 'reports/paper_trade/ab_filtered_daily_ops').glob('*_%s*' % day)):
             pairs.append(('ac_report', day, f, vfs / f.relative_to(ref)))
-        for f in sorted((ref / 'reports/strategy_e').glob('e_signal_%s*' % day)):
-            pairs.append(('e_report', day, f, vfs / f.relative_to(ref)))
     for f in sorted((ref / 'data/processed/daily_merged_by_date').glob('*.csv')):
         pairs.append(('partition', f.stem, f, vfs / f.relative_to(ref)))
     summary = {}

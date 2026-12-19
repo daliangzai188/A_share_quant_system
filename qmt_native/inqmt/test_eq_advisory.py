@@ -1,6 +1,6 @@
 # coding: utf-8
 """Step 13 inside the bundle with its pushes going to the QMT-log outbox:
-  * 10-20 (production seed): decision equal to production, review check with no trigger and
+  * 10-20 (production seed): decision equal to production (E's 10-19 trade removed, 2026-12-18), review check with no trigger and
     the same review state production wrote that day;
   * 10-09 (a Friday, 10-08 seed): the weekly report is pushed;
   * ACE+M+L from its activation day: previous snapshots stay intact and the separate
@@ -16,8 +16,9 @@ from qn_paths import A_SYSTEM_REPO
 from test_confirm_history import checkpoint_cases, l_allocation_cases, reference
 
 OLD_EQ = 'qn_state/equity_stop'
-PREVIOUS_EQ = 'qn_state/equity_stop_ace_m_l'
-NEW_EQ = 'qn_state/equity_stop_ace_m_l_confirm3'
+# Pre-upgrade states that a restored snapshot may still carry (2026-12-18: the three-trade one with E).
+PREVIOUS_EQS = ('qn_state/equity_stop_ace_m_l', 'qn_state/equity_stop_ace_m_l_confirm3')
+NEW_EQ = 'qn_state/equity_stop_ace_m_l_ac'
 SHADOW_NAV = 'reports/equity_curve_stop/shadow_nav_latest.csv'
 
 
@@ -51,8 +52,9 @@ def run(seed, day, new_seed=None, replay_dates=()):
             vfs.put_bytes('data/raw/' + rel, (Path(new_seed) / 'fixtures' / rel).read_bytes())
         # Restoring a pre-upgrade snapshot happens AFTER the shipping seed.
         # Neither its NAV nor its (more recent) restart may replace the new history.
-        vfs.put_text(PREVIOUS_EQ + '/state.json', '{"replay_start":"20991231"}')
-        vfs.put_text(PREVIOUS_EQ + '/shadow_nav.csv', 'old')
+        for previous_eq in PREVIOUS_EQS:
+            vfs.put_text(previous_eq + '/state.json', '{"replay_start":"20991231"}')
+            vfs.put_text(previous_eq + '/shadow_nav.csv', 'old')
     old_state = vfs.get_text(OLD_EQ + '/state.json')
     src = open(os.path.join(A_SYSTEM_REPO, 'src/execution_completion_tracker.py'), encoding='utf-8').read()
     fields = ast.literal_eval(re.search(r'^SUMMARY_FIELDS = (\[.*?\])\n', src, re.S | re.M).group(1))
@@ -73,7 +75,14 @@ def run(seed, day, new_seed=None, replay_dates=()):
         'data/state/review_trigger_state.json') else None
     if new_seed:
         checkpoint_cases(loader.load('qn.eq_confirm_history'))
-        l_allocation_cases(loader.load('src.portfolio_ace_m'))
+        portfolio = loader.load('src.portfolio_ace_m')
+        assert 'E' in portfolio.EXIT_ONLY_LEGS and 'E' not in portfolio.ALL_LEGS
+        assert portfolio.first_leg_to_open({'E': lambda: True}) is None
+        assert portfolio.position_in_family({'strategy_leg': 'E'}, 'ACE')
+        assert 'scripts.run_strategy_e_signal' not in ns['QN_MODULES']
+        assert 'src.strategy_e' not in ns['QN_MODULES']
+        assert 'config/strategy_e_r1_scenarios.json' not in ns['QN_STATIC_FILES']
+        l_allocation_cases(portfolio)
         gate = loader.load('src.equity_curve_stop')
         config = json.loads(vfs.get_text('config/config.json'))
         payload = 'data/state/equity_curve_stop_decision.json'
@@ -91,8 +100,9 @@ def run(seed, day, new_seed=None, replay_dates=()):
             assert not bad.allowed and not bad.halt_valid
         assert not any(line.startswith('EQUITY_CURVE_STOP_WEEKLY_FAILED') for line in lines)
         unchanged = (old_state == vfs.get_text(OLD_EQ + '/state.json')
-                     and vfs.get_text(PREVIOUS_EQ + '/shadow_nav.csv') == 'old'
-                     and json.loads(vfs.get_text(PREVIOUS_EQ + '/state.json')) == {'replay_start': '20991231'})
+                     and all(vfs.get_text(p + '/shadow_nav.csv') == 'old'
+                             and json.loads(vfs.get_text(p + '/state.json')) == {'replay_start': '20991231'}
+                             for p in PREVIOUS_EQS))
         return decision, vfs.get_text(SHADOW_NAV), lines, unchanged
     gate = loader.load('src.equity_curve_stop')
     config = dict(json.loads(vfs.get_text('config/config.json')), portfolio_framework='ace_m')
@@ -106,11 +116,44 @@ def nav_rows(text):
             for row in csv.DictReader(io.StringIO(text.lstrip(u'\ufeff')))]
 
 
+def seed_packaging_check(repo):
+    """A legacy seed must fail even via the explicit packaging override."""
+    from tempfile import TemporaryDirectory
+    from unittest.mock import patch
+    with patch.object(sys, 'path', [BASE] + sys.path):
+        import build_qmt_strategy as package
+        from inqmt import eq_confirm_history as history
+    with TemporaryDirectory() as folder, patch.object(package, 'REPO', repo), \
+            patch.dict(os.environ, {'QN_EQ_SEED_ACE_M_L': folder}):
+        source = Path(folder) / OLD_EQ
+        source.mkdir(parents=True)
+        for name in package.ACE_M_L_EQ_FILES:
+            (source / name).write_bytes(b'fixture')
+        nav = Path(folder) / SHADOW_NAV
+        nav.parent.mkdir(parents=True)
+        nav.write_text('action_date,shadow_nav\n20261218,1.0\n', encoding='utf-8')
+        state = history.checkpoint(dict(seed_until='20261218', replay_start='20261218',
+                                        replay_cash=500., initial_cash=500.), [])
+        path = source / 'state.json'
+        path.write_text(json.dumps(state), encoding='utf-8')
+        assert package.ace_m_l_seed_files()[NEW_EQ + '/state.json'] == path.read_bytes()
+        state['confirmation_schema'] = 'ace_confirmed_3_v1'
+        state['confirmation_sha256'] = history._digest(state)
+        path.write_text(json.dumps(state), encoding='utf-8')
+        try:
+            package.ace_m_l_seed_files()
+        except ValueError as exc:
+            assert 'A/C confirmation checkpoint' in str(exc)
+        else:
+            raise AssertionError('Legacy E-inclusive seed accepted in A/C namespace')
+
+
 def new_framework_check():
     repo = Path(A_SYSTEM_REPO)
     config = json.loads((repo / 'config' / 'config.json').read_text(encoding='utf-8'))
     if config.get('portfolio_framework') != 'ace_m_l':
         return True
+    seed_packaging_check(repo)
     seed = os.environ.get('QN_EQ_SEED_ACE_M_L')
     if not seed:
         print('ACE+M+L seed is required by the active configuration')
@@ -167,7 +210,12 @@ def main():
     prod_state = json.load(open(os.path.join(BASE, 'vm_state/files/data/state/review_trigger_state.json'),
                                 encoding='utf-8-sig'))
     d, state, lines, pushes = run(os.path.join(BASE, 'eqseed_prod_full'), '20261020')
-    same = all(d.get(k) == prod.get(k) for k in ('signal_date', 'action_date', 'allowed', 'lag_nav', 'lag_ma', 'shadow_last_nav'))
+    # 2026-12-18 E removed: production's 10-20 shadow still had E's 10-19 trade (E signal of 10-16, -3.47%),
+    # the only executed trade after 10-16. Without E the shadow stays flat from 10-16, so the last NAV is
+    # production's own 10-16 value; every other field is unchanged (the lag date 10-13 precedes that trade).
+    prod_nav = dict(nav_rows(open(os.path.join(BASE, 'eqseed_prod_full', SHADOW_NAV), encoding='utf-8-sig').read()))
+    expected = dict(prod, shadow_last_nav=prod_nav['20261016'])
+    same = all(d.get(k) == expected.get(k) for k in ('signal_date', 'action_date', 'allowed', 'lag_nav', 'lag_ma', 'shadow_last_nav'))
     same &= d.get('method_id') == 'shadow_nav_lag6_below_ma60_blocks_new_entries_v1'
     print('10-20 decision equal to production:', same, '| review state equal:', state == prod_state, '| pushes:', len(pushes))
     for l in lines:

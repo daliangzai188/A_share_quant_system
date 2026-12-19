@@ -26,9 +26,9 @@ OUT = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / 'inqmt' / 'qn_core_gene
 PROFILE = sys.argv[3] if len(sys.argv) > 3 else 'pipeline'
 
 ROOT_SCRIPTS = ['scripts/clean_collected_data.py', 'scripts/build_dynamic_features.py',
-                'scripts/score_limit_up_fill_probability.py', 'scripts/run_paper_ab_filtered_daily_ops.py',
-                'scripts/run_strategy_e_signal.py']
-STATIC_FILES = ['config/config.json', 'config/strategy_config.json', 'config/strategy_e_r1_scenarios.json']
+                'scripts/score_limit_up_fill_probability.py', 'scripts/run_paper_ab_filtered_daily_ops.py']
+# Strategy E was removed on 2026-12-18 (its signal script and rule file no longer exist in the main repo).
+STATIC_FILES = ['config/config.json', 'config/strategy_config.json']
 PACKAGES = ('src', 'scripts')
 # Full system: the trading daemon plus every script it runs as a child process.
 FULL_ROOTS = ['scripts/trading_daemon.py', 'qmt_inner/engine.py', 'qmt_inner/protocol.py',

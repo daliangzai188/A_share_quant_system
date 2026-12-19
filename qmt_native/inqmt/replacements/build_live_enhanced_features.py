@@ -3,7 +3,7 @@
 
 Step 5 fetches Tushare moneyflow / top_list / auction data, which cannot be reached from
 QMT's built-in Python. Its outputs (auction/open_5m/sector_moneyflow/top_list feature
-files) are optional inputs that no A/C/E selection condition references; when they are
+files) are optional inputs that no A/C selection condition references; when they are
 absent the strategy code logs "特征文件不存在，跳过" and continues, exactly as here.
 """
 import argparse
@@ -16,7 +16,7 @@ def main():
     parser.add_argument('--max-trade-days')
     args = parser.parse_args()
     print('QMT原生模式：⑤ 增强因子需要 Tushare 资金流/龙虎榜/竞价数据，QMT 内无法获取；'
-          '这些特征不参与 A/C/E 选股条件，本步跳过（%s）' % args.trade_date)
+          '这些特征不参与 A/C 选股条件，本步跳过（%s）' % args.trade_date)
 
 
 if __name__ == '__main__':

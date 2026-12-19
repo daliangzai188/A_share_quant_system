@@ -29,7 +29,7 @@ def seed(vfs, ws, first_day, static_files):
     for rel, text in static_files.items():
         vfs.put_text(rel, text)
         count += 1
-    wanted_dirs = ['data/processed', 'reports/strategy_e', 'reports/paper_trade/ab_filtered_daily_ops']
+    wanted_dirs = ['data/processed', 'reports/paper_trade/ab_filtered_daily_ops']  # E removed 2026-12-18
     for d in wanted_dirs:
         base = os.path.join(ws, d)
         for root, _, files in os.walk(base):
@@ -94,7 +94,7 @@ def main():
             break
         snap = os.path.join(out, 'snapshots', day)
         os.makedirs(snap, exist_ok=True)
-        for rel in list(ns['LIVE'].values()) + ['reports/strategy_e/e_signal_runs_recent.json']:
+        for rel in list(ns['LIVE'].values()):
             if vfs.isfile(rel):
                 open(os.path.join(snap, rel.split('/')[-1]), 'wb').write(vfs.read(rel))
     for rel in vfs.walk_files():

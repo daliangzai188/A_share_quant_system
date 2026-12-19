@@ -58,11 +58,6 @@ def main():
         key = ['ts_code'] if a is not None and 'ts_code' in a.columns else list(a.columns[:1]) if a is not None else ['ts_code']
         cols = [c for c in (a.columns if a is not None else []) if c not in key][:60]
         print(cmp_table(f.name.replace('a_strict_plus_c_hold3_', ''), a, b, key, cols))
-    print('== E')
-    f = ('reports/strategy_e/e_signal_%s_candidates.csv' % day)
-    a, b = rd(p / f), rd(s / f)
-    print(cmp_table('e_candidates', a, b, ['ts_code'] if a is not None and 'ts_code' in a.columns else ['trade_date'],
-                    [c for c in (a.columns if a is not None else []) if c != 'ts_code'][:60]))
     print('== equity-curve stop decision')
     for who, root in (('production', p), ('shadow', s)):
         path = root / 'data/state/equity_curve_stop_decision.json'

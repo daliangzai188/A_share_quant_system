@@ -26,6 +26,12 @@ def checkpoint_cases(mod):
             return
         raise AssertionError('bad confirmation state accepted')
     reject(lambda: read(old, events[2:]))
+    # The old E-inclusive checkpoint is internally consistent. Its schema
+    # must be rejected even when selected under the new directory name.
+    legacy = dict(start, confirmation_schema='ace_confirmed_3_v1')
+    legacy['confirmation_sha256'] = mod._digest(legacy)
+    reject(lambda: read(legacy, events[2:]))
+    reject(lambda: mod.checkpoint(legacy, events))
     reject(lambda: read(dict(start, execution_prefix=events[:1]), events[2:]))
     reject(lambda: read(advanced, events[2:]))
     reject(lambda: read(advanced, []))

@@ -86,6 +86,10 @@ print('seed state', state, 'replay NAV vs provided NAV mismatches', len(mism), m
 if new_framework:
     if mism or list(nav.index) != list(prod.index):
         raise RuntimeError('ACE+M+L方案甲种子与全量复算净值不一致')
+    # Reject an old workspace even if its reference NAV was built with the
+    # matching pre-retirement rules. Never label that history as A/C-only.
+    if 'E' in full['legs'] or detail['strategy_leg'].eq('E').any():
+        raise RuntimeError('影子账仍包含已退役的 E，请用删除 E 后的代码重新回放')
     from src.equity_curve_stop import shadow_executions
     # The activation seed must contain the executed ACE history, including
     # breakeven trades. The compact NAV series has no exit timestamps.

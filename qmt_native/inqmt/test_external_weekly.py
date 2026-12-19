@@ -10,7 +10,7 @@ calls), so it needs no data and no network:
   3. Friday: still exactly one push, no weekly factor-health push any more;
   4. the values handed to the report: factor health, alignment disabled, acknowledged items with recheck dates;
   5. alignment enabled (ACE+M): QMT's exported real buys, the ACE+M start date and the raw data folder reach
-     run_alignment, M and A/C/E slippage and the pool coverage get their configured windows and lines, the
+     run_alignment, M and A/C slippage and the pool coverage get their configured windows and lines, the
      problems go into the one daily push (no separate review push), and the first-seen date of a
      condition is kept from one day to the next;
   6. three-tier strategy warnings enabled: the shadow, factor health, raw data folder and cache file
@@ -93,7 +93,7 @@ def ace_slippage_stats(live, **kwargs):
     return {"completed": 10 if bad else 0, "trades": kwargs["trades"], "limit_pct": kwargs["limit_pct"],
             "average_pct": 1.6 if bad else None, "window": [], "triggered": bad}
 def ace_slippage_triggers(stats):
-    return [SimpleNamespace(key="ace_slippage", detail="A/C/E最近10笔实盘平均双边滑点+1.60%", tier=1)] if stats["triggered"] else []
+    return [SimpleNamespace(key="ace_slippage", detail="A/C最近10笔实盘平均双边滑点+1.60%", tier=1)] if stats["triggered"] else []
 def l_slippage_stats(live, **kwargs):
     kwargs["live_codes"] = sorted(live["ts_code"])
     json.dump(kwargs, open(ROOT / "l_slippage_call.json", "w"))
@@ -423,7 +423,8 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         root, local = os.path.join(tmp, 'A_System'), os.path.join(tmp, 'local')
         setup(root, align=True, alignment_start_date='20261001', ace_m_start_date='20261113',
-              ace_m_l_start_date='20261111', l_slippage_trades=8, l_slippage_limit_pct=1.25)
+              ace_m_l_start_date='20261111', ac_start_date='20261112', l_slippage_trades=8,
+              l_slippage_limit_pct=1.25)
         enable_warnings(root)
         cfg_path = os.path.join(root, 'config', 'config.json')
         cfg = load(cfg_path)
@@ -441,7 +442,8 @@ def main():
         slip = load(os.path.join(root, 'l_slippage_call.json'))
         values = load(os.path.join(root, 'values_call.json'))
         episode = load(os.path.join(root, 'episode_call.json'))
-        c9 = (code == 0 and shadow_call['include_legacy_alignment'] is True
+        # 2026-12-18 E removed: no separate legacy-E alignment shadow; alignment starts at ac_start_date.
+        c9 = (code == 0 and 'include_legacy_alignment' not in shadow_call and alignment['ac_start'] == '20261112'
               and episode['kwargs'] == {'ma_window': 60, 'lag': 6, 'detail': 'ACE-closed'}
               and shadow_call['project_root'] == root and shadow_call['end'] == '20261112'
               and alignment['m_sort_by'] == 'ret5' and alignment['ace_m_l_start'] == '20261111'
@@ -455,7 +457,7 @@ def main():
               and values['l_slippage']['trades'] == 8 and values['l_slippage_error'] == ''
               and 'ACE+M+L样本外月均不低于去掉L' in load(os.path.join(root, 'final_standard_call.json'))
               and len(pushes(root)) == 1 and pushes(root)[0]['title'].startswith('日报 20261112 final'))
-        print('9. ACE+M+L: legacy alignment, ret5/root args, L checks, new thresholds -> %s' % (
+        print('9. ACE+M+L: A/C alignment start, ret5/root args, L checks, new thresholds -> %s' % (
             'ok' if c9 else 'FAIL'))
         ok &= c9
         open(os.path.join(root, 'warnings_fail'), 'w').close()

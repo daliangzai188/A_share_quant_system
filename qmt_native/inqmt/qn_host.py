@@ -29,6 +29,7 @@ QN_PERSIST_INCLUDE = (
     _hre.compile(r'^data/state/'),
     _hre.compile(r'^data/processed/[^/]+\.json$'),
     _hre.compile(r'^reports/account_risk_shadow/'),
+    # Strategy E was removed on 2026-12-18; its old state files are kept for the exit of old E positions.
     _hre.compile(r'^reports/strategy_e/[^/]+\.json$'),
     _hre.compile(r'^reports/strategy_m/[^/]+\.json$'),
     _hre.compile(r'^reports/equity_curve_stop/'),
@@ -42,6 +43,9 @@ QN_PERSIST_INCLUDE = (
     # Three-trade confirmation has its own state so pre-upgrade restores
     # cannot overwrite the verified execution prefix or the matching NAV.
     _hre.compile(r'^qn_state/equity_stop_ace_m_l_confirm3/(state\.json|asof_delta_[0-9]{8}\.csv|sentiment_history\.csv|shadow_nav\.csv)$'),
+    # 2026-12-18 E removed: the A/C-only shadow has its own state so restoring a pre-upgrade
+    # snapshot cannot overwrite it (the three-trade confirmation state above stays for rollback).
+    _hre.compile(r'^qn_state/equity_stop_ace_m_l_ac/(state\.json|asof_delta_[0-9]{8}\.csv|sentiment_history\.csv|shadow_nav\.csv)$'),
     _hre.compile(r'^data/raw/limit_list/[0-9]{8}\.csv$'),
     # accumulated trade records and the day's cached combined plan (09:00 plan, 09:20 orders)
     _hre.compile(r'^reports/execution_tracking/[^/]+\.(csv|json)$'),

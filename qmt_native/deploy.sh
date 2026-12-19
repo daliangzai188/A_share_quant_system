@@ -37,7 +37,7 @@ echo "主仓库 $(git -C "$REPO" rev-parse --short HEAD)，工作仓库 $(git re
 # Other seed inputs retain their existing takeover/daily-update policy.
 NEW_FRAMEWORK=$(venv/bin/python -c 'import json; print(int(str(json.load(open("/Users/eass/Desktop/A_System/config/config.json")).get("portfolio_framework") or "ace_m").strip().lower() == "ace_m_l"))')
 if [ "$NEW_FRAMEWORK" = "1" ] || [ -n "$QN_EQ_SEED_ACE_M_L" ]; then
-  QN_EQ_SEED_ACE_M_L=${QN_EQ_SEED_ACE_M_L:-$PWD/eqseed_prod_ace_m_l_confirm3}
+  QN_EQ_SEED_ACE_M_L=${QN_EQ_SEED_ACE_M_L:-$PWD/eqseed_prod_ace_m_l_ac}
   export QN_EQ_SEED_ACE_M_L
 fi
 

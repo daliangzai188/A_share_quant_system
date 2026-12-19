@@ -2486,7 +2486,7 @@ LIVE = {
 
 
 def qn_close_steps(day, start):
-    """Same arguments the trading daemon passes for the close pipeline steps 2,3,4,6,7."""
+    """Same arguments the trading daemon passes for the close pipeline steps 2,3,4,6 (E's step 7 removed 2026-12-18)."""
     return [
         ('clean', 'scripts.clean_collected_data', ['--start-date', start, '--end-date', day, '--incremental-replace']),
         ('features', 'scripts.build_dynamic_features', ['--start-date', day, '--end-date', day,
@@ -2501,7 +2501,6 @@ def qn_close_steps(day, start):
                                                           '--fill-scored-path', LIVE['scored'],
                                                           '--market-emotion-features-path', LIVE['emotion'],
                                                           '--theme-heat-features-path', LIVE['theme']]),
-        ('e', 'scripts.run_strategy_e_signal', ['--signal-date', day]),
     ]
 
 

@@ -38,7 +38,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 from qn.eq_confirm_history import checkpoint, combined_executions
 from src.data_cleaner import DataCleaner
-from src.equity_curve_stop import (_apply_framework_to_baselines, decision_for_next_action_date,
+from src.equity_curve_stop import (decision_for_next_action_date,
                                    confirmed_decision_for_next_action_date, shadow_executions, LEGACY_METHOD_ID,
                                    load_decision, load_settings,
                                    next_open_date, shadow_nav_from_detail, utc_now_iso, write_decision,
@@ -52,7 +52,7 @@ from src.theme_heat import ThemeHeatBuilder
 from src.utils.config import load_json_config
 
 EQ = PROJECT_ROOT / 'qn_state' / 'equity_stop'
-EQ_ACE_M_L = EQ.with_name('equity_stop_ace_m_l_confirm3')
+EQ_ACE_M_L = EQ.with_name('equity_stop_ace_m_l_ac')  # 2026-12-18 E removed: A/C-only shadow
 LOOKBACK_DAYS = 5
 CONTEXT_DAYS = 2  # segment state features use the previous two trading days
 
@@ -245,9 +245,7 @@ def main():
                            sentiment_path=work / 'market_sentiment.csv',
                            calendar_path=calendar_path,
                            minimum_limit_up_count=int(monthly['market_controller']['minimum_limit_up_count']))
-    baselines, _candidates = variant_sets()
-    if new_shadow:
-        baselines = _apply_framework_to_baselines(baselines, PROJECT_ROOT)
+    baselines, _candidates = variant_sets()  # A/C only since E was removed on 2026-12-18 (its repair filter went with it)
     cache = StaticOutcomeCache()
     legs = {}
     for leg in FIXED_PRIORITY:
@@ -326,7 +324,7 @@ def main():
         # same pushes as production (delivered through the QMT log forwarder)
         if decision['allowed']:
             notify('✅ 方案甲恢复开仓：%s' % next_date,
-                   '%s。%s起A/C/E恢复正常目标上限；实际新仓另受联开、连亏、总仓位及现金约束。' % (
+                   '%s。%s起A/C恢复正常目标上限；实际新仓另受联开、连亏、总仓位及现金约束。' % (
                        decision['reason'], next_date), level='timeSensitive')
         elif new_shadow:
             notify('⏸ 方案甲停手：%s起ACE按20%%小仓执行' % next_date,
@@ -335,7 +333,7 @@ def main():
                    '实际新仓另受联开、连亏、总仓位及现金约束。' % decision['reason'], level='timeSensitive')
         else:
             notify('⏸ 方案甲停手：%s起ACE按20%%小仓执行' % next_date,
-                   '影子净值%s=%.4f，低于其60日均线%.4f。2026-11-12起停手期A/C/E按20%%目标仓位照常开仓，'
+                   '影子净值%s=%.4f，低于其60日均线%.4f。2026-11-12起停手期A/C按20%%目标仓位照常开仓，'
                    'M不受影响；已有持仓照常到期卖出；影子净值回到均线上方后恢复正常目标上限，'
                    '实际开仓金额仍受M占用、组合总仓位上限及可用资金约束。' % (
                        decision.get('lag_date', ''), float(decision.get('lag_nav') or 0), float(decision.get('lag_ma') or 0)),
