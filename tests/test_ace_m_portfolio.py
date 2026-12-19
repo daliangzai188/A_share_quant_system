@@ -418,8 +418,8 @@ class MExecutionTests(unittest.TestCase):
         order = adapter.orders[0]
         self.assertEqual(order.ts_code, "300100.SZ")
         self.assertEqual(order.strategy_leg, "M")
-        self.assertAlmostEqual(order.price, 11.99)                 # 涨停价-0.01
-        self.assertEqual(order.quantity, 6800)                     # 82,500 / 11.99 → 6800股
+        self.assertAlmostEqual(order.price, 11.30)                 # 82,500 / 7300 向下取分
+        self.assertEqual(order.quantity, 7300)                     # 82,500 / 11.20 → 7300股
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertFalse(state["items"][0]["ace_active"])
 
@@ -440,9 +440,11 @@ class MExecutionTests(unittest.TestCase):
                                "300200.SZ": self._quote(open_price=10.8, last=10.8)}, {})
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 30))
         self._run(td.job_m_after_auction, adapter, now=datetime.datetime(2026, 9, 21, 9, 26, 5))
-        self.assertIn("oid1", adapter.cancelled)
+        self.assertEqual(adapter.cancelled, [])  # 未到项目允许撤单的时段
+        adapter.fills["oid1"] = [SimpleNamespace(filled_qty=0, is_terminal=False),
+                                 SimpleNamespace(filled_qty=0, is_terminal=True)]
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
-        self.assertEqual(state["items"][0]["stage"], "select")
+        self.assertEqual(state["items"][0]["stage"], "auction")
         ps = self._patches(adapter, now=datetime.datetime(2026, 9, 21, 9, 30, 30))
         for p in ps:
             p.start()
@@ -455,6 +457,7 @@ class MExecutionTests(unittest.TestCase):
             for p in reversed(ps):
                 p.stop()
         item = st["items"][0]
+        self.assertEqual(adapter.cancelled, ["oid1"])
         self.assertEqual(item["ts_code"], "300200.SZ")
         self.assertGreater(int(item["filled_qty"]), 0)
         self.assertLessEqual(adapter.orders[-1].price, round(10.8 * 1.02, 2) + 1e-9)

@@ -239,6 +239,12 @@ class LSizingBesideAceTests(unittest.TestCase):
         self.assertFalse(item["auction_cash_limited"])
 
     def test_ace_limit_price_freeze_does_not_shrink_l_target(self) -> None:
+        self._check_auction_and_pov(auction_fill=700, available=10_650.0, pov_qty=800)
+
+    def test_ace_limit_price_freeze_partial_l_fill_only_counts_filled_shares(self) -> None:
+        self._check_auction_and_pov(auction_fill=600, available=11_700.0, pov_qty=900)
+
+    def _check_auction_and_pov(self, *, auction_fill, available, pov_qty):
         # ACE 目标 82,500 按涨停价冻结 90,750，可用资金只剩 9,250
         adapter = self._adapter(available_cash=9_250.0, frozen_cash=90_750.0)
         self._at(td.job_l_premarket_buy, adapter, 9, 20)
@@ -246,21 +252,24 @@ class LSizingBesideAceTests(unittest.TestCase):
         # 规则目标：9,250 + 90,750 − 82,500 − 缓冲 1,000 = 16,500，与 ACE 没冻结时相同（test_ace_plan_reserves_cash_for_ace_first）
         self.assertAlmostEqual(item["target_amount"], 16_500.0)
         self.assertTrue(item["auction_cash_limited"])
-        # 竞价单只挂买得起的：(9,250 − 1,000) ÷ 11.99 → 600 股
-        self.assertEqual([o.quantity for o in adapter.orders], [600])
-        # 09:26：竞价 600 股按开盘价 10.50 成交，ACE 也成交了，冻结退回
-        adapter.fills = {"oid1": [SimpleNamespace(filled_qty=600, avg_price=10.5, is_terminal=True)]}
+        # 可冻结8,250元，按昨收10元上浮12%定量700股；8,250÷700向下取到分为11.78。
+        self.assertEqual([(o.quantity, o.price) for o in adapter.orders], [(700, 11.78)])
+        self.assertLessEqual(item["auction_qty"] * item["auction_price"], 9_250 - 1_000)
+        # 09:26：竞价按开盘价10.50全部或部分成交，ACE也成交了，冻结退回
+        adapter.fills = {"oid1": [SimpleNamespace(filled_qty=auction_fill, avg_price=10.5, is_terminal=True)]}
         adapter.quotes["300100.SZ"] = self._quote(open_price=10.5, last=10.5)
-        adapter.account.update(available_cash=11_700.0, frozen_cash=0.0)
+        adapter.account.update(available_cash=available, frozen_cash=0.0)
         self._at(td.job_l_after_auction, adapter, 9, 26)
         self.assertEqual(len(adapter.orders), 1)
         item = self._item()
-        self.assertEqual((item["auction_filled_qty"], item["auction_cost"]), (600, 6300.0))
+        self.assertEqual((item["auction_filled_qty"], item["auction_cost"]), (auction_fill, auction_fill * 10.5))
         self.assertNotIn("last_market_amount", item)
         self._first_pov(adapter)
         order = adapter.orders[-1]
         # 同样的累计成交额也可参与第一片；第一片先按开盘阶梯挂单第一档=开盘价+2%挂（2026-12-18起）。
-        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", 900, 10.71))
+        self.assertEqual((order.source_key.split("|")[0], order.quantity, order.price), ("L_POV", pov_qty, 10.71))
+        self.assertLessEqual(item["auction_cost"] + order.quantity * order.price, 16_500)
+        self.assertLessEqual(order.quantity * order.price, available - 1_000)
         self.assertTrue(order.source_key.endswith("|1|LADDER1"))
 
     def _first_pov(self, adapter):

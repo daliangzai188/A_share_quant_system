@@ -333,6 +333,8 @@
     "liquidity_cap_fail_closed": "bool",
     "pov_enabled": "bool",
     "pov_note": "string",
+    "auction_sizing_premium": "number",
+    "auction_reserve_fraction": "number",
     "pov_auction_share_tiers": "list",
     "pov_auction_share_tiers_note": "string",
     "pov_auction_share": "number",

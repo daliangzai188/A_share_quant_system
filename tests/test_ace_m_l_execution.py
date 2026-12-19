@@ -203,22 +203,22 @@ class LExecutionTests(unittest.TestCase):
         self.assertEqual(adapter.orders, [])
         self.assertFalse(self.l_state.exists())
 
-    def test_ace_normal_uses_25pct_at_limit_minus_one_tick(self) -> None:
+    def test_ace_normal_uses_25pct_at_budget_capped_limit(self) -> None:
         adapter = self._adapter()
         self._premarket(adapter)
         self.assertEqual(len(adapter.orders), 1)
         order = adapter.orders[0]
-        self.assertEqual((order.ts_code, order.strategy_leg, order.price), ("300100.SZ", "L", 11.99))
-        self.assertEqual(order.quantity, 2000)                        # 25,000 / 11.99 → 2000 股
+        self.assertEqual((order.ts_code, order.strategy_leg, order.price), ("300100.SZ", "L", 11.36))
+        self.assertEqual(order.quantity, 2200)                        # 25,000 / 11.20 → 2200 股
         self.assertEqual(order.metadata["planned_exit_date"], "20260922")
 
     def test_ace_halted_60pct_self_stop_and_streak(self) -> None:
-        cases = [(PM.GATE_REDUCED, True, 1.0, 5000),                  # 60,000 / 11.99 → 5000 股
-                 (PM.GATE_FULL, False, 1.0, 2000),                    # 25,000 / 11.99 → 2000 股
-                 (PM.GATE_REDUCED, False, 1.0, 2000),
+        cases = [(PM.GATE_REDUCED, True, 1.0, 5300),                  # 60,000 / 11.20 → 5300 股
+                 (PM.GATE_FULL, False, 1.0, 2200),                    # 25,000 / 11.20 → 2200 股
+                 (PM.GATE_REDUCED, False, 1.0, 2200),
                  (PM.GATE_FULL, False, 0.3, 600),
-                 (PM.GATE_REDUCED, False, 0.3, 600),                  # 7,500 / 11.99 → 600 股
-                 (PM.GATE_REDUCED, True, 0.3, 1500)]                  # 60%×0.3=18,000 → 1500 股
+                 (PM.GATE_REDUCED, False, 0.3, 600),                  # 7,500 / 11.20 → 600 股
+                 (PM.GATE_REDUCED, True, 0.3, 1600)]                  # 60%×0.3=18,000 → 1600 股
         for mode, allowed, streak, qty in cases:
             with self.subTest(mode=mode, allowed=allowed, streak=streak):
                 self.l_state = Path(self.tmp.name) / ("l_state_%s_%s_%s.json" % (mode, allowed, streak))
@@ -243,8 +243,8 @@ class LExecutionTests(unittest.TestCase):
                                    "ts_code": "000001.SZ"}])
         adapter = self._adapter()
         self._premarket(adapter, decisions=decisions)
-        # ACE 82.5% 目标先留着：现金 100,000 − 缓冲 1,000 − 82,500 = 16,500（比 99.5%−82.5%=17,000 小）→ 1300 股
-        self.assertEqual(adapter.orders[0].quantity, 1300)
+        # ACE 82.5% 目标先留着：现金 100,000 − 缓冲 1,000 − 82,500 = 16,500（比 99.5%−82.5%=17,000 小）→ 1400 股
+        self.assertEqual(adapter.orders[0].quantity, 1400)
 
     def test_auction_fill_recorded_as_l_with_next_day_close(self) -> None:
         adapter = self._adapter(open_price=10.5, last=10.5)
@@ -261,7 +261,9 @@ class LExecutionTests(unittest.TestCase):
         adapter = self._adapter(open_price=12.0, last=12.0)
         self._premarket(adapter)
         self._run(td.job_l_after_auction, adapter, now=datetime.datetime(2026, 9, 21, 9, 26, 5))
-        self.assertIn("oid1", adapter.cancelled)
+        self.assertEqual(adapter.cancelled, [])  # 09:26 还不能撤
+        adapter.fills["oid1"] = [SimpleNamespace(filled_qty=0, is_terminal=False),
+                                 SimpleNamespace(filled_qty=0, is_terminal=True)]
         ps = self._patches(adapter, now=datetime.datetime(2026, 9, 21, 9, 30, 30))
         for p in ps:
             p.start()
@@ -271,6 +273,7 @@ class LExecutionTests(unittest.TestCase):
         finally:
             for p in reversed(ps):
                 p.stop()
+        self.assertEqual(adapter.cancelled, ["oid1"])
         self.assertTrue(st["items"][0]["done"])
         self.assertIn("不递补", st["items"][0]["done_reason"])
         self.assertEqual(len(adapter.orders), 1)                     # 只有那张被撤的竞价单
@@ -282,12 +285,12 @@ class LExecutionTests(unittest.TestCase):
         cm = self._run(lambda: td.l_commitment_for_m("20260921", []), adapter,
                        now=datetime.datetime(2026, 9, 21, 9, 20, 40))
         self.assertAlmostEqual(cm["unfilled"], 25_000.0)
-        self.assertAlmostEqual(cm["frozen"], 2000 * 11.99)
+        self.assertAlmostEqual(cm["frozen"], 2200 * 11.36)
         self.assertIn("300100.SZ", cm["codes"])
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 45))
         m_order = adapter.orders[-1]
         self.assertEqual((m_order.ts_code, m_order.strategy_leg), ("300200.SZ", "M"))   # L 的票 M 不买
-        self.assertEqual(m_order.quantity, 6200)                     # min(82.5%, 99.5%−25%)=74,500 → 6200 股
+        self.assertEqual(m_order.quantity, 6600)                     # min(82.5%, 99.5%−25%)=74,500 → 6600 股
         m_item = json.loads(self.m_state.read_text(encoding="utf-8"))["items"][0]
         self.assertAlmostEqual(m_item["l_reserved"], 25_000.0)
         # L 收口没买到：M 把预留拿回来，目标按 82.5% 重算

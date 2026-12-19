@@ -14,7 +14,7 @@ from src.utils.time_utils import now_beijing, today_beijing
 from src.daemon.common import (
     PROJECT_ROOT,
     _entry_amount_text,
-    _floor_buy_quantity_by_amount,
+    _ac_auction_order,
     _notify,
     _track_execution,
     is_trade_day,
@@ -55,7 +55,6 @@ from src.daemon.buy import (
     _enqueue_opening_pov_from_plan,
     _new_buy_execution_gate,
     _notify_new_buy_gate_block,
-    _pov_auction_seed_quantity,
     _pov_enqueue,
     _premarket_buy_price,
     _start_pov_worker,
@@ -158,7 +157,7 @@ def job_preopen_plan() -> None:
     if combined is None:
         logger().error("09:00 组合状态机决策生成两次失败，09:20将现场重算（可能影响集合竞价排队）。")
         return
-    logger().info("09:00 组合状态机计划已生成，09:20复核后如有开仓计划将直接按涨停价预挂。")
+    logger().info("09:00 组合状态机计划已生成，09:20复核后如有开仓计划将按预算和竞价容量限价预挂。")
     # 早盘开仓计划推送已前移至 08:50 独立任务(job_morning_plan_push)：
     # 正常情况09:00不重复推；仅当08:50通知没有成功落标时，利用距09:20仍有
     # 20分钟的窗口补发，避免“交易能下单、用户却没收到早盘计划”的静默故障。
@@ -282,7 +281,7 @@ def _premarket_buy_one_order(
 
         # 取价必须在 register_entry_plan 之前，台账登记的才是真正挂出去的股数。
         # 本次目标是最终实际成交额，不是09:20参考价×股数；集合竞价种子单
-        # 必须按涨停委托价核本次最坏成交硬顶，实际开盘价确定后的金额缺口
+        # 必须按最终委托价核本次最坏成交硬顶，实际开盘价确定后的金额缺口
         # 交给09:30~10:30原有POV按真实成交额动态补足。
         quote = quote_map.get(ts_code)
         price, price_label = _premarket_buy_price(quote, ts_code, name_s, signal_date_s)
@@ -301,16 +300,21 @@ def _premarket_buy_one_order(
                 logger().warning("C 限仓同票已有持仓，禁止再次竞价预挂 %s。", ts_code)
                 return
             hard_cap_amount = min(hard_cap_amount, c_cap)
-        qty_by_hard_cap = _floor_buy_quantity_by_amount(hard_cap_amount, price, 100)
-        if qty_by_hard_cap < qty:
-            logger().warning(
-                "🔻 [盘前买入] %s %s 按涨停委托价%.2f元核本次硬顶：%d股→%d股"
-                "（最坏委托金额不超过%s；不再按09:20参考价倒推最终仓位）。",
-                ts_code, name_s, price, qty, qty_by_hard_cap,
-                _entry_amount_text(hard_cap_amount, equity_snapshot),
-            )
-            qty = qty_by_hard_cap
-        if qty <= 0:
+        reference_price = to_float(row.get("reference_price", 0.0))
+        sig_amt_pov = _signal_day_amount(ts_code, signal_date_s.strip().split(".")[0])
+        ceiling = price
+        price, total_target_qty, qty_auction, auction_cap, pov_auction_share = _ac_auction_order(
+            upper_limit=ceiling, pre_close=to_float(getattr(quote, "pre_close", 0.0)),
+            target_qty=qty, auction_cash=hard_cap_amount, reference_price=reference_price,
+            signal_day_amount=sig_amt_pov, live_cfg=lt_cfg, pov_enabled=pov_enabled,
+        )
+        if price < ceiling:
+            price_label = "竞价限价"
+        if total_target_qty < qty:
+            logger().info("[盘前买入] %s %s 本次硬顶%s，目标%d股→%d股，竞价%d股，最终限价%.2f。",
+                          ts_code, name_s, _entry_amount_text(hard_cap_amount, equity_snapshot),
+                          qty, total_target_qty, qty_auction, price)
+        if total_target_qty <= 0:
             logger().error(
                 "❌ [盘前买入] %s %s 本次目标%s不可执行或按委托价%.2f元不足一手"
                 "（QMT可用现金%.2f万，本次硬顶%s），放弃本笔。",
@@ -325,45 +329,27 @@ def _premarket_buy_one_order(
                     level="timeSensitive")
             return
 
-        total_target_qty = qty
-        reference_price = float(row.get("reference_price", 0.0) or 0.0)
+        qty = qty_auction
         total_target_amount = target_actual_amount
-        pov_planned_qty = 0
+        pov_planned_qty = max(total_target_qty - qty, 0)
         pov_target_amount = 0.0
-        sig_amt_pov = _signal_day_amount(ts_code, signal_date_s.strip().split(".")[0])
-
-        # POV竞价段拆分仍保持原流动性规则：竞价单只买信号日成交额×0.1%
-        # 左右（竞价池的10%），超出部分转09:30后平滑段。即使盘前估算
-        # 不需要拆分，也会在开盘后复核实际成交金额；达到本次目标时零下单结束。
-        if pov_enabled:
-            ref_p = float(row.get("reference_price", 0.0) or 0.0)
-            qty_auction, auction_cap, pov_auction_share = _pov_auction_seed_quantity(
-                total_target_qty=qty,
-                reference_price=ref_p,
-                signal_day_amount=sig_amt_pov,
-                live_cfg=lt_cfg,
-                lot_size=int(lt_cfg.get("round_lot_size", 100)),
-            )
-            if qty_auction < qty:
-                smooth_amt = max(total_target_amount - qty_auction * ref_p, 0.0)
-                if ref_p <= 0 or sig_amt_pov <= 0:
+        if pov_planned_qty:
+            smooth_amt = max(total_target_amount - qty * reference_price, 0.0)
+            if reference_price <= 0 or sig_amt_pov <= 0:
                     logger().error(
-                        "⛔ [POV] %s %s 无法可靠计算集合竞价容量"
-                        "（参考价%.3f、信号日成交额%.0f），竞价挂0股；"
-                        "本次完整目标%s交给09:30后POV按实时成交量执行。",
-                        ts_code, name_s, ref_p, sig_amt_pov,
-                        _entry_amount_text(total_target_amount, equity_snapshot),
-                    )
-                else:
-                    logger().warning(
-                        "✂️ [POV] %s %s 竞价段限%.1f万(信号日成交%.0f万×%.2f%%),"
-                        "竞价挂%d股；09:30后按实际成交额重算目标缺口（当前预估%.1f万）。",
-                        ts_code, name_s, auction_cap / 1e4, sig_amt_pov / 1e4,
-                        pov_auction_share * 100, qty_auction, smooth_amt / 1e4,
-                    )
-                qty = qty_auction
-                pov_planned_qty = max(total_target_qty - qty_auction, 0)
-                pov_target_amount = smooth_amt
+                    "⛔ [POV] %s %s 无法可靠计算集合竞价容量（参考价%.3f、信号日成交额%.0f），竞价挂0股；"
+                    "本次完整目标%s交给09:30后POV按实时成交量执行。",
+                    ts_code, name_s, reference_price, sig_amt_pov,
+                    _entry_amount_text(total_target_amount, equity_snapshot),
+                )
+            else:
+                logger().warning(
+                    "✂️ [POV] %s %s 竞价段限%.1f万(信号日成交%.0f万×%.2f%%),"
+                    "竞价挂%d股；09:30后按实际成交额重算目标缺口（当前预估%.1f万）。",
+                    ts_code, name_s, auction_cap / 1e4, sig_amt_pov / 1e4,
+                    pov_auction_share * 100, qty, smooth_amt / 1e4,
+                )
+            pov_target_amount = smooth_amt
 
         if st_open_forbidden(ts_code, name_s):
             logger().error("⛔ [ST禁买] %s %s 命中ST/风险警示铁律，拦截09:20盘前买入委托。", ts_code, name_s)
@@ -562,7 +548,9 @@ def job_premarket_buy() -> None:
         buy_orders = resize_buy_orders_for_live_account(
             planned_orders=buy_orders,
             account=account,
-            quote_map=quote_map,
+            # 与回放共用信号日参考价计算目标股数，竞价最新价不能提前改变定量。
+            # 实时昨收、涨停价仍从原 quote_map 交给竞价定量和限价函数。
+            quote_map={},
             current_market_value=_strategy_only_market_value(
                 positions_live,
                 exclude_due_today=False,
@@ -595,8 +583,8 @@ def job_premarket_buy() -> None:
     if pending_buys:
         _start_premarket_buy_monitor()
         # 开仓计划通知：09:20预挂成功即推送，让用户开盘前就知道今日买什么，
-        # 不必等09:30成交确认。金额按预挂价（涨停价）估算，实际按集合竞价开盘价
-        # 成交通常更低；预挂失败的场景由09:30补买路径的“开仓执行降级”告警覆盖。
+        # 不必等09:30成交确认。金额按实际委托限价估算，竞价可能不成交。
+        # 预挂失败的场景由09:30补买路径的“开仓执行降级”告警覆盖。
         plan_parts = []
         for b in pending_buys:
             qty_b = int(b.get("qty", 0))
@@ -609,7 +597,7 @@ def job_premarket_buy() -> None:
                 f"，硬顶{_entry_amount_text(to_float(b.get('entry_hard_cap_amount', 0.0)), to_float(b.get('entry_equity_snapshot', 0.0)))}"
             )
         _notify("buy_result", "📋 今日开仓计划已预挂",
-                "；".join(plan_parts) + "。09:20集合竞价预挂完成，实际按开盘价成交（通常低于预挂价），"
+                "；".join(plan_parts) + "。09:20集合竞价预挂完成，若竞价成交则按开盘价结算，"
                 "09:30确认实际成交额后，低于本次目标的缺口由现有POV在本次硬顶内校准。",
                 level="timeSensitive")
     if pov_items:

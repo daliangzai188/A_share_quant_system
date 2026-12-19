@@ -139,7 +139,12 @@ def test_a_resize_l_auction_and_opening_agree(session, mode, allowed, a_pct, l_p
     assert item["target_amount"] == pytest.approx(ASSET * l_pct * mult)
     assert item["target_amount"] == pytest.approx(session.opening_budget()["amount"])
     assert item["target_amount"] + pov["hard_cap_amount"] <= ASSET * .995 + .01
-    assert l_order.quantity == int(item["target_amount"] / 11.99 / 100) * 100
+    # 昨收10元，先按11.20元定整手，再把限价抬到预算可承受的最高分，至多11.99元。
+    budget_cents = round(ASSET * l_pct * mult * 100)
+    shares = budget_cents // (1120 * 100) * 100
+    assert (l_order.quantity, l_order.price) == (shares, min(1199, budget_cents // shares) / 100)
+    assert l_order.quantity * l_order.price <= item["target_amount"] + .01
+    assert sum(o.quantity * o.price for o in session.adapter.orders) + 1000 <= ASSET + .01
     buy_l.job_l_premarket_buy()
     assert len(session.adapter.orders) == 2
 
@@ -169,8 +174,11 @@ def test_pending_ace_freeze_caps_actual_l_order_and_preserves_target_for_pov(ses
     buy_l.job_l_premarket_buy()
     item = buy_l._l_load_state()["items"][0]
     assert item["target_amount"] == pytest.approx(119_400)
-    assert session.adapter.orders[0].quantity == 9700
-    assert session.adapter.orders[0].quantity * 11.99 + 82_000 + 1000 <= ASSET
+    [order] = session.adapter.orders
+    # 可冻结117,000元，按11.20元取整后只挂10,400股，抬至11.25元正好用满。
+    assert (order.quantity, order.price) == (10400, 11.25)
+    assert order.quantity * order.price + 82_000 + 1000 <= ASSET
+    assert item["auction_cash_limited"]
 
 
 @pytest.mark.parametrize("changes", [
@@ -237,7 +245,8 @@ def test_old_ace_blocks_splitting_without_reserving_an_unexecutable_plan(session
     buy_l.job_l_premarket_buy()
     [order] = session.adapter.orders
     assert order.strategy_leg == "L"
-    assert order.quantity == 4100
+    assert (order.quantity, order.price) == (4400, 11.36)
+    assert order.quantity * order.price <= budget["amount"]
     [item] = state._l_load_state()["items"]
     assert item["target_amount"] == pytest.approx(budget["amount"])
 

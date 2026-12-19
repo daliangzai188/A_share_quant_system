@@ -5,12 +5,16 @@
 from __future__ import annotations
 
 import datetime
+import math
 import time
 from typing import Any
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing
-from src.daemon.common import PROJECT_ROOT, logger
+from src.market_rules import order_cancel_allowed
+from src.portfolio_ace_m import M_LEG
+from src.daemon.common import PROJECT_ROOT, _fmt_wan, _notify, logger
+from src.daemon.state import _record_live_buy
 from src.daemon.qmt import _qmt_get, _qmt_lock
 
 
@@ -118,3 +122,96 @@ def _try_cancel_order(
         logger().info("撤单 %s（%s）请求%s", ts_code, order_id, "已提交" if ok else "失败")
     except Exception as e:
         logger().warning("撤单 %s（%s）异常：%s", ts_code, order_id, e)
+
+
+def _ml_reported_quantity(fill: Any, expected: int) -> int | None:
+    """委托累计量可能领先于成交明细。不能把委托缺字段当作已成零股。"""
+    raw = getattr(fill, "raw", None) or {}
+    for key in ("traded_volume", "m_nVolumeTraded", "m_nTradedVolume", "traded_qty", "deal_volume"):
+        value = raw.get(key)
+        if value is not None and value != "":
+            quantity = float(value)
+            if not quantity.is_integer() or not 0 <= quantity <= expected:
+                raise ValueError("竞价委托累计成交量无效")
+            return int(quantity)
+    return None
+
+
+def _record_ml_auction_fill(
+    item: dict[str, Any], leg: str, today_str: str, filled: int, avg: float, before_open: bool,
+) -> None:
+    """按单号记累计已确认部分，保留原单至终态。其后增量由 record_buy 按累计量更新同一笔。"""
+    # 开盘后才确认的均价可能包含连续竞价成交，不能用于确定开盘价或追价上限。
+    opening = avg if before_open else 0.0
+    if filled > int(item.get("auction_filled_qty", 0) or 0):
+        channel = leg + "竞价开仓"
+        _record_live_buy(
+            recovery_context=channel, order_id=str(item["auction_order_id"]), ts_code=str(item["ts_code"]),
+            name=str(item.get("name", "")), signal_date=str(item.get("signal_date", "")),
+            buy_date=today_str, shares=filled, buy_price=avg, strategy_leg=leg, exit_n_days=1,
+            benchmark_open=opening, execution_channel=channel, planned_order_qty=int(item["auction_qty"]),
+            planned_exit_date_override=str(item.get("exit_date", "")), exit_rule="FIXED_T2_CLOSE",
+        )
+        item.update(auction_filled_qty=filled, auction_open_price=opening)
+    item["auction_cost"] = filled * avg
+
+
+def _settle_ml_auction(item: dict[str, Any], broker_cfg: dict, today_str: str, leg: str, *, closing: bool = False) -> bool:
+    """竞价转 POV 的唯一交接点。原单未核清时保留单号和预留，不允许重选或补买。"""
+    if item.get("stage") != "auction":
+        return True
+    code = str(item.get("ts_code", ""))
+    order_id = str(item.get("auction_order_id", "") or "")
+    expected = int(item.get("auction_qty", 0) or 0)
+    if not code or not order_id or expected <= 0:
+        logger().error("[%s] 竞价原单信息不完整，暂停补仓。", leg)
+        return False
+
+    # 09:26 只查。开盘或重启后的首片重查仍有残单才尝试撤，撤单请求成功不代表已撤。
+    before_open = now_beijing().time() < datetime.time(9, 30)
+    for attempt in range(2):
+        try:
+            with _qmt_lock:
+                fill = _qmt_get(broker_cfg).get_order_fill(order_id)
+            if fill is None:
+                raise ValueError("无委托回报")
+            filled = int(fill.filled_qty)
+            avg = float(getattr(fill, "avg_price", 0.0) or 0.0)
+        except Exception as exc:
+            logger().warning("[%s] %s 竞价结果未知，保留原单：%s", leg, code, exc)
+            return False
+        status = getattr(fill, "status_code", None)
+        seen = max(int(item.get("auction_seen_qty", 0)), int(item.get("auction_filled_qty", 0)), filled)
+        if getattr(fill, "is_filled", False) or status == 56:
+            seen = max(seen, expected)
+        elif status == 53:
+            seen = max(seen, 1)
+        item["auction_seen_qty"] = seen
+        try:
+            reported = _ml_reported_quantity(fill, expected)
+        except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+            logger().warning("[%s] %s 竞价委托已成量异常，暂停补仓：%s", leg, code, exc)
+            return False
+        item["auction_seen_qty"] = max(seen, reported or 0)
+        if (not 0 <= filled <= expected or filled < seen or reported is not None and reported != filled
+                or filled > 0 and (not math.isfinite(avg) or avg <= 0)):
+            logger().warning("[%s] %s 竞价回报未对齐，委托已成%s，明细%d股，暂停补仓。", leg, code, reported, filled)
+            return False
+        if filled:
+            _record_ml_auction_fill(item, leg, today_str, filled, avg, before_open)
+        if bool(getattr(fill, "is_terminal", False)):
+            break
+        if attempt or closing or before_open or filled == expected or not order_cancel_allowed(now_beijing()):
+            logger().info("[%s] %s 竞价原单未终态，保留待确认，禁止叠加。", leg, code)
+            return False
+        _try_cancel_order(broker_cfg, order_id, code)
+        time.sleep(2)
+
+    if filled:
+        _notify("buy_result", f"✅ {leg}竞价成交" if before_open else f"✅ {leg}竞价委托成交确认",
+                f"策略={leg} {code} {item.get('name', '')} 成交{filled}股 @{avg:.2f}，"
+                f"金额{_fmt_wan(filled * avg)}；计划{str(item.get('exit_date', ''))[4:]}收盘卖出。")
+    elif leg == M_LEG:
+        item["tried"] = []  # 未涨停仍可选中原票，涨停才递补
+    item["stage"] = "pov" if filled else "select"
+    return True

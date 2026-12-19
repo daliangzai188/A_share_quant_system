@@ -23,7 +23,9 @@ from src.utils.logger import get_logger
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.execution_completion_tracker import ExecutionCompletionTracker
-from src.market_rules import normalize_ts_code
+from src.market_rules import (
+    BOARD_LOT_SHARES, PRICE_TICK, market_segment, min_order_shares, normalize_ts_code, round_stock_price,
+)
 from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS
 
 
@@ -614,6 +616,75 @@ def _pov_auction_seed_quantity(
         return target_qty, auction_cap, share
     auction_qty = int(auction_cap // ref_price // lot) * lot
     return max(auction_qty, 0), auction_cap, share
+
+
+def _auction_sizing_price(ceiling: float, pre_close: float, live_cfg: dict[str, Any]) -> float:
+    """先按昨收上浮定量。除权日用当日行情昨收，不用信号日收盘价或竞价最新价。"""
+    premium = float(live_cfg.get("auction_sizing_premium", 0.12))
+    if not 0.0 <= premium <= 1.0:
+        raise ValueError("竞价定量涨幅无效")
+    if not math.isfinite(pre_close) or pre_close <= 0:
+        return ceiling  # 无有效昨收时仍按原委托上限定量
+    return min(ceiling, round_stock_price(pre_close * (1.0 + premium)))
+
+
+def _auction_limit_for_shares(ceiling: float, sizing_price: float, cash: float, qty: int) -> float:
+    """定量后尽可能抬价，不再增股。按分向下取整，不能四舍五入挤占预留现金。"""
+    if qty <= 0:
+        return sizing_price
+    cents = int(Decimal(str(cash)) * 100 / qty)
+    price = min(ceiling, cents / 100.0)
+    if price < sizing_price or qty * price > cash + 1e-6:
+        raise ValueError("竞价委托超出可冻结金额")
+    return price
+
+
+def _ac_auction_order(
+    *, upper_limit: float, pre_close: float, target_qty: int, auction_cash: float,
+    reference_price: float, signal_day_amount: float, live_cfg: dict[str, Any], pov_enabled: bool = True,
+) -> tuple[float, int, int, float, float]:
+    """A/C 竞价限价、硬顶内目标股数、竞价股数、容量和比例。先限仓和限量，最后核冻结。"""
+    lot = int(live_cfg.get("round_lot_size", BOARD_LOT_SHARES))
+    sizing_price = _auction_sizing_price(upper_limit, pre_close, live_cfg)
+    total = min(max(0, target_qty), _floor_buy_quantity_by_amount(auction_cash, sizing_price, lot))
+    qty, cap, share = total, 0.0, 0.0
+    if pov_enabled:
+        qty, cap, share = _pov_auction_seed_quantity(
+            total_target_qty=total, reference_price=reference_price, signal_day_amount=signal_day_amount,
+            live_cfg=live_cfg, lot_size=lot,
+        )
+    price = _auction_limit_for_shares(upper_limit, sizing_price, auction_cash, qty)
+    return price, total, qty, cap, share
+
+
+def _ml_auction_order(
+    *, ts_code: str, upper_limit: float, pre_close: float, budget: float, auction_cash: float,
+    quantity_fn: Callable[[str, float, float], int], live_cfg: dict[str, Any],
+) -> tuple[float, int, int]:
+    """M/L 返回限价、竞价委托量、未受现金冻结和补仓预留影响的目标股数。"""
+    ceiling = round_stock_price(upper_limit - PRICE_TICK)
+    cash = min(budget, max(0.0, auction_cash))
+    if market_segment(ts_code) not in ("bj", "star"):
+        sizing_price = _auction_sizing_price(ceiling, pre_close, live_cfg)
+        qty = quantity_fn(ts_code, cash, sizing_price)
+        price = _auction_limit_for_shares(ceiling, sizing_price, cash, qty)
+        return price, qty, quantity_fn(ts_code, budget, sizing_price)
+
+    # 北交所和科创板保留原限价。仅当预计缺口小于最低申报量时，才尝试给 POV 留一笔。
+    target = quantity_fn(ts_code, budget, ceiling)
+    qty = quantity_fn(ts_code, cash, ceiling)
+    if qty > 0 and math.isfinite(pre_close) and 0 < pre_close < upper_limit:
+        minimum = min_order_shares(ts_code)
+        remaining = quantity_fn(ts_code, budget, pre_close) - qty
+        if 0 < remaining < minimum:
+            fraction = float(live_cfg.get("auction_reserve_fraction", 0.50))
+            if not 0.0 <= fraction <= 1.0:
+                raise ValueError("竞价补仓预留比例无效")
+            estimate = round_stock_price(pre_close + (upper_limit - pre_close) * fraction)
+            reduced = quantity_fn(ts_code, budget, estimate) - minimum
+            if reduced >= minimum:
+                qty = min(qty, reduced)
+    return ceiling, qty, target
 
 
 def to_float(value: Any, default: float = 0.0) -> float:

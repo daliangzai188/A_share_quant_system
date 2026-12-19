@@ -5,7 +5,7 @@
   只有一只首选，买不到当天就不买（不递补）；
 - 仓位按 src/portfolio_ace_m.py：ACE 停手期 60%、正常期 25%，L 自身停手时目标 25%，连亏降仓 ×0.3，
   不超过 99.5% − ACE − M（给 ACE 今日未成交目标留足）；
-- 不买 ACE、M 持有或今日计划买入的股票；ST/上市前5日不买；开盘涨停不买（09:20 按“涨停价−0.01”预挂，开盘涨停不成交）；
+- 不买 ACE、M 持有或今日计划买入的股票；ST/上市前5日不买；开盘涨停不买（09:20 委托不高于涨停价减一分，开盘涨停不成交）；
 - 卖出：planned_exit_date（买入后下一个交易日）随 A/C/M 同一收盘平仓链路。
 只在 portfolio_framework=ace_m_l 且实盘时执行；现行框架下所有入口直接返回。
 """
@@ -44,6 +44,7 @@ from src.daemon.common import (
     LADDER_STOP,
     POV_FIRST_SLICE_TIME,
     PROJECT_ROOT,
+    _ml_auction_order,
     _ladder_hold_seconds,
     _ladder_outcome,
     _load_calendar,
@@ -94,7 +95,7 @@ from src.daemon.qmt import (
 from src.quote_freshness import (
     OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, auction_open_quote_block, open_ladder_ready,
 )
-from src.daemon.orders import _confirm_fill, _try_cancel_order
+from src.daemon.orders import _confirm_fill, _settle_ml_auction, _try_cancel_order
 
 L_POV_END_TIME = datetime.time(10, 30)
 L_POV_START_TIME = POV_FIRST_SLICE_TIME  # 09:30:00开盘第一片阶梯挂单，之后09:35:10起每5分钟一片（2026-12-18起）
@@ -293,7 +294,8 @@ def l_commitment_for_m(today_str: str, broker_positions: Any, *, total_asset: fl
             done_amount = float(item.get("auction_cost", 0.0) or 0.0) + float(item.get("cost_amt", 0.0) or 0.0)
             unfilled = max(float(item.get("target_amount", 0.0) or 0.0) - done_amount, 0.0)
             if item.get("stage") == "auction" and item.get("auction_order_id"):
-                frozen = int(item.get("auction_qty", 0) or 0) * float(item.get("auction_price", 0.0) or 0.0)
+                remaining = max(int(item.get("auction_qty", 0) or 0) - int(item.get("auction_seen_qty", 0) or 0), 0)
+                frozen = remaining * float(item.get("auction_price", 0.0) or 0.0)
             if item.get("stage") == "select":
                 signal = item.get("signal") or _l_signal_for_today(today_str)
                 if signal is not None:
@@ -346,9 +348,9 @@ def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal:
     """L 的规则目标金额（和回测 replay_ace_m_l 同一口径）。
 
     use_broker_frozen：只在 09:20 竞价预挂时传 True（ACE 先预挂，L/M 尚未下单，先排除明显独立或不自洽的冻结）。
-    2026-12-02（用户同意）：ACE 09:20 按涨停价预挂，券商按涨停价冻结，比 ACE 目标多冻 10%~20%，ACE 开盘成交后退回。
+    2026-12-02（用户同意）：ACE 09:20 限价预挂，券商按委托价冻结，可能超过 ACE 目标，ACE 开盘成交后退回。
     回测里 L 只给 ACE 留它的目标金额，所以多冻的部分算回 L 的规则现金，L 的目标才和回测一致；
-    竞价单实际能挂多少另按当时可用资金封顶，差额开盘后补（_l_cash_capped_quantity）。
+    竞价单实际能挂多少另按当时可用资金封顶，差额开盘后由 POV 尝试补足。
     其它时候（09:30 后重新定仓）ACE 的竞价残单已撤、成交已记账，照原来的算法，不加回。
     """
     ctx["avoid"].update(_blocked_c_aliases(today_str, config))
@@ -564,15 +566,18 @@ def job_l_premarket_buy() -> None:
             log.info("[L] 首选 %s %s 今日不能下单：%s（不递补）。", code, signal.get("name", ""), why)
             return
         name = str(cand.get("name", ""))
-        price = _round_stock_price(float(cand["upper_limit"]) - 0.01)
-        target_qty = _l_buy_quantity(code, budget["amount"], price)
+        # 目标预算可能含竞价后才会解冻的现金。只能用当下确认的可用金额定量、抬价。
+        live_cfg = config.get("live_trade", {})
+        cash = min(float(getattr(account, "available_cash", 0.0) or 0.0), budget["auction_available"])
+        auction_cash = max(0.0, cash - float(live_cfg.get("cash_buffer_amount", 1000)))
+        price, qty, target_qty = _ml_auction_order(
+            ts_code=code, upper_limit=float(cand["upper_limit"]), pre_close=cand["close"],
+            budget=budget["amount"], auction_cash=auction_cash, quantity_fn=_l_buy_quantity, live_cfg=live_cfg,
+        )
         if target_qty <= 0:
             log.warning("[L] %s %s 预算%.0f元不足最小申报量（价%.2f），今日不买。", code, name, budget["amount"], price)
             return
-        # ACE 按涨停价预挂多冻的钱开盘成交后才退回；竞价单只挂此刻买得起的，差额交开盘后的 POV。
-        qty = _l_cash_capped_quantity(code, target_qty, price, account, config,
-                                      cash_limit=budget["auction_available"])
-        cash_limited = qty < target_qty
+        cash_limited = qty < target_qty and _l_buy_quantity(code, auction_cash, price) < target_qty
         exit_date = _l_exit_date(today_str)
         item = {"ts_code": code, "name": name, "signal_date": str(signal.get("signal_date", "")),
                 "reference_price": float(cand.get("close", 0.0) or 0.0), "exit_date": exit_date,
@@ -593,8 +598,8 @@ def job_l_premarket_buy() -> None:
                                                   channel="竞价开仓", submit_deadline="09:24:50")
         if qty <= 0:
             item["stage"] = "pov"
-            item["note"] = "竞价时可用资金被ACE涨停价预挂单冻结，一手都挂不了"
-            log.warning("[L] %s %s 竞价时可用资金被ACE涨停价预挂单冻结，一手都挂不了；开盘没涨停则09:30起按可用资金走POV。",
+            item["note"] = "竞价时可用资金被ACE竞价预挂单冻结，一手都挂不了"
+            log.warning("[L] %s %s 竞价时可用资金被ACE竞价预挂单冻结，一手都挂不了；开盘没涨停则09:30起按可用资金走POV。",
                         code, name)
         elif not ok:
             item["stage"] = "pov"
@@ -613,19 +618,19 @@ def job_l_premarket_buy() -> None:
                          "L竞价资金被ACE冻结，转开盘后POV" if qty <= 0 else "L竞价未受理，转开盘后POV")
         note = ("方案甲停手期" if _ace_gate_mode_for(today_str) == "REDUCED" else "ACE正常期") + \
             ("" if item["l_allowed"] else f"、L自身停手基础目标{L_SELF_STOP_TARGET_PCT:.0%}") + ("" if streak >= 1.0 else "、连亏降仓×%.1f" % streak)
-        rest = ("；竞价先挂%d股（ACE按涨停价预挂，暂时多冻结了资金），缺口09:30起按实际成交额和可用资金走POV" % qty
+        rest = ("；竞价先挂%d股（竞价可用现金受冻结资金限制），缺口09:30起按实际成交额和可用资金走POV" % qty
                 if cash_limited and qty > 0 else "")
         budget_text = "预算%s（%s，规则比例上限%.2f%%）" % (_entry_amount_text(budget["amount"], total_asset), note,
                                                     budget["pct"] * 100)
         if ok:
-            log.warning("⏳ [L竞价开仓] %s %s %d股 @涨停价-0.01=%.2f %s%s",
+            log.warning("⏳ [L竞价开仓] %s %s %d股 限价%.2f %s%s",
                         code, name, qty, price, budget_text, rest)
             _notify("buy_result", "⏳ L集合竞价预挂",
-                    f"策略=L {code} {name} {qty}股 限价{price:.2f}（涨停价-0.01，开盘涨停不成交）；{budget_text}{rest}；"
+                    f"策略=L {code} {name} {qty}股 限价{price:.2f}（不高于涨停价减0.01元，开盘涨停不成交）；{budget_text}{rest}；"
                     f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
         elif qty <= 0:
             _notify("buy_result", "⏳ L竞价没挂，等开盘后POV",
-                    f"策略=L {code} {name}：此刻可用资金被ACE按涨停价预挂的买单冻结，竞价一手都挂不了；{budget_text}；"
+                    f"策略=L {code} {name}：此刻可用资金被ACE限价预挂的买单冻结，竞价一手都挂不了；{budget_text}；"
                     f"开盘没涨停则09:30起按目标金额和可用资金走POV，限价不超过开盘价+2%；"
                     f"计划{exit_date[4:6]}-{exit_date[6:]}收盘卖出。")
     except Exception as exc:
@@ -655,44 +660,8 @@ def job_l_after_auction() -> None:
         item = state["items"][0]
         if item.get("done"):
             return
-        if item.get("stage") == "auction" and item.get("auction_order_id"):
-            fill = None
-            try:
-                with _qmt_lock:
-                    adapter = _qmt_get(broker_cfg)
-                    fill = adapter.get_order_fill(str(item["auction_order_id"]))
-            except Exception as exc:
-                log.warning("[L] 查询竞价委托成交异常：%s", exc)
-            filled = int(getattr(fill, "filled_qty", 0) or 0) if fill is not None else 0
-            avg = float(getattr(fill, "avg_price", 0.0) or 0.0) if fill is not None else 0.0
-            if not (fill is not None and bool(getattr(fill, "is_terminal", False))) and filled < int(item.get("auction_qty", 0)):
-                _try_cancel_order(broker_cfg, str(item["auction_order_id"]), str(item["ts_code"]))
-                time.sleep(2)
-                try:
-                    with _qmt_lock:
-                        adapter = _qmt_get(broker_cfg)
-                        fill = adapter.get_order_fill(str(item["auction_order_id"]))
-                    filled = int(getattr(fill, "filled_qty", 0) or 0)
-                    avg = float(getattr(fill, "avg_price", 0.0) or 0.0) or avg
-                except Exception as exc:
-                    log.warning("[L] 撤单后复查成交异常：%s", exc)
-            if filled > 0:
-                price = avg if avg > 0 else float(item.get("open_price", 0.0) or 0.0)
-                _record_live_buy(
-                    recovery_context="L竞价开仓", order_id=str(item["auction_order_id"]), ts_code=str(item["ts_code"]),
-                    name=str(item.get("name", "")), signal_date=str(item.get("signal_date", "")), buy_date=today_str,
-                    shares=filled, buy_price=price, strategy_leg=L_LEG, exit_n_days=1, benchmark_open=price,
-                    execution_channel="L竞价开仓", planned_order_qty=int(item.get("auction_qty", filled)),
-                    planned_exit_date_override=str(item.get("exit_date", "")), exit_rule="FIXED_T2_CLOSE",
-                )
-                item["auction_filled_qty"] = filled
-                item["auction_cost"] = filled * price
-                item["auction_open_price"] = avg
-                _notify("buy_result", "✅ L竞价成交",
-                        f"策略=L {item['ts_code']} {item.get('name', '')} 成交{filled}股 @{price:.2f}，"
-                        f"金额{_fmt_wan(filled * price)}；计划{str(item.get('exit_date', ''))[4:]}收盘卖出。")
-            # 竞价零成交：开盘没涨停则在开盘价+2%以内补（与回测“开盘价买入”一致）；开盘涨停则今日不买（不递补）
-            item["stage"] = "pov" if filled > 0 else "select"
+        if item.get("stage") == "auction":
+            _settle_ml_auction(item, broker_cfg, today_str, L_LEG)
         elif item.get("stage") == "pov" and item.get("ts_code") and not item.get("auction_order_id"):
             try:
                 _l_check_auction_open(item, broker_cfg)
@@ -793,6 +762,8 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     deadline = open_buy_pov_submit_deadline(now_beijing())
     item = state["items"][0]
     item.pop("open_quote_pending", None)  # 只反映本次执行；开盘行情还是竞价快照时下面重新标上
+    if not _settle_ml_auction(item, broker_cfg, today_str, L_LEG):
+        return  # 等下一片复核。程序重启直接进入 POV 时也不能越过原单。
     lt = config.get("live_trade", {})
     chase = float(lt.get("pov_chase_cap", 0.02))
     part = float(lt.get("pov_participation", 0.10))
@@ -1072,7 +1043,7 @@ def _l_fill_summary(item: dict[str, Any], reason: str) -> str:
     parts = ["策略=L %s %s：目标%s%s" % (code, name, _fmt_wan(target), share(target)),
              "竞价成交%d股%s" % (a_qty, _fmt_wan(a_amt)) if a_qty else
              "竞价预挂未受理" if str(item.get("note", "")).startswith("竞价预挂未受理") else
-             "竞价没挂（可用资金被ACE涨停价预挂单冻结）" if item.get("auction_cash_limited") and not item.get("auction_order_id")
+             "竞价没挂（可用资金被ACE竞价预挂单冻结）" if item.get("auction_cash_limited") and not item.get("auction_order_id")
              else "竞价没成交",
              "开盘后补仓成交%d股%s" % (p_qty, _fmt_wan(p_amt)) if p_qty else "开盘后补仓0股",
              "累计%d股%s%s" % (have_qty, _fmt_wan(have_amt), share(have_amt))]
@@ -1123,6 +1094,19 @@ def _l_fill_summary(item: dict[str, Any], reason: str) -> str:
 def _l_pov_finalize(state: dict[str, Any], reason: str) -> None:
     item = state["items"][0]
     if item.get("finalized"):
+        return
+    if item.get("stage") == "auction":
+        # 最后一查只核对持仓，不再下单或撤单。未确认的竞价单保留给重启核对。
+        cfg = load_json_config(PROJECT_ROOT / "config" / "config.json")
+        _settle_ml_auction(item, cfg.get("broker", {}), str(state["date"]), L_LEG, closing=True)
+    if item.get("stage") == "auction":
+        # 未知状态不释放预留，不把原单写成零成交。避免收口、恢复时重复报警。
+        if item.get("auction_close_warned"):
+            return
+        item["auction_close_warned"] = True
+        _notify("buy_result", "⚠️ L竞价委托结果待核对",
+                f"{item.get('ts_code', '')} 截至收口仍未确认竞价原单，未叠加补仓，不能认定为未成交。",
+                level="timeSensitive")
         return
     item["done"], item["finalized"], item["done_reason"] = True, True, reason
     if stale_skip_text(item):

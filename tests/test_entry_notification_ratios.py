@@ -36,7 +36,56 @@ def test_plan_uses_effective_amounts_in_full_reduced_and_constrained_accounts(li
         assert text in message
     assert "09:24" not in message  # E 的09:24竞价定量已随 E 于2026-12-18删除
     assert live == before
-    assert "09:20按涨停价" in message
+    assert "09:20预估竞价限价47.45元，种子单300股" in message
+    assert "按涨停价" not in message
+
+
+@pytest.mark.parametrize("leg,signal_amount,pov_enabled,seed_qty,price", [
+    ("A", 100_000_000, True, 900, 11.66),   # 按预算把限价抬至11.66，向下取整到分
+    ("C", 3_000_000, True, 300, 12.00),     # 竞价量受信号日成交额限制
+    ("A", 0, True, 0, None),                # 仅竞价无容量，仍有POV计划
+    ("C", 3_000_000, False, 900, 11.66),
+])
+def test_preview_shares_and_frozen_cash_follow_auction_order(
+        monkeypatch, leg, signal_amount, pov_enabled, seed_qty, price):
+    import pandas as pd
+    from src.open_plan_notification import ace_notice_executable
+
+    buy_plan = dict(BUY, strategy=leg, ts_code="300001.SZ", price=10.0)
+    account = SimpleNamespace(available_cash=15_000, total_asset=15_000)
+    sized = pd.DataFrame([dict(round_lot_shares=1000, live_cash_cap=14000,
+                               live_target_amount=10000, live_min_acceptable_amount=9500,
+                               live_hard_cap_amount=10500)])
+    monkeypatch.setattr(reports, "load_json_config", lambda *_: {"live_trade": {"pov_enabled": pov_enabled}})
+    monkeypatch.setattr(reports, "_qmt_get", lambda *_: object())
+    monkeypatch.setattr(reports, "_qmt_query_account_positions", lambda *_a, **_kw: (account, []))
+    monkeypatch.setattr(reports, "_broker_has_preexisting_strategy_position", lambda *_: False)
+    monkeypatch.setattr(reports, "_strategy_only_market_value", lambda *_a, **_kw: 0)
+    monkeypatch.setattr(reports, "_non_ace_market_value", lambda *_: 0)
+    monkeypatch.setattr(reports, "_ace_gate_mode_for", lambda *_: "FULL")
+    monkeypatch.setattr(reports, "resize_buy_orders_for_live_account", lambda **_kw: sized)
+    monkeypatch.setattr(reports, "_signal_day_amount", lambda *_: signal_amount)
+    live = reports._live_plan_sizing_uncached(buy_plan, "20261116", "20261113")
+    assert live["shares"] == 900 and live["auction_shares"] == seed_qty
+    plan = {"final_buy": buy_plan, "live_sizing": live}
+    assert ace_notice_executable(plan, "FULL")
+    message = reports._format_live_plan_line(buy_plan, live)
+    if seed_qty:
+        assert f"预估竞价限价{price:.2f}元，种子单{seed_qty}股" in message
+        assert f"最坏冻结{seed_qty * price / 10000:.2f}万" in message
+    else:
+        assert "预估竞价可挂0股" in message and "POV" in message and "最坏冻结" not in message
+    monkeypatch.setattr(reports, "load_positions", lambda: [])
+    monkeypatch.setattr(reports, "load_pending_buys", lambda: [])
+    monkeypatch.setattr(reports, "_pov_load_state", lambda: {})
+    assert f"预估竞价种子单{seed_qty}股" in reports._open_plan_execution_detail(plan)
+
+
+def test_missing_liquidity_when_blocked_is_not_a_cash_shortfall():
+    live = dict(sizing(), shares=0, risk_flags="LIQUIDITY_CAP_DATA_MISSING")
+    message = reports._format_live_plan_line(BUY, live)
+    assert "信号日成交额缺失" in message and "资金不足" not in message
+    assert "POV" not in message
 
 
 @pytest.mark.parametrize("mode, phase, rule", [

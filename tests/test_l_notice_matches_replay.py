@@ -72,6 +72,7 @@ def test_evening_push_buys_when_nothing_blocks(monkeypatch):
         title, body = _forwarder_message(monkeypatch, tmp, [C_DONE])
     assert title == "📋 明日L计划：凡拓数创"
     assert "计划买入日11-30" in body and "如果ACE当天计划买同一只，L不买" in body
+    assert "09:20限价预挂（最高为涨停价减0.01元），开盘涨停不买、不递补" in body
 
 
 def test_evening_push_does_not_judge_with_stale_positions(monkeypatch):

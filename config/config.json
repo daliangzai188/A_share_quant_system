@@ -421,6 +421,8 @@
     "liquidity_cap_fail_closed": true,
     "pov_enabled": true,
     "pov_note": "POV贪心前置开仓:竞价段=信号日成交额×pov_auction_share;09:30确认竞价实际成交后，每5分钟按累计实际成交额重算82.5%目标缺口，片金额=min(目标缺口,85%硬顶剩余,真实可用现金-缓冲,上一片实测成交额×pov_participation)，首片基数=信号日成交额×pov_first_slice_share。现价>开盘×(1+pov_chase_cap)或涨停则该片跳过，10:30收口。",
+    "auction_sizing_premium": 0.12,
+    "auction_reserve_fraction": 0.5,
     "pov_auction_share_tiers": [
       [
         500000000,

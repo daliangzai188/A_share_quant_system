@@ -465,7 +465,7 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     tail = ('如果ACE当天计划买同一只，L不买、不递补（08:50开仓计划推送会写明）。' if held is not None else
             '持仓数据还没更新到信号日收盘，%s买不买以开盘前持仓为准（08:50开仓计划推送会写明）。' % when)
     return ('📋 %sL计划：%s' % (label, name),
-            '%s，计划买入日%s。%s L自身状态：%s。09:20按涨停价-0.01预挂，开盘涨停不买、不递补，'
+            '%s，计划买入日%s。%s L自身状态：%s。09:20限价预挂（最高为涨停价减0.01元），开盘涨停不买、不递补，'
             '买入后下一个交易日收盘卖出。%s%s' % (head, when, budget_text, own, tail, source_note))
 
 

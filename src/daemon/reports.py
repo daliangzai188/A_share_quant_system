@@ -32,9 +32,9 @@ from src.portfolio_ace_m import (
 )
 from src.daemon.common import (
     PROJECT_ROOT,
+    _ac_auction_order,
     _entry_amount_text,
     _entry_pct_text,
-    _floor_buy_quantity_by_amount,
     _notify,
     _ts_code_aliases,
     is_trade_day,
@@ -62,6 +62,7 @@ from src.daemon.plans import (
     _limit_up_pct_for_stock,
     _prefer_live_processed_path,
     _round_stock_price,
+    _signal_day_amount,
     has_open_local_position,
     has_position_bought_today,
 )
@@ -867,8 +868,8 @@ def _live_plan_sizing(
     """用真实账户预演下一交易日09:20定仓，供播报/推送显示真实股数(2026-07-31)。
 
     口径必须与实盘同源，因此直接复用 resize_buy_orders_for_live_account 本身
-    （现金/单票/总仓位/单笔/退出容量五道上限），再按明日委托价=涨停价核一次
-    冻结资金——和 job_premarket_buy 完全一致。若券商仍有旧策略仓则返回0股，
+    （现金/单票/总仓位/单笔/退出容量五道上限），再按与实盘共用的竞价规则
+    预估限价、股数和冻结额。若券商仍有旧策略仓则返回0股，
     不再按“明日到期”提前豁免；quote_map 传空时 reference_price 作为折算价。
     只读不下单；QMT不可用或任何异常都返回 None，由调用方回退名义值播报。
 
@@ -973,23 +974,25 @@ def _live_plan_sizing_uncached(
         target_amount = to_float(row.get("live_target_amount", 0.0))
         min_acceptable_amount = to_float(row.get("live_min_acceptable_amount", 0.0))
         hard_cap_amount = to_float(row.get("live_hard_cap_amount", 0.0))
-        order_price = _round_stock_price(
-            ref_price * (1 + _limit_up_pct_for_stock(ts_code, name_s))
+        live_cfg = config.get("live_trade", {})
+        order_price, qty, auction_qty, _, _ = _ac_auction_order(
+            upper_limit=_round_stock_price(ref_price * (1 + _limit_up_pct_for_stock(ts_code, name_s))),
+            pre_close=ref_price, target_qty=qty, auction_cash=hard_cap_amount,
+            reference_price=ref_price,
+            signal_day_amount=_signal_day_amount(ts_code, str(signal_date).strip().split(".")[0]),
+            live_cfg=live_cfg, pov_enabled=bool(live_cfg.get("pov_enabled", True)),
         )
-        if hard_cap_amount > 0 and order_price > 0:
-            qty = min(
-                qty,
-                _floor_buy_quantity_by_amount(hard_cap_amount, order_price, 100),
-            )
         # 绑定约束判据：冻结后剩下的钱不够再买一手 = 现金已用满；
         # 还够买好几手却没买 = 被仓位/单笔/退出容量上限截住。不能用固定金额阈值，
         # 整百股取整本身最多就会剩下99股的钱。
         cash_bound = bool(
             cash_cap > 0 and order_price > 0
-            and (cash_cap - qty * order_price) < 100 * order_price
+            and (cash_cap - auction_qty * order_price) < 100 * order_price
         )
         return {
-            "shares": max(qty, 0),
+            # 竞价容量不足时仍可有开盘后计划，标题与预算判断继续使用总量。
+            "shares": qty,
+            "auction_shares": auction_qty,
             "order_price": order_price,
             "reference_price": ref_price,
             "cash_cap": cash_cap,
@@ -1022,7 +1025,7 @@ def _format_live_plan_line(
 ) -> str:
     """开仓计划正文：按本次实际金额和同一账户快照显示目标、下限和硬顶。
 
-    集合竞价实际成交价事前不可知，因此不把涨停预挂冻结额冒充最终成交额；
+    集合竞价实际成交价事前不可知，因此不把限价预挂冻结额冒充最终成交额；
     明确展示固定资金目标，并说明开盘确认后由现有POV按真实金额缺口校准。
 
     ⚠️ 改这里的措辞必须同步核对 start_windows.py 的 should_print_line 白名单：
@@ -1043,14 +1046,19 @@ def _format_live_plan_line(
     if live.get("blocked_by_existing_position"):
         return f"{head} 暂不开仓（券商仍有本系统旧策略仓，确认清仓前禁止新买入）"
     if live["shares"] <= 0:
+        if "LIQUIDITY_CAP_DATA_MISSING" in live.get("risk_flags", ""):
+            return f"{head} 信号日成交额缺失，无法核实退出容量，开不出仓"
         return (f"{head} 资金不足，开不出仓（可用资金{live['available_cash'] / 10000:.2f}万，"
-                f"按涨停价{live['order_price']:.2f}元不足一手）"
+                f"按竞价限价{live['order_price']:.2f}元不足一手）"
                 + (f"；风控标记：{live['risk_flags']}" if live["risk_flags"] else ""))
-    froze = live["shares"] * live["order_price"]
-    # 说清"钱为什么没花完"：cash_bound=剩余不够再买一手，现金已用满；
-    # 否则是被目标仓位/单笔/退出容量上限截住，账上还有钱是故意不用。
+    auction_qty = live.get("auction_shares", live["shares"])
+    froze = auction_qty * live["order_price"]
+    # 竞价限量后可能仍需开盘补仓，不把暂未冻结的资金说成最终闲置。
     binding = ("（已按可用资金满额）" if live.get("cash_bound")
-               else "（受目标仓位/容量上限约束，账上余钱是刻意不用）")
+               else "（受仓位和容量上限约束）")
+    auction = (f"{auction_time}预估竞价限价{live['order_price']:.2f}元，种子单{auction_qty}股，"
+               f"最坏冻结{froze / 10000:.2f}万{binding}" if auction_qty > 0 else
+               f"{auction_time}预估竞价可挂0股")
     target_amount = float(live.get("target_amount", 0.0) or 0.0)
     min_amount = float(live.get("min_acceptable_amount", 0.0) or 0.0)
     hard_amount = float(live.get("hard_cap_amount", 0.0) or 0.0)
@@ -1059,8 +1067,7 @@ def _format_live_plan_line(
             f"允许下限{_entry_amount_text(min_amount, equity)}，绝对硬顶{_entry_amount_text(hard_amount, equity)}）"
             f"；可用资金{live['available_cash'] / 10000:.2f}万"
             f"（总资产{live['total_asset'] / 10000:.2f}万）"
-            f"→ {auction_time}按涨停价{live['order_price']:.2f}元集合竞价预挂"
-            f"→ 执行前预估竞价种子单{live['shares']}股，最坏冻结{froze / 10000:.2f}万{binding}"
+            f"→ {auction}"
             + f"。09:30确认实际成交额，现有POV按目标{_entry_amount_text(target_amount, equity)}的缺口"
             f"在开盘价+2%追价保护和{_entry_amount_text(hard_amount, equity)}硬顶内校准")
 
@@ -1973,7 +1980,8 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     elif fb:
         _ls = plan.get("live_sizing")
         if _ls is not None and int(_ls.get("shares", 0) or 0) <= 0:
-            title = f"⚠️ {label}资金不足开不出仓:{fb.get('name','')}"
+            reason = "信号日成交额缺失" if "LIQUIDITY_CAP_DATA_MISSING" in _ls.get("risk_flags", "") else "资金不足"
+            title = f"⚠️ {label}{reason}开不出仓:{fb.get('name','')}"
         else:
             title = f"📋 {label}开仓计划:{fb.get('strategy','')} {fb.get('name','')}"
         # 与决策链日志同源：直接用播报时算好的真实账户定仓结果，不重算
@@ -2099,7 +2107,7 @@ def _open_plan_execution_detail(plan: dict[str, Any]) -> str:
     if live:
         equity = live.get("total_asset", 0.0)
         return (
-            f"{head}｜执行前预估竞价种子单{int(live.get('shares', 0) or 0)}股；"
+            f"{head}｜执行前预估竞价种子单{int(live.get('auction_shares', live.get('shares', 0)) or 0)}股；"
             f"实际开仓目标{_entry_amount_text(live.get('target_amount', 0.0), equity)}，"
             f"硬顶{_entry_amount_text(live.get('hard_cap_amount', 0.0), equity)}"
         )

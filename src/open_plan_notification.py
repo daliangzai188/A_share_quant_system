@@ -188,7 +188,7 @@ def m_plan_notice(signal, *, action_date, ace_active, plan, positions, config, g
         funding += f"，连亏降仓×{streak_mult:.1f}"
     return (f"M计划：{names}｜{amount}；规则仓位上限为总资产{rule_pct}%{funding}"
             "（预算受可用现金、ACE预留及账户总仓位上限约束）。按顺序最多买1只，"
-            "开盘涨停则换下一只，跳过ACE同票；09:20按涨停价-0.01预挂、余量POV补足"
+            "开盘涨停则换下一只，跳过ACE同票。09:20限价预挂（最高为涨停价减0.01元），余量由POV尝试补仓"
             "（≤开盘+2%），买入后下一个交易日收盘卖出。", str(cands[0].get("name") or cands[0]["ts_code"]))
 
 
@@ -342,5 +342,5 @@ def l_plan_details(signal, *, occasion, action_date, gate_mode, has_l_position, 
         share = f"{budget['amount'] / budget['total_asset'] * 100:.2f}".rstrip("0").rstrip(".")
         amount = f"预估开仓约{budget['amount'] / 10000:.2f}万（占总资产{share}%，执行前重算）"
     return (f"L计划：{name}({code})｜{amount}；规则仓位上限为总资产{pct_text}%（{'，'.join(reasons)}；预算受可用现金、"
-            "ACE预留及账户总仓位99.5%约束）。09:20按涨停价-0.01预挂，开盘涨停不买、不递补，余量POV补足"
+            "ACE预留及账户总仓位99.5%约束）。09:20限价预挂（最高为涨停价减0.01元），开盘涨停不买、不递补，余量由POV尝试补仓"
             "（≤开盘+2%），买入后下一个交易日收盘卖出。", name, pct, joint)

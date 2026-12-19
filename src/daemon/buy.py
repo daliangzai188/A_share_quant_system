@@ -25,6 +25,7 @@ from src.daemon.common import (
     LADDER_STOP,
     POV_FIRST_SLICE_TIME,
     PROJECT_ROOT,
+    _ac_auction_order,
     _calculate_pov_buy_quantity,
     _ladder_hold_seconds,
     _ladder_outcome,
@@ -1825,7 +1826,7 @@ def _record_premarket_buy_fill(s: dict[str, Any], fill: Any, fallback_price: flo
 
 
 def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -> dict[str, Any] | None:
-    """9:20-9:30内发现预挂单被撤/废单后，重新按涨停价/卖档价补挂。"""
+    """竞价截止前发现预挂单被撤/废单后，按原竞价数量上限和最新资金复核限价。"""
     from src.broker_adapter import OrderRequest
 
     ts_code = str(s.get("ts_code", ""))
@@ -1886,8 +1887,15 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
         hard_cap,
         max_single,
     )
-    max_qty_by_cash = _floor_buy_quantity_by_amount(usable, price, 100)
-    qty = max(0, min(planned_qty, max_qty_by_cash))
+    # 原委托已通过容量检查，重试只允许缩量。现金变化时重新核价，不能恢复成固定涨停价定量。
+    ceiling = price
+    price, _, qty, _, _ = _ac_auction_order(
+        upper_limit=ceiling, pre_close=to_float(getattr(quote, "pre_close", 0.0)),
+        target_qty=planned_qty, auction_cash=usable, reference_price=0.0,
+        signal_day_amount=0.0, live_cfg=live_cfg, pov_enabled=False,
+    )
+    if price < ceiling:
+        price_label = "竞价限价"
     if qty <= 0:
         logger().warning("盘前买入监控：%s 可用资金%.0f元不足以补挂（价格%.2f）。", ts_code, available_cash, price)
         return None
@@ -1911,6 +1919,7 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
             f"PREMARKET_RETRY|{today_str}|{s.get('strategy_leg', '')}|"
             f"{ts_code}|{retry_count + 1}"
         ),
+        submit_deadline="09:24:50",
         metadata={"execution_channel": "盘前买入补挂", "name": name_s},
     )
     if st_open_forbidden(ts_code, s.get("name", "")):
@@ -1940,7 +1949,7 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
 
 
 def _premarket_buy_monitor_loop() -> None:
-    """监控09:20预挂买单；若券商撤单/废单，按涨停价补挂，直到撤单窗口前。"""
+    """监控09:20预挂买单；若券商撤单/废单，在竞价截止前复核限价补挂。"""
     config = load_json_config(PROJECT_ROOT / "config" / "config.json")
     broker_cfg = config.get("broker", {})
     cutoff = datetime.time(14, 55)
@@ -1969,7 +1978,7 @@ def _premarket_buy_monitor_loop() -> None:
                         logger().info("已退役策略委托 %s 终态未成交，不再补挂。", order_id)
                         _replace_pending_buy_order(order_id, None)
                         continue
-                    if now_beijing().time() >= datetime.time(9, 30):
+                    if now_beijing().time() >= datetime.time(9, 24, 50):
                         logger().warning(
                             "[盘前买入监控] %s %s 原委托%s终态未成交，移交实际金额POV。",
                             s.get("ts_code", ""), s.get("name", ""), order_id,

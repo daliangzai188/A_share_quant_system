@@ -95,6 +95,7 @@ def test_combined_plan_displays_two_stocks_and_m_amount_from_same_snapshot(notic
     assert "E 扬子新材＋M 清研环境" in title
     assert "方案甲停手期" in title
     assert "预估开仓约1.19万（占总资产17.5%，执行前重算）" in body
+    assert "09:20限价预挂（最高为涨停价减0.01元）" in body and "开盘涨停则换下一只" in body
     assert "计划实际开仓1.36万（目标20%" in body
     assert body.startswith("【方案甲停手期·ACE缩仓执行】")
 
@@ -315,6 +316,7 @@ def test_new_framework_nov27_a_and_l_plan_includes_reduced_targets_and_excludes_
     assert "＋M" not in title and "预计3只" not in title and "杭州解百" not in title
     assert "计划实际开仓0.90万（目标6%" in body
     assert "L计划：信息发展(300469.SZ)" in body
+    assert "09:20限价预挂（最高为涨停价减0.01元），开盘涨停不买、不递补" in body
     assert "规则仓位上限为总资产18%" in body and "连亏降仓×0.3" in body
     assert "预估开仓约2.69万（占总资产18%，执行前重算）" in body   # 2026-11-27起L也显示预估金额
     assert "版本不符" not in body

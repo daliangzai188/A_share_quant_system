@@ -48,11 +48,11 @@ def pov_order(case, adapter, **kw):
     return state["items"][0]
 
 
-@pytest.mark.parametrize("streak, target, qty, text", [
-    (1.0, 44_775, 3700, "44.775%"),
-    (0.3, 13_432.5, 1100, "13.4325%"),
+@pytest.mark.parametrize("streak, target, l_order, m_order, text", [
+    (1.0, 44_775, (2200, 11.36), (3900, 11.48), "44.775%"),
+    (0.3, 13_432.5, (600, 11.99), (1100, 11.99), "13.4325%"),
 ])
-def test_joint_auction_and_l_release(market, streak, target, qty, text):
+def test_joint_auction_and_l_release(market, streak, target, l_order, m_order, text):
     case, adapter = market
     case.streak = streak
     case._premarket(adapter)
@@ -65,8 +65,11 @@ def test_joint_auction_and_l_release(market, streak, target, qty, text):
     msg = case._run(m_auction, adapter, now=AUCTION)
     item = m_item(case)
     assert "M与L同日计划" in msg and text in msg
-    assert [(o.ts_code, o.quantity) for o in adapter.orders] == [
-        ("300100.SZ", 2000 if streak == 1 else 600), ("300200.SZ", qty)]
+    # 两只昨收均为10元，按11.20元定量后各自在自己的预算内抬价，限价至多11.99元。
+    assert [(o.ts_code, o.quantity, o.price) for o in adapter.orders] == [
+        ("300100.SZ", *l_order), ("300200.SZ", *m_order)]
+    assert l_order[0] * l_order[1] <= 25_000 * streak
+    assert m_order[0] * m_order[1] <= target
     assert item["target_amount"] == pytest.approx(target)
     assert item["l_reserved"] == pytest.approx(25_000 * streak)
     close_l(case)
@@ -209,7 +212,12 @@ def test_cash_still_caps_joint_order_and_release_cannot_exceed_plan(market):
     adapter.query_account = lambda: SimpleNamespace(total_asset=100_000, available_cash=20_000)
     case._run(buy_m.job_m_premarket_buy, adapter, now=AUCTION)
     item = m_item(case)
-    assert item["target_amount"] == pytest.approx(20_000 - 1000 - (25_000 - 2000 * 11.99))
+    # L冻结24,992元，M还需为L保留8元，另留1,000元缓冲，剩余18,992元。
+    l_order, m_order = adapter.orders
+    assert (l_order.quantity, l_order.price) == (2200, 11.36)
+    assert item["target_amount"] == pytest.approx(20_000 - 1000 - (25_000 - 2200 * 11.36))
+    assert (m_order.quantity, m_order.price) == (1600, 11.87)
+    assert m_order.quantity * m_order.price <= item["target_amount"]
     close_l(case)
     adapter.query_account = lambda: SimpleNamespace(total_asset=100_000, available_cash=100_000)
     case._run(lambda: buy_m._m_refresh_target_after_l(item, {}, case.config, DAY), adapter, now=POV)
