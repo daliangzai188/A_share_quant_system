@@ -1,0 +1,218 @@
+"""外部公告检查的数据采集和分级。只能返回观察报告，不能写 C 凭据。"""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import re
+
+from qmt_native_phase0.qn_c_risk_evidence import (
+    AUDIT_BLOCK, AUDIT_OK, BJ, HISTORY_START, HISTORY_TITLES, MIN_HALT_DAYS, EvidenceError, Source,
+    _audit_history, _date, _halt_streak, _index_time, _name_status, _need, _registry, _start,
+)
+from qmt_native_phase0.qn_disclosures import (
+    CASE_TITLE, LEVELS, VERIFIED, available, classify, event, resolve,
+)
+
+CONTENT = "https://np-cnotice-stock.eastmoney.com/api/content/ann"
+
+
+class ReviewSource(Source):
+    """只复用既有只读接口。正文不可得或不能核对时，保留标题和待核原因。"""
+
+    def tushare(self, name, columns, **params):
+        _need(bool(self.token), "缺少数据凭据")
+        return super().tushare(name, columns, **params)
+
+    def body(self, record, observed):
+        pages, total = [], None
+        for index in range(1, 9):
+            params = dict(art_code=record["art"], client_source="web", page_index=index)
+            data = self.fetch(CONTENT, "公告正文", params=params)["data"]
+            _need(data.get("art_code") == record["art"], "正文编号不符")
+            title = re.sub(r"<[^>]*>|\s", "", data.get("notice_title") or "").replace("：", ":")
+            _need(title and title.split(":", 1)[-1] == record["title"].split(":", 1)[-1], "正文标题不符")
+            if data.get("eitime"):
+                _need(_index_time(data["eitime"]) <= observed, "正文时间待核")
+            count = int(data.get("page_size_ch") or data.get("page_size") or 0)
+            body = data.get("notice_content")
+            _need(0 < count <= 8 and total in (None, count) and isinstance(body, str)
+                  and 0 < len(body) <= 200000 and body not in pages, "正文缺页或重复")
+            total = count
+            pages.append(body)
+            if index == total:
+                return "".join(pages)
+        raise EvidenceError("正文过长")
+
+    def aliases(self, code):
+        if not code.endswith(".BJ"):
+            return [code]
+        if not hasattr(self, "_mapping"):
+            rows = self.tushare("bse_mapping", ("o_code", "n_code"))
+            pairs = {}
+            _need(rows, "北交所代码表为空")
+            for row in rows:
+                old, new = row["o_code"], row["n_code"]
+                _need(all(re.fullmatch(r"\d{6}\.BJ", k) for k in (new, old))
+                      and old != new and old not in pairs and new not in pairs, "北交所代码映射冲突")
+                pairs[new], pairs[old] = old, new
+            self._mapping = pairs
+        return [code, self._mapping[code]] if code in self._mapping else [code]
+
+
+def filings(source, code, signal, buy, observed, issues, aliases=()):
+    rows = []
+    for alias in aliases or [code]:
+        try:
+            if alias == code:
+                rows.extend(source.announcement_file(alias, signal, through=buy))
+            else:
+                # 历史代码可能已停止更新，允许旧索引为空，但不能代替当前代码主索引。
+                extra = source.notices(alias, _start(signal), buy)
+                for term in HISTORY_TITLES:
+                    extra.update(source.notices(alias, HISTORY_START, buy, term))
+                rows.extend(extra.values())
+        except (EvidenceError, ValueError, TypeError, KeyError):
+            issues.append("公告索引待核 " + alias)
+    table = _registry()
+    seen, groups = set(), {}
+    for row in rows:
+        art, date, title = row["art"], row["date"], row["title"]
+        if not classify(title) and art not in table:
+            continue
+        try:
+            at = available(row, observed)
+        except EvidenceError:
+            issues.append("公告缺少可靠时刻 " + art)
+            continue
+        if not at:
+            continue
+        seen.add(art)
+        groups.setdefault((date, title), []).append((row, at))
+    today = observed.strftime("%Y%m%d")
+    for art, check in table.items():
+        if (check["code"] in (aliases or [code]) and check["published"] < today and art not in seen
+                and (check["published"] >= _start(signal) or CASE_TITLE.search(check["title"]))):
+            issues.append("已核公告未在索引找到 " + art)
+    events = []
+    for (date, title), group in groups.items():
+        row, at = min(group, key=lambda pair: (pair[0]["art"] not in VERIFIED and pair[0]["art"] not in table,
+                                              pair[0]["art"]))
+        art = row["art"]
+        verified, reference, text = "", "", ""
+        if art in table and table[art]["published"] < today:
+            rec = table[art]
+            _need(rec["code"] in (aliases or [code]) and rec["title"] == title, "公告核实表与索引冲突")
+            verified = rec["fact"]
+        if art in VERIFIED:
+            _need(VERIFIED[art][:3] == (code, date, title), "已核案号与公告不符")
+            reference = VERIFIED[art][-1]
+        if (not (verified or reference) and CASE_TITLE.search(title)
+                and classify(title)[0] in ("公司", "主体待核") and classify(title)[1] != "否认或问询"):
+            try:
+                text = source.body(row, observed)
+            except (EvidenceError, ValueError, TypeError, KeyError):
+                issues.append("公告正文待核 " + art)
+        result = event(code, row, at, text, verified, reference)
+        if result:
+            result["related_ids"] = sorted(v[0]["art"] for v in group)
+            if text:
+                result["text_sha256"] = hashlib.sha256(text.encode()).hexdigest()
+            events.append(result)
+    return resolve(events)
+
+
+def fundamentals(source, code, signal, observed, issues):
+    today = observed.strftime("%Y%m%d")
+    first = _start(signal)
+    aliases = [code]
+
+    def load(api, fields, **kwargs):
+        try:
+            return source.tushare(api, fields, **kwargs)
+        except (EvidenceError, ValueError, KeyError, TypeError):
+            issues.append(api + " 资料不全")
+            return []
+
+    try:
+        aliases = source.aliases(code)
+    except (EvidenceError, ValueError, KeyError, TypeError):
+        issues.append("旧代码待核")
+    names, audits, stops = [], [], []
+    for alias in aliases:
+        names.extend(load("namechange", ("ts_code", "ann_date", "start_date", "name", "change_reason"), ts_code=alias))
+        audits.extend(load("fina_audit", ("ts_code", "ann_date", "end_date", "audit_result"),
+                           ts_code=alias, start_date=HISTORY_START, end_date=today))
+        stops.extend(load("suspend_d", ("ts_code", "trade_date", "suspend_timing", "suspend_type"),
+                          ts_code=alias, start_date=first, end_date=signal))
+    calendar = load("trade_cal", ("exchange", "cal_date", "is_open"), exchange="SSE", start_date=first, end_date=signal)
+    notices = []
+    data = dict(aliases=aliases)
+    try:
+        next_day = (observed.date() + dt.timedelta(days=1)).strftime("%Y%m%d")
+        active, pending, removed = _name_status(names, next_day)
+        data.update(active_st=active, pending_st=pending, removed=removed)
+        if active or pending:
+            notices.append((3, "风险警示或退市标记" + ("，预计" + pending + "生效" if pending else "")))
+        elif removed:
+            notices.append((1, "曾撤销风险警示 " + removed))
+    except (EvidenceError, ValueError, TypeError, KeyError):
+        issues.append("证券简称待核")
+    try:
+        # 只用核验日之前已披露的年度报告，同日新增记录只作提示，不能据此解除旧风险。
+        history = _audit_history(audits, today)
+        year = max(history)
+        published, opinion = history[year]
+        data["audit"] = dict(period=year, disclosed=published, opinion=opinion)
+        if opinion != AUDIT_OK:
+            notices.append((3 if opinion in AUDIT_BLOCK else 2, year[:4] + "年审计 " + opinion))
+    except (EvidenceError, ValueError, TypeError, KeyError):
+        issues.append("年审资料不足，需查年报或招股书")
+    for row in audits:
+        if row.get("ann_date") == today and row.get("audit_result") != AUDIT_OK:
+            notices.append((2, "当日非标准审计意见待核"))
+    try:
+        days = {row["trade_date"] for row in stops if row["suspend_type"] == "S" and not row["suspend_timing"]}
+        data["longest_halt"] = _halt_streak([s for s in stops if s["trade_date"] < signal], calendar, signal)
+        data["last_halt"] = max(days, default="")
+        if signal in days:
+            notices.append((2, "信号日全天停牌，需核实复牌时间"))
+        if data["longest_halt"] >= MIN_HALT_DAYS:
+            notices.append((1, "近一年曾连续停牌%d个交易日" % data["longest_halt"]))
+    except (EvidenceError, ValueError, TypeError, KeyError):
+        issues.append("停复牌或交易日历待核")
+    return data, notices
+
+
+def summarize(code, signal, buy, observed, info, notices, events, issues):
+    """保留历史与本轮风险两栏。即使一项资料缺失，也展示其他已发现的线索。"""
+    for item in events:
+        date = item["available_at"].replace("-", "")[:8]
+        kind = item["kind"]
+        # 历史停牌或风险警示留档。仅凭过往记录不能断定即将停牌或仍然处于 ST。
+        if kind in ("股票停牌公告", "停复牌日期待核") and date < signal:
+            if date <= info.get("last_halt", "") or any(
+                r["kind"] == "复牌公告" and date < r["available_at"].replace("-", "")[:8] < signal
+                for r in events
+            ):
+                item["active"] = 0
+        if kind in ("警示或退市公告", "可能实施警示或退市") and date < info.get("removed", ""):
+            item["active"] = 0
+        if item["active"]:
+            notices.append((item["active"], kind + (" " + item["case"] if item["case"] else "")))
+    ordered = sorted(set(notices), key=lambda pair: (-pair[0], pair[1]))
+    level = ordered[0][0] if ordered else 0
+    return dict(code=code, signal=signal, buy=buy, observed_at=observed.isoformat(), data=info,
+                status="资料不足" if issues else "已核对", level=level,
+                grade=LEVELS[level] if level else "资料不足" if issues else "未发现所查线索",
+                reasons=[s for _, s in ordered], issues=sorted(set(issues)), events=events)
+
+
+def inspect_candidate(source, code, signal, buy, observed):
+    issues = []
+    info, notices = fundamentals(source, code, signal, observed, issues)
+    try:
+        events = filings(source, code, signal, buy, observed, issues, info["aliases"])
+    except (EvidenceError, ValueError, TypeError, KeyError) as exc:
+        issues.append("公告未核全" + ("，" + str(exc) if isinstance(exc, EvidenceError) else ""))
+        events = []
+    return summarize(code, signal, buy, observed, info, notices, events, issues)

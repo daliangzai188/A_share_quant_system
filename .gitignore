@@ -149,3 +149,4 @@ tools/vmtools/*.log
 data/reference/*
 !data/reference/c_risk_history.csv
 reports/c_risk/
+reports/candidate_risk/

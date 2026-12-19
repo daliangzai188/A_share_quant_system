@@ -814,6 +814,26 @@ def run_duty_safely(runner: dict, error_key: str, label: str, duty, *args, **kwa
         return False
 
 
+def candidate_push(title: str, body: str, alert: bool) -> bool:
+    base = bark_base()
+    if not base:
+        return False
+    # 公告原文链接里的斜杠也要编码，防止通知标题或正文被截断。
+    path = '/' + urllib.parse.quote(title, safe='') + '/' + urllib.parse.quote(body, safe='')
+    return send(base, path + (L_ALERT_QUERY if alert else L_PLAN_QUERY))
+
+
+def review_candidates(mode: str, runner: dict) -> None:
+    if mode != 'live' or time.time() < runner.get('risk_check_at', 0):
+        return
+    stamp = time.time()
+    runner['risk_check_at'] = stamp + 60
+    if '0912' <= dt.datetime.fromtimestamp(stamp, BJ).strftime('%H%M') < '1500':
+        return
+    from qmt_native_phase0.qn_candidate_review import tick
+    tick(ROOT, BASE, runner, open_dates(), candidate_push, log)
+
+
 def run_candidate_risk(mode: str, runner: dict) -> None:
     if mode != 'live' or (runner.get('cr_proc') is None and time.time() < runner.get('cr_check_at', 0)):
         return
@@ -1189,6 +1209,7 @@ def main() -> None:
             run_checks_safely(args.mode, runner)
             run_l_signal_safely(args.mode, runner)
             run_duty_safely(runner, 'cr_error', 'C candidate review', run_candidate_risk, args.mode, runner)
+            run_duty_safely(runner, 'risk_error', 'candidate disclosure', review_candidates, args.mode, runner)
             if not runner.get('cr_attaching'):
                 run_close_reference_safely(args.mode, runner)
         if time.time() - beat > 600:

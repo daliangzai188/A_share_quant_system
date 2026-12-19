@@ -1,5 +1,9 @@
 phase0.qmt_external_checks
 phase0.qmt_notify_forwarder
+phase0.qn_c_risk_evidence
+phase0.qn_candidate_evidence
+phase0.qn_candidate_review
+phase0.qn_disclosures
 phase0.qn_execution_review
 phase0.qn_market_replay
 phase0.qn_market_review
