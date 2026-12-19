@@ -153,3 +153,33 @@ def test_sensitivity_warns_for_one_month_and_rejects_misalignment():
     for bad in (nav.iloc[::-1], nav.drop(index=idx[1]), nav.assign(neighbor=np.nan)):
         with pytest.raises(ValueError):
             audit(bad)
+
+
+def test_conservative_does_not_credit_an_early_dip_or_a_queue_touch():
+    from research.causality.auction import match, Order
+    order = Order(DAY, "L", L, 20000., 20000., 9., 0)
+    sample = bar()
+    high = [10.3, 10.4, 10.3, 10.3, 100000, 1030000]
+    for i in range(1, 62):
+        sample['m'][minute_key(i)] = list(high)
+    # 模拟开盘第一分钟短暂触及，此后都高于开盘价+2%。
+    sample['m']['09:31'][2] = 10.15
+
+    def run(strict):
+        return match(order, sample, CFG, 30000., .0003, 5., .00001, conservative=strict)
+
+    assert run(False)['qty'] > 0 and run(False)['evidence'][0]['first_open_above']
+    assert run(True)['qty'] == 0
+    sample['m']['09:32'][2] = 10.20
+    assert run(True)['qty'] == 0 and run(True)['evidence'][0]['touch_only']
+    sample['m']['09:32'][2] = 10.19
+    assert run(True)['qty'] > 0 and run(True)['cost'] <= 30000
+
+
+def test_auction_queue_touch_is_not_a_guaranteed_fill():
+    from research.causality.auction import match, Order
+    order = Order(DAY, 'A', A, 10000., 10000., 10., 1000)
+    def run(strict):
+        return match(order, bar(post=0, up=10.), CFG, 20000, .0003, 5., .00001, conservative=strict)
+    assert run(False)['auction'] == 1000
+    assert run(True)['qty'] == 0 and run(True)['evidence'][0]['touch_only']

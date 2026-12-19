@@ -35,6 +35,8 @@ def minute_rows(bar, day):
     if not bar["signal"] < day:
         raise ValueError(f"{day} 定量参考日期未早于买入日")
     rows = [bar["m"][minute_key(i)] for i in range(62)]
+    if not math.isfinite(bar["op"]) or bar["op"] <= 0:
+        raise ValueError(f"{day} 无效开盘价")
     for o, h, low, close, v, amount in rows:
         if not (all(map(math.isfinite, (o, h, low, close, v, amount))) and
                 0 < low <= min(o, close) <= max(o, close) <= h and v >= 0 and amount >= 0):
@@ -57,6 +59,9 @@ class AuctionReplay:
         self.buffer = config.get("cash_buffer_amount", 1000)
         self.orders = []
         self.fills = {}
+
+    # 研究时可切换到保守情景。原始基线始终保留。
+    conservative = False
 
     def active(self, day):
         return self.start <= day <= self.end
@@ -120,13 +125,13 @@ class AuctionReplay:
             raise ValueError("盘前参考日期错误")
         order = self.order(leg, code, **{k: bar[k] for k in ("base", "up", "prev_close", "prev_amt")})
         result = match(order, bar, self.cfg, self.open_cash, self.commission_rate, self.minimum,
-                       self.transfer_rate, previous=self.payments)
+                       self.transfer_rate, previous=self.payments, conservative=self.conservative)
         self.payments.extend(result["payments"])
         self.fills[self.day, code] = result
         return result["qty"] / self.scale, result["cost"] / self.scale
 
 
-def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()):
+def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=(), conservative=False):
     """先定量，再观察下一分钟区间。分钟 OHLC 不能还原盘口和排队。"""
     rows = minute_rows(bar, order.day)
     op, up, code = bar["op"], bar["up"], order.code
@@ -138,6 +143,7 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
     buffer = cfg.get("cash_buffer_amount", 1000)
     gross = cost = done = 0
     fragments = []
+    evidence = []
     payments = []
 
     def fee(value):
@@ -149,10 +155,22 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
         fn = buy_l._l_buy_quantity if order.leg == "L" else buy_m._m_buy_quantity
         return fn(code, amount, price)
 
-    def deal(i, n, price, window, confirmed):
+    def deal(i, n, price, window, confirmed, limit=None):
         nonlocal gross, cost, done
         if not window or not n:
             return
+        if i >= 0:
+            # 下单所在分钟内的高低价没有先后次序。用后续完整分钟严格穿价做压力验证。
+            # 只计符合条件的量，不把碰到限价、没有排队证据的量计入保守情景。
+            later = [row for row in window if row[2] < limit - 1e-8]
+            evidence.append(dict(slice=i, requested=n, limit=limit, touch_only=not later,
+                                 first_open_above=window[0][0] > limit + 1e-8,
+                                 first_open=window[0][0], lowest=min(r[2] for r in window)))
+            if conservative:
+                window = later
+                price = limit  # 不额外假设低价成交
+                if not window:
+                    return
         count = min(n, int(sum(z[4] for z in window)), int((sum(z[5] for z in window) + 1e-6) / price))
         if count > 0:
             gross += count * price
@@ -163,7 +181,11 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
             fragments.append((i, count, price))
 
     ceiling = up if ac else rules.round_stock_price(up - .01)
-    if op <= order.price and not (order.price < ceiling - .001 and abs(op - order.price) < .0001):
+    if order.qty and op <= order.price:
+        evidence.append(dict(slice=-1, requested=order.qty, limit=order.price,
+                             touch_only=abs(op - order.price) < .0001, first_open_above=False,
+                             first_open=op, lowest=op))
+    if op <= order.price and not (conservative and abs(op - order.price) < .0001) and not (order.price < ceiling - .001 and abs(op - order.price) < .0001):
         deal(-1, order.qty, op, rows[:1], 0)
     auction = done
     used = 0.
@@ -215,7 +237,10 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
                 if not n:
                     break
                 if price <= cage + 1e-7:
-                    deal(i, n, min(price, p0), [z for z in rows[1:6] if z[4] > 0 and z[2] <= price + 1e-8], 5)
+                    # 09:31 行是开市第一分钟。保守情景丢弃可能早于送单的首分钟和含撤单时点的末分钟。
+                    active = rows[2:5] if conservative else rows[1:6]
+                    deal(i, n, min(price, p0), [z for z in active if z[4] > 0 and z[2] <= price + 1e-8],
+                         5, limit=price)
                     accepted = True
                     break
             if accepted:
@@ -242,7 +267,7 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
         j = i or 1
         window = [z for z in rows[j+1:j+(3 if ac else 2)] if z[4] > 0 and z[2] <= price + 1e-8]
         if window:
-            deal(j, n, min(price, window[0][0]), window, j + (2 if ac else 1))
+            deal(j, n, min(price, window[0][0]), window, j + (2 if ac else 1), limit=price)
     if gross > order.hard + .001 or cost > opening_cash + .01:
         raise ValueError(f"模拟成交越界 {order}")
-    return dict(qty=done, cost=cost, gross=gross, auction=auction, fragments=fragments, payments=payments)
+    return dict(qty=done, cost=cost, gross=gross, auction=auction, fragments=fragments, payments=payments, evidence=evidence)

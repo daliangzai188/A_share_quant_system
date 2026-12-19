@@ -35,7 +35,7 @@ class CheckedAuction(AuctionReplay):
 
 
 def checked_replay(days, ace_plans, ace_allowed, m_candidates, m_outcome, l_picks, l_outcome, l_allowed,
-                   *, c_risks, bars, live_config, nominal, start, end, fees):
+                   *, c_risks, bars, live_config, nominal, start, end, fees, conservative=False):
     """按组合回放，返回成本权益、已结算交易、分钟账本。成本权益不能直接计算持仓期最大回撤。"""
     if not days or list(days) != sorted(set(days)) or not (days[0] <= start <= end <= days[-1]):
         raise ValueError("交易日历或回放区间不完整")
@@ -47,6 +47,7 @@ def checked_replay(days, ace_plans, ace_allowed, m_candidates, m_outcome, l_pick
     replay_ace_m_l(*args, reference_out=book, c_risks=c_risks, **fees)
     execution = CheckedAuction(bars, live_config, nominal, start, end,
                                **{k: fees[k] for k in ("commission_rate", "minimum_commission", "transfer_rate")})
+    execution.conservative = conservative
     equity, trades = _replay_ace_m_l(*args, book=book, c_risks=c_risks, execution=execution, **fees)
     if len(execution.orders) != len(execution.fills):
         raise ValueError("存在同一股票同一天重复开仓的记录")

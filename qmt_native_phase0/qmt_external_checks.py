@@ -296,6 +296,41 @@ def _store_cl_reference(ref, triggers, check_failure_trigger):
         triggers.append(check_failure_trigger('C/L 分仓固定基准', str(exc)))
 
 
+def execution_review(day, config, alignment, start, section):
+    """复用原有收盘任务，无额外常驻进程。审计失败留痕，不更改原日报或交易状态。"""
+    folder = ROOT / 'reports' / 'qmt_native' / 'execution_review'
+    try:
+        from qmt_native_phase0.qn_execution_review import after_close
+        review_start = max(start, str(section.get('ac_start_date', '') or '')) if start else ''
+        result = after_close(ROOT, BASE, day, config, alignment=alignment, start=review_start)
+        flags = [x['code'] for x in result['missing'] if x['day'] == day]
+        flags.extend(x['code'] for x in result['trades'] if x['issues'])
+        for check in result['auction']:
+            if check['day'] == day:
+                print('竞价冻结核对', day, check['result'], '差额', check['balance'], '拒单', check['rejected'])
+        print('实盘成交复核', day, '累计开仓', len(result['trades']), '待核对', flags,
+              '收盘市值', result['account'][-1]['review'], flush=True)
+    except Exception as exc:
+        # 不打印可能含有账户或原始申请内容的 SQL 及异常参数。
+        error = dict(asof=day, status='ERROR', reason=type(exc).__name__)
+        print('EXECUTION_REVIEW_ERROR', day, error['reason'], flush=True)
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+            _write_json(folder / 'execution_review_latest.json', error)
+        except OSError as write_error:
+            print('EXECUTION_REVIEW_WRITE_ERROR', type(write_error).__name__, flush=True)
+
+
+def _log_health(day, health, error, align, align_error, slip, slip_error, ace_slip, ace_slip_error,
+                coverage, coverage_error):
+    print('FACTOR_HEALTH %s %s' % (day, json.dumps({'health': health, 'error': error, 'alignment_issues': None if align is None
+                                                    else len(align), 'alignment_error': align_error,
+                                                    'm_slippage': slip, 'm_slippage_error': slip_error,
+                                                    'ace_slippage': ace_slip, 'ace_slippage_error': ace_slip_error,
+                                                    'pool_coverage': coverage, 'pool_coverage_error': coverage_error},
+                                                   ensure_ascii=False, default=str)), flush=True)
+
+
 def run(args) -> int:
     try:
         from dotenv import load_dotenv
@@ -421,13 +456,10 @@ def run(args) -> int:
         live_loss, live_loss_error = _live_loss_streak_check(
             live_loss, complete, live_loss_error, config, day, triggers, section, prod, check_failure_trigger,
         )
-    print('FACTOR_HEALTH %s %s' % (day, json.dumps({'health': health, 'error': error, 'alignment_issues': None if align is None
-                                                    else len(align), 'alignment_error': align_error,
-                                                    'm_slippage': slip, 'm_slippage_error': slip_error,
-                                                    'ace_slippage': ace_slip, 'ace_slippage_error': ace_slip_error,
-                                                    'pool_coverage': coverage, 'pool_coverage_error': coverage_error},
-                                                   ensure_ascii=False, default=str)), flush=True)
-
+    if not args.no_push:
+        execution_review(day, config, align if not align_error else None, start, section)
+    _log_health(day, health, error, align, align_error, slip, slip_error, ace_slip, ace_slip_error,
+                coverage, coverage_error)
     health_context = _strategy_health_context(config, day, warn_metrics, warn_error, triggers)
     state_path = WORK / 'review_trigger_state.json'
     try:

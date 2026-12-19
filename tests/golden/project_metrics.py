@@ -84,6 +84,9 @@ def import_edges(files: dict[str, Path], *, strings: bool = True) -> dict[str, s
                 elif value.endswith(".py") and "/" not in value.replace("scripts/", ""):
                     targets.append("scripts." + Path(value).stem)
             for target in targets:
+                # 虚拟机脚本的包内绝对导入也须计入生产边界。
+                if name.startswith("phase0.") and target.startswith("qmt_native_phase0."):
+                    target = "phase0." + target.split(".", 1)[1]
                 if target in files and target != name:
                     edges[name].add(target)
     return edges
