@@ -177,6 +177,7 @@ def check_baselines(config, result):
             },
         },
         "factor_health": {"enabled": True, "lines": {leg: health["factor_health"][leg]["line"] for leg in "AC"},
+                          "expanded_lines": {leg: health["expanded"][leg]["line"] for leg in "AC"},
                           "window_months": 12, "min_periods": 10, "min_samples": 60, "min_month_samples": 3,
                           "consecutive_months": 2},
         "equity_curve_stop": {"weekly_report": {

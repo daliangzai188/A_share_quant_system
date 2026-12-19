@@ -78,6 +78,8 @@ def test_individual_legs_reproduce_frozen_extremes_from_plan_files(reference):
     ("drawdown_alert.threshold", -.31),
     ("review_triggers.enabled", False),
     ("factor_health.lines.C", -.00474),
+    ("factor_health.expanded_lines.A", -.01),
+    ("factor_health.expanded_lines.C", -.03),
     ("equity_curve_stop.weekly_report.shadow_6m_fail", -.194),
 ])
 def test_old_or_relaxed_lines_fail_audit(reference, path, changed):

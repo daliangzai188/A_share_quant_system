@@ -114,6 +114,14 @@ def factor_health_triggers(health: Mapping[str, Mapping[str, Any]] | None) -> li
                 f"连续{int(item['months_below'])}个月跌破历史最低{float(item['line']):+.2%}"
                 f"（{int(item['samples'])}个样本，选股土壤可能已退化）",
             ))
+        extra = (item or {}).get("expanded") or {}
+        if extra.get("triggered"):
+            triggers.append(ReviewTrigger(
+                f"factor_expanded:{leg}", "策略逻辑",
+                f"{leg}全分支滚动12个月优势{float(extra['value']):+.2%}，"
+                f"连续{int(extra['months_below'])}个月低于全分支线{float(extra['line']):+.2%}"
+                f"（{int(extra['samples'])}个样本，只作复核）",
+            ))
     return triggers
 
 

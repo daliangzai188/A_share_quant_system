@@ -114,6 +114,20 @@
   "longest_signal_gap": 8,
   "stop_days": 497,
   "health": {
+    "expanded": {
+      "A": {
+        "line": 0.0016552737932749647,
+        "month": "202110",
+        "samples": 86,
+        "months": 24
+      },
+      "C": {
+        "line": -0.013950723926971905,
+        "month": "202109",
+        "samples": 154,
+        "months": 48
+      }
+    },
     "factor_health": {
       "A": {
         "line": 0.005208487329476516,

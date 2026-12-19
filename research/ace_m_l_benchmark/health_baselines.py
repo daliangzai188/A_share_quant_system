@@ -208,10 +208,9 @@ def compute_health_baselines(config, root: Path, dataset: Path, shadow, ace_allo
             or (counts < 0).any() or (counts % 1 != 0).any()):
         raise ValueError("全市场涨停数与交易日历不一致或数值异常")
     strategy = json.loads((root / "config/strategy_config.json").read_text(encoding="utf-8"))
-    profiles = parse_condition_profiles(strategy)
-    fields = {col for branches in profiles.values() for branch in branches for col, _ in branch}
+    profiles = parse_condition_profiles(strategy, original=True)
     pool = pd.read_csv(dataset / "strict_feature_pool.csv", dtype={"trade_date": str, "ts_code": str},
-                       usecols=sorted(fields | {"trade_date", "ts_code"}), low_memory=False)
+                       low_memory=False)
     if pool.trade_date.isna().any():
         raise ValueError("研究池信号日缺失")
     pool = pool[pool.trade_date <= end]
@@ -223,5 +222,7 @@ def compute_health_baselines(config, root: Path, dataset: Path, shadow, ace_allo
     regimes = _regimes(nav, counts, load_regime_buckets(config)[0])
     slippage = _ace_slippage(config, shadow["legs"], ace_allowed, nav.index)
     factors, quality = _factor_stats(pool, profiles, load_settings(config), raw, calendar)
-    return dict(factor_health=factors, data_quality=quality, shadow=stats, regime_buckets=regimes,
+    from research.ace_m_l_benchmark.profile_lines import calibrate
+    expanded = calibrate(pool, strategy, load_settings(config), calendar, raw)
+    return dict(factor_health=factors, expanded=expanded, data_quality=quality, shadow=stats, regime_buckets=regimes,
                 pool_coverage=coverage, ace_slippage=slippage)

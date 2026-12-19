@@ -66,6 +66,11 @@
       "A": "number",
       "C": "number"
     },
+    "expanded_lines": {
+      "A": "number",
+      "C": "number"
+    },
+    "expanded_note": "string",
     "line_note": "string",
     "forward_note": "string"
   },

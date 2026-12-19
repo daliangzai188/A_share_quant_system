@@ -3,6 +3,16 @@
   "as_of": "202611",
   "branches_total": 3,
   "branches_used": 3,
+  "expanded": {
+   "as_of": "202610",
+   "line": "0.0016552737932749647",
+   "months": [],
+   "months_below": 0,
+   "need_months": 2,
+   "samples": 125,
+   "triggered": false,
+   "value": "0.017148403132950796"
+  },
   "line": "0.0052084873294765159",
   "months": [
    "202608",
@@ -20,6 +30,16 @@
   "as_of": "202609",
   "branches_total": 5,
   "branches_used": 5,
+  "expanded": {
+   "as_of": "202610",
+   "line": "-0.013950723926971905",
+   "months": [],
+   "months_below": 0,
+   "need_months": 2,
+   "samples": 168,
+   "triggered": false,
+   "value": "0.034267255232957754"
+  },
   "line": "-0.0049118122258232739",
   "months": [],
   "months_below": 0,

@@ -316,6 +316,21 @@ def value_lines(values: Mapping[str, Any]) -> list[str]:
             parts.append("%s %+.2f%%（线%+.2f%%%s）" % (leg, float(item["value"]) * 100, float(item["line"]) * 100,
                                                   "，连续%d个月在线下" % below if below else ""))
         lines.append("因子健康：" + "；".join(parts))
+        expanded = []
+        for leg, item in sorted(values["health"].items()):
+            extra = (item or {}).get("expanded")
+            if extra is None:
+                continue
+            label = {"A": "A含补位", "C": "C按各分支持有期"}.get(leg, leg)
+            if extra.get("value") is None:
+                expanded.append(label + "样本不足")
+                continue
+            below = int(extra["months_below"])
+            expanded.append("%s %s（截至%s，线%s%s）" % (
+                label, _pct(extra["value"], 2), extra["as_of"], _pct(extra["line"], 2),
+                "，连续%d个月在线下" % below if below else ""))
+        if expanded:
+            lines.append("全分支对照　" + "，".join(expanded))
 
     warnings = values.get("warnings")
     if values.get("strategy_health_context") is not None:

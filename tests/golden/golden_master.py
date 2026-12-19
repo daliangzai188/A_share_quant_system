@@ -502,9 +502,12 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
     # 截止日之前每个行动日的日报（2026-11-15起）：三级警告按当天回放（M结果走同一个缓存），其余数值按当天取
     t0 = time.time()
     history = []
-    for day in [d for d in days if d < END][-DAILY_REPORT_DAYS:]:
+    history_days = [d for d in days if d < END][-DAILY_REPORT_DAYS:]
+    # 早期日报只能使用当时已经到期的因子样本，不能回填 END 的监控结果。
+    by_day = prod.factor_health_history(config, ds, calendar, history_days)
+    for day in history_days:
         day_triggers, day_metrics = run_strategy_warnings(
-            shadow, health, config, raw_dir=raw, cache_path=cache_base, today=day, ma_window=settings.ma_window,
+            shadow, by_day[day], config, raw_dir=raw, cache_path=cache_base, today=day, ma_window=settings.ma_window,
             lag=settings.lag_trading_days, project_root=root)
         if framework == "ace_m_l":
             require_new_replay(day_triggers, day_metrics, day=day)
@@ -520,7 +523,7 @@ def build(data: Path, tmp: Path, *, record: bool, full: bool, log, notes: dict,
 
         day_rows, day_limit_up = prod.pool_coverage_inputs(ds, day)
         day_values = dict(
-            values,
+            values, health=by_day[day],
             coverage={"pool_rows": day_rows, "limit_up_count": day_limit_up,
                       "min_ratio": float(section.get("pool_coverage_min_ratio", 0.3))},
             signals=day_metrics.get("signals"), warnings=day_metrics,

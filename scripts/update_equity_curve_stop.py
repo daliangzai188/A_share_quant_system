@@ -29,6 +29,7 @@ import sys
 import time
 import traceback
 
+import numpy as np
 import pandas as pd
 
 
@@ -61,7 +62,7 @@ from src.equity_curve_stop import (  # noqa: E402
     write_shadow_nav,
 )
 from src.factor_health import (  # noqa: E402
-    attach_forward_returns,
+    priced_profiles, profile_monthly, profile_offsets,
     condition_mask,
     load_settings as load_factor_health_settings,
     monthly_edge,
@@ -184,56 +185,67 @@ def compute_factor_health(config, dataset_root: Path, calendar_path: Path) -> di
 
 
 def compute_factor_health_checked(config, dataset_root: Path, calendar_path: Path) -> tuple[dict, str]:
-    """同上，另返回错误信息；临时复核检查据此把“没算成”当作一条必须推送的问题。"""
-
+    """沿用原有报警入口。无法核对全分支时明确报告检查失败。"""
     try:
-        settings = load_factor_health_settings(config)
-        if not settings.enabled:
+        if not load_factor_health_settings(config).enabled:
             return {}, ""
-        pool_path = dataset_root / "strict_feature_pool.csv"
-        if not pool_path.exists():
-            return {}, f"研究池不存在：{pool_path}"
-        pool = pd.read_csv(pool_path, dtype={"trade_date": str, "ts_code": str}, low_memory=False)
-        months_back = int((config.get("factor_health", {}) or {}).get("months_back", 15))
-        if len(pool):
-            last_month = str(pool["trade_date"].astype(str).max())[:6]
-            start = (
-                dt.datetime.strptime(last_month + "01", "%Y%m%d") - dt.timedelta(days=31 * months_back)
-            ).strftime("%Y%m")
-            pool = pool[pool["trade_date"].astype(str).str[:6] >= start]
-        calendar = pd.read_csv(calendar_path, dtype={"cal_date": str}, low_memory=False)
-        dates = sorted(
-            calendar[pd.to_numeric(calendar["is_open"], errors="coerce").eq(1)]["cal_date"].astype(str)
-        )
-        frame = attach_forward_returns(
-            pool,
-            calendar_dates=dates,
-            daily_dir=PROJECT_ROOT / "data" / "raw" / "daily",
-            adj_dir=PROJECT_ROOT / "data" / "raw" / "adj_factor",
-        )
-        strategy_config = load_json_config(PROJECT_ROOT / "config" / "strategy_config.json")
-        profiles = parse_condition_profiles(strategy_config)
-        out = {}
-        for leg, branches in profiles.items():
-            if not branches:
-                continue
-            mask, used = condition_mask(frame, branches)
-            item = rolling_health(
-                monthly_edge(frame, mask),
-                window=settings.window,
-                min_periods=settings.min_periods,
-                min_samples=settings.min_samples,
-                line=settings.lines.get(leg),
-                consecutive_months=settings.consecutive_months,
-                min_month_samples=settings.min_month_samples,
-            )
-            item.update(branches_used=used, branches_total=len(branches))
-            out[leg] = item
-        return out, ""
+        return next(iter(factor_health_history(config, dataset_root, calendar_path).values())), ""
     except Exception as exc:
         traceback.print_exc()
         print("FACTOR_HEALTH_FAILED", flush=True)
         return {}, f"{type(exc).__name__}: {exc}"
+
+
+def factor_health_history(config, dataset_root, calendar_path, cutoffs=None):
+    """批量复核和日报共用入口。每个截面只允许使用该日已成熟的收益。"""
+    settings = load_factor_health_settings(config)
+    section = config["factor_health"]
+    months_back = int(section.get("months_back", 15))
+    pool = pd.read_csv(dataset_root / "strict_feature_pool.csv",
+                       dtype={"trade_date": str, "ts_code": str}, low_memory=False)
+    if pool.empty:
+        raise ValueError("研究池为空")
+    cutoffs = list(cutoffs or [pool.trade_date.max()])
+
+    def first_month(day):
+        return (dt.datetime.strptime(day[:6] + "01", "%Y%m%d")
+                - dt.timedelta(days=31 * months_back)).strftime("%Y%m")
+
+    pool = pool[(pool.trade_date >= first_month(min(cutoffs))) & (pool.trade_date <= max(cutoffs))]
+    dates = [day for day in open_dates_from_calendar(calendar_path) if day <= max(cutoffs)]
+    if not set(cutoffs) <= set(dates) or not set(pool.trade_date) <= set(dates):
+        raise ValueError("因子信号日或核验日不在交易日历中")
+    strategy = load_json_config(PROJECT_ROOT / "config" / "strategy_config.json")
+    original = parse_condition_profiles(strategy, original=True)
+    labels = profile_offsets(pool, strategy)
+    for leg, branches in original.items():
+        mask, used = condition_mask(pool, branches)
+        if not branches or used != len(branches):
+            raise ValueError(f"{leg} 原条件分支或字段缺失")
+        labels[leg + "_original"] = mask.to_numpy()
+    panels = priced_profiles(labels, dates, PROJECT_ROOT / "data/raw")
+
+    def assess(monthly, line):
+        if not np.isfinite(float(line)):
+            raise ValueError("因子线无效")
+        return rolling_health(monthly, window=settings.window, min_periods=settings.min_periods,
+                              min_samples=settings.min_samples, line=float(line),
+                              consecutive_months=settings.consecutive_months,
+                              min_month_samples=settings.min_month_samples)
+
+    history = {}
+    for day in cutoffs:
+        frames = {hold: df[(df.trade_date >= first_month(day)) & (df.exit_date <= day)]
+                  for hold, df in panels.items()}
+        frame = frames[2]
+        result = {}
+        for leg, branches in original.items():
+            item = assess(monthly_edge(frame, frame[leg + "_original"]), settings.lines[leg])
+            item.update(branches_used=len(branches), branches_total=len(branches))
+            item["expanded"] = assess(profile_monthly(frames, leg), section["expanded_lines"][leg])
+            result[leg] = item
+        history[day] = result
+    return history
 
 
 def pool_coverage_inputs(dataset_root: Path, signal_date: str) -> tuple[int, float | None]:
