@@ -16,7 +16,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import csv
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import pandas as pd
 
@@ -61,7 +61,10 @@ class MReference:
     和原因，调用方应当把它当作“这一笔没有被检查”。
     """
 
-    def __init__(self, raw_dir: Path | str, *, cached_days: int = 64, sort_by: str = "amount") -> None:
+    def __init__(self, raw_dir: Path | str, *, cached_days: int = 64, sort_by: str = "amount",
+                 historical_name_on: Callable[[str, str], str | None] | None = None) -> None:
+        # 实盘对账沿用原快照。离线研究必须按股票和实际交易日查询，不能拿信号日名称判断昨日。
+        self.historical_name_on = historical_name_on
         self.raw = Path(raw_dir)
         self.sort_by = str(sort_by)
         self._cached_days = int(cached_days)
@@ -98,7 +101,13 @@ class MReference:
         if day in self._daily:
             self._daily.move_to_end(day)
             return self._daily[day]
-        frame = _read_table(self.raw / "daily" / ("%s.csv" % day), list(DAILY_COLUMNS))
+        columns = list(DAILY_COLUMNS)
+        if self.historical_name_on is not None:
+            columns.append("trade_date")
+        frame = _read_table(self.raw / "daily" / ("%s.csv" % day), columns)
+        if self.historical_name_on is not None and not frame.empty:
+            if not frame["trade_date"].eq(day).all() or frame["ts_code"].duplicated().any():
+                raise ValueError(f"{day} 历史日线交易日不符或重复代码")
         self._daily[day] = frame
         while len(self._daily) > self._cached_days:
             self._daily.popitem(last=False)
@@ -179,12 +188,25 @@ class MReference:
             raise ValueError("每日指标缺失或缺少 circ_mv：%s" % signal_date)
         limit_yday = _read_table(self.raw / "limit_list" / ("%s.csv" % days[t - 1]))
 
+        if self.historical_name_on is not None:
+            for date, frame in [(signal_date, basic_today),
+                                (signal_date, limit_today), (days[t - 1], limit_yday)]:
+                if not frame.empty and ("trade_date" not in frame or not frame["trade_date"].eq(date).all()
+                                        or frame["ts_code"].duplicated().any()):
+                    raise ValueError(f"{date} 历史输入交易日不符或重复代码")
         names, list_dates = self._names_and_list_dates(signal_date)
         for frame in (limit_today, limit_yday):
             if not frame.empty and "name" in frame.columns:
                 for row in frame[["ts_code", "name"]].to_dict("records"):
                     if str(row.get("name") or ""):
                         names[str(row["ts_code"])] = str(row["name"])
+
+        if self.historical_name_on is None:
+            st = name_based_st(names)
+        else:
+            def st(code: str, day: str) -> bool:
+                name = self.historical_name_on(code, day)
+                return not name or is_st_name(name)
 
         for day, pool in ((days[t - 1], limit_yday), (signal_date, limit_today)):
             if pool.empty:
@@ -198,7 +220,7 @@ class MReference:
                 rows = rows[rows["limit"].astype(str).str.upper().eq("U")]
             eligible = set()
             for code in rows["ts_code"].dropna().astype(str):
-                if market_segment(code) not in UNIVERSE_SEGMENTS or is_st_name(names.get(code, "")):
+                if market_segment(code) not in UNIVERSE_SEGMENTS or st(code, day):
                     continue
                 age = listing_age(list_dates.get(code, ""), day, days)
                 if age is not None and age >= MIN_LISTING_DAYS:
@@ -210,8 +232,10 @@ class MReference:
                 )
 
         candidates, _diag = build_m_candidates(
-            signal_date, days, daily, limit_today, basic_today, list_dates, name_based_st(names), sort_by=self.sort_by
+            signal_date, days, daily, limit_today, basic_today, list_dates, st, sort_by=self.sort_by
         )
+        if self.historical_name_on is not None:
+            names = {code: self.historical_name_on(code, signal_date) for code in candidates["ts_code"]}
         return candidates, names, list_dates
 
     def _build(self, buy_date: str) -> dict[str, Any]:
@@ -234,6 +258,10 @@ class MReference:
         for row in candidates.to_dict("records"):
             code = str(row["ts_code"])
             name = names.get(code, "")
+            if self.historical_name_on is not None:
+                name = self.historical_name_on(code, buy_date)
+                if not name:
+                    raise ValueError(f"{buy_date} {code} 缺少买入日简称")
             bar = bars.get(code) or {}
             pre_close = _positive(bar.get("pre_close"))
             age = listing_age(list_dates.get(code, ""), buy_date, days)

@@ -141,7 +141,7 @@ class LInputs:
     board_history: Mapping[str, set]
     total_share: Mapping[str, float]
     list_dates: Mapping[str, str]
-    name_on: Callable[[str, str], str]
+    name_on: Callable[[str, str], str | None]  # 严格历史输入以 None 表示缺证，不能用回填的榜单简称
     diagnostics: dict = field(default_factory=dict)
 
 
@@ -168,7 +168,13 @@ def _closed_limit_up(code: str, day: str, inp: LInputs) -> bool:
     bar = inp.bars.get(day, {}).get(code)
     if not _valid(bar):
         return False
-    up = limit_up_price(_p2(bar["pre_close"]), _limit_pct(code, inp.name_on(code, day), day, inp.list_dates.get(code, ""), inp.days))
+    name = inp.name_on(code, day)
+    listed = inp.list_dates.get(code, "")
+    pct = _limit_pct(code, name or "", day, listed, inp.days)
+    # 仅回看涨停次数。若 ST 身份会改变涨停价，就不能把缺资料视为普通股。
+    if name is None and pct != _limit_pct(code, "ST", day, listed, inp.days):
+        raise ValueError(f"{day} {code} 缺少历史简称，不能判定涨停")
+    up = limit_up_price(_p2(bar["pre_close"]), pct)
     return up is not None and _p2(bar["close"]) >= up - 1e-6
 
 
@@ -201,7 +207,11 @@ def select_l_candidates(inp: LInputs) -> tuple[pd.DataFrame, dict[str, Any]]:
         if not _valid(bar):
             reject("no_bar")
             continue
-        name = inp.name_on(code, t) or str(r.name)
+        name = inp.name_on(code, t)
+        if name is None:
+            reject("missing_asof_name")
+            continue
+        name = name or str(r.name)
         if is_st_name(name) or is_unreformed_name(name) or "风险警示" in name:
             reject("st")
             continue

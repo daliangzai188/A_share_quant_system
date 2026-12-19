@@ -498,6 +498,7 @@ def _replay_ace_m_l(
     l_allowed: Mapping[str, bool],
     *,
     book: dict | None,
+    execution: Any = None,  # 仅离线分钟回放传入，正式参考账与警告回放沿用原模型
     c_risks: Mapping[tuple[str, str], str] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
@@ -541,23 +542,35 @@ def _replay_ace_m_l(
         def buy(family: str, leg: str, code: str, entry: float, stock_return: float | None, exit_date: str,
                 weight: float) -> bool:
             nonlocal cash
-            quantity = orderable_buy_quantity(ts_code=code, available_amount=min(base * weight, cash),
-                                              execution_price=entry)
-            step = 1 if market_segment(code) in ("star", "bj") else 100
-            while quantity > 0 and (quantity * entry + commission(quantity * entry)
-                                    + quantity * entry * transfer_rate > cash + 1e-9):
-                quantity -= step
-            if quantity <= 0:
-                return False
-            gross = quantity * entry
-            cost = gross + commission(gross) + gross * transfer_rate
+            if intraday:
+                if weight <= 0:
+                    return False
+                # 下单只读盘前冻结的分配，不传入退出日、收益、前一腿补仓结果或当前余额。
+                quantity, cost = execution.fill(leg, code)
+                if not quantity:
+                    return False
+                if not (quantity > 0 and 0 < cost <= cash + 1e-8):
+                    raise ValueError(f"{day} {code} 分钟回放数量或资金异常")
+                gross = quantity * entry
+            else:
+                quantity = orderable_buy_quantity(ts_code=code, available_amount=min(base * weight, cash),
+                                                  execution_price=entry)
+                step = 1 if market_segment(code) in ("star", "bj") else 100
+                while quantity > 0 and (quantity * entry + commission(quantity * entry)
+                                        + quantity * entry * transfer_rate > cash + 1e-9):
+                    quantity -= step
+                if quantity <= 0:
+                    return False
+                gross = quantity * entry
+                cost = gross + commission(gross) + gross * transfer_rate
             cash -= cost
             if stock_return is None:
                 positions.append({"family": family, "code": code, "until": last_day, "cost": cost,
                                   "proceeds": None})
                 return True
             sell = gross * (1 + stock_return)
-            proceeds = (sell - commission(sell) - sell * transfer_rate
+            sell_fee = commission(sell * execution.scale) / execution.scale if intraday else commission(sell)
+            proceeds = (sell - sell_fee - sell * transfer_rate
                         - sell * stamp_tax_rate_for_date(exit_date, stamp_schedule))
             positions.append({"family": family, "code": code, "until": exit_date, "cost": cost, "proceeds": proceeds})
             trades.append({"action_date": day, "exit_date": exit_date, "family": family, "leg": leg,
@@ -601,11 +614,19 @@ def _replay_ace_m_l(
             l_code=l_code, m_codes=m_today, has_old_position=bool(positions))
         target = l_target_pct(ace_mode=mode, l_self_allowed=l_ok, streak_mult=mult,
                               al_joint=joint, cl_preference=preference) if l_code else 0.0
+        intraday = execution is not None and execution.active(day)
         ace_weight = 0.0
         if first and ace_code:
             # 以开仓前账户成本权益为 1，旧仓占比、连亏缩放和 L 预留与实盘共用一份资金规则。
             ace_weight = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult,
                                     al_joint=joint, l_self_allowed=l_ok, cl_preference=preference)["target_pct"]
+        if intraday:
+            limits = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult, al_joint=joint,
+                                l_self_allowed=l_ok, cl_preference=preference, c_risk_limited=risk == "LIMIT")
+            execution.open_day(day, base, cash, limits=limits, ace_reserve=ace_weight,
+                               prior_ace=used("ACE"), prior_l=used("L"), prior_m=used("M"),
+                               l_target=target, ml_joint=ml, multiplier=mult)
+        if first and ace_code:
             if _truthy(first.get("position_opened")):
                 if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
                     exit_day = str(first["exit_date"])
@@ -624,6 +645,8 @@ def _replay_ace_m_l(
                 # 预留当日 ACE 计划未成交部分。旧仓已在 used 内扣除，不得再扣一次。
                 reserve = max(0.0, ace_weight - used("ACE"))
                 weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - reserve)
+                if intraday:
+                    weight = execution.l_weight
                 if weight > 0.001:
                     buy("L", "L", l_code, *_buy_terms(result), weight)
         if not holds("M") and m_today:
@@ -636,6 +659,8 @@ def _replay_ace_m_l(
             else:
                 weight = min(M_PCT_BESIDE_ACE_L_FRAMEWORK, TOTAL_WEIGHT_CAP - used("ACE", "L"))
             weight *= mult
+            if intraday and not ace_today and not holds("ACE"):
+                weight = execution.m_weight
             if weight > 0.001:
                 for code in m_today:
                     if ticker(code) in held:
@@ -645,7 +670,8 @@ def _replay_ace_m_l(
                         continue
                     if isinstance(outcome, UnsettledReplayOutcome) and outcome.entry_price is None:
                         break  # 首选是否能买未知，不能记录成开盘买不进并递补。
-                    if buy("M", "M", code, *_buy_terms(outcome), weight):
+                    # 分钟回放只允许开盘不可买时递补；不能在补仓结束后回到早盘递补。
+                    if buy("M", "M", code, *_buy_terms(outcome), weight) or intraday:
                         break
         equity.append(cash + sum(p["cost"] for p in positions))
     return pd.Series(equity, index=[str(d) for d in days], dtype=float), pd.DataFrame(

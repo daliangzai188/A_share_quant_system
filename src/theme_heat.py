@@ -141,7 +141,7 @@ class ThemeHeatBuilder:
             theme_stats["theme_limit_count"] * 3
             + theme_stats["theme_limit_height"] * 2
             + theme_stats["theme_chain_count"] * 2
-            + theme_stats["theme_fd_amount_sum"].rank(pct=True) * 2
+            + theme_stats.groupby("trade_date")["theme_fd_amount_sum"].rank(pct=True) * 2
             - theme_stats["theme_open_rate"].fillna(0) * 2
         )
         theme_stats["theme_heat_rank"] = theme_stats.groupby("trade_date")["theme_heat_score"].rank(
