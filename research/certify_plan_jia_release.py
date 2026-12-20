@@ -125,6 +125,7 @@ CONFIG_FILES = [
 CODE_ROOTS = ("research.certify_plan_jia_release", "scripts.trading_daemon", "qmt_inner.engine", "qmt_inner.protocol")
 # 证书不覆盖的内容（如实写进证书，不能把这张PASS当成ACE+M的完整上线认证）
 NOT_COVERED = [
+    "候选公告七类红色风险过滤（按历史披露时点单独核验，原收益基准未复现逐轮凭据）",
     "策略M（规则、候选、预挂与补单执行）",
     "ACE+M+L完整组合回放（M新排序、L选股和执行、组合资金、连亏降仓及三级警报）。另验现行三笔判定和A/L双计划目标比例，不认证组合收益",
     "停手期ACE按20%目标仓位照常开仓（2026-11-12起的现行口径；本认证按方案甲v1停手日不开新仓回放）",

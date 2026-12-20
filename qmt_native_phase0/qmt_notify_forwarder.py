@@ -445,6 +445,14 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
             return ('📋 %sL计划：不开新L（首选是%s的持仓）' % (label, owner),
                     '%s。但这只股票是%s的持仓，%s；L不买其他策略持有的股票，%s不买，也不递补（和回测一致）。%s' % (
                         head, owner, l_exit_words(x['exit'], buy), when, source_note))
+    from qmt_native_phase0.qn_candidate_review import load
+    risk = load(ROOT / 'reports' / 'candidate_risk' / signal_date / 'latest.json').get('receipt') or {}
+    if risk.get("signal") == signal_date and risk.get("buy") == buy and risk.get("red", {}).get(code):
+        return ("⛔ %sL候选红色风险排除" % label,
+                "%s。%s。新版规则本次不买、不递补。" % (head, "、".join(risk["red"][code])))
+    if (risk.get("buy") != buy or "L" not in risk.get("covered", {}).get(code, [])
+            or (morning and risk.get("stage") != "PREOPEN")):
+        source_note += "候选公告风险待核，以下为预估，须通过盘前终核。"
     allowed = plan.get('l_allowed')
     own = '待核实'
     if isinstance(allowed, bool):

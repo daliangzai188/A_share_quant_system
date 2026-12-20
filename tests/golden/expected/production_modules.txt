@@ -3,7 +3,10 @@ phase0.qmt_notify_forwarder
 phase0.qn_c_risk_evidence
 phase0.qn_candidate_evidence
 phase0.qn_candidate_finance
+phase0.qn_candidate_gate
+phase0.qn_candidate_pdf
 phase0.qn_candidate_review
+phase0.qn_candidate_rules
 phase0.qn_disclosures
 phase0.qn_execution_review
 phase0.qn_market_replay
@@ -57,6 +60,7 @@ src.broker_adapter
 src.broker_execution_service
 src.c_risk
 src.c_risk_history
+src.candidate_risk
 src.close_data_check
 src.combined_live_engine
 src.config_check

@@ -253,6 +253,19 @@ class CombinedLiveEngine:
             else:
                 a_orders_buy = c_orders_buy = abc_orders_buy.iloc[0:0]
 
+            from src.candidate_risk import candidate_reason
+
+            # 只审已按 A>C 选出的原计划。排除后不改选未经过同一计划核验的另一腿。
+            selected = a_orders_buy if a_decisions else c_orders_buy
+            if a_decisions or c_decisions:
+                for _, row in selected.iterrows():
+                    reason = candidate_reason(row["strategy_leg"], row["ts_code"], row.get("signal_date"), today)
+                    if reason:
+                        decisions.append(CombinedLiveDecision(
+                            action="BLOCK_ABC_BUY", strategy_leg=row["strategy_leg"], ts_code=row["ts_code"],
+                            reason=reason, source=str(abc_path or "")))
+                        return None
+
             c_limited = False
             if not a_decisions and c_decisions and self.config.get("c_risk_enabled", self.config.get("trade_mode") == "live") is not False:
                 from src.c_risk import c_risk_detail

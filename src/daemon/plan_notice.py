@@ -32,6 +32,13 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
 
         signal = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date))
         streak = loss_streak_multiplier_for(str(action_date), config)
+        if signal and signal.get("ts_code"):
+            from src.candidate_risk import candidate_reason
+            reason = candidate_reason("L", signal["ts_code"], signal.get("signal_date"), action_date,
+                                      preview=occasion == "收盘")
+            if reason:
+                return ("L：" + signal["ts_code"] + " " + reason + "，不递补。", "",
+                        {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak})
         positions = load_positions()
         ace_codes = {str(p.get("ts_code", "")) for p in positions
                      if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, "ACE")}

@@ -1001,6 +1001,13 @@ class IntentBrokerExecutionService(BrokerExecutionService):
         if self._now() >= send_until:
             return self._deadline_rejection(request, intent_id, STATUS_PREPARED)
         if request.side.upper() == "BUY":
+            # 首挂、补仓、重试和恢复都必须经过这里。只在发新买单前检查，已提交委托照常对账。
+            from src.candidate_risk import candidate_reason
+            reason = candidate_reason(_infer_strategy_leg(request), request.ts_code,
+                                      request.signal_date, request.business_date)
+            if reason:
+                return self._reject_buy(request, intent_id, error_code="CANDIDATE_RISK",
+                                        reason=reason, detail=reason)
             rejected = self._reject_for_active_buy(request, spec, intent_id)
             if rejected is not None:
                 return rejected

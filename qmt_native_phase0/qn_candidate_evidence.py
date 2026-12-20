@@ -1,4 +1,4 @@
-"""外部公告检查的数据采集和分级。只能返回观察报告，不能写 C 凭据。"""
+"""外部候选证据与七类风险事实。保留提醒等级，不改写独立的 C 凭据。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -12,6 +12,9 @@ from qmt_native_phase0.qn_c_risk_evidence import (
 from qmt_native_phase0.qn_disclosures import (
     CASE_TITLE, LEVELS, VERIFIED, annual_update, available, classify, event, observations, resolve,
 )
+
+from qmt_native_phase0.qn_candidate_pdf import documents, read_pdf
+from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date
 
 from qmt_native_phase0.qn_candidate_finance import (
     MOVE_DATES, MOVE_SESSIONS, RECENT_DAYS, review_financials,
@@ -36,7 +39,13 @@ class ReviewSource(Source):
             title = re.sub(r"<[^>]*>|\s", "", data.get("notice_title") or "").replace("：", ":")
             _need(title and title.split(":", 1)[-1] == record["title"].split(":", 1)[-1], "正文标题不符")
             if data.get("eitime"):
-                _need(_index_time(data["eitime"]) <= observed, "正文时间待核")
+                try:
+                    published = _index_time(data["eitime"])
+                except (TypeError, ValueError):
+                    raise EvidenceError("正文时间待核") from None
+                _need(published <= observed, "正文时间待核")
+            if index == 1:
+                self._attachments = documents(data, record["art"])
             count = int(data.get("page_size_ch") or data.get("page_size") or 0)
             body = data.get("notice_content")
             _need(0 < count <= 8 and total in (None, count) and isinstance(body, str)
@@ -46,6 +55,41 @@ class ReviewSource(Source):
             if index == total:
                 return "".join(pages)
         raise EvidenceError("正文过长")
+
+    def evidence_text(self, row, observed, aliases, issues):
+        """正文不可用时回退同公告 PDF，有附加文档时逐件核验。"""
+        self._attachments = None
+        parts, files = [], []
+        try:
+            text = self.body(row, observed)
+            if text:
+                parts.append(text)
+        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+            if self.session is None:
+                raise
+            if str(exc) in ("正文编号不符", "正文标题不符", "正文时间待核", "附件来源或数量待核"):
+                issues.append("正文身份或时点待核 " + row["art"])
+                return "", []
+        if self.session is None:
+            return "。".join(parts), []
+        urls = self._attachments or documents({}, row["art"])
+        primary = "https://pdf.dfcfw.com/pdf/H2_" + row["art"] + "_1.pdf"
+        for url in urls:
+            # 完整正文等同主附件时避免重复下载。正文缺漏、提示另见附件或停牌日期不明时核原件。
+            if (url == primary and parts and len(parts[0]) > 120 and not re.search(
+                    "详见附件|见附表|详见附录|略去|以下无正文.{0,8}附件", parts[0])
+                    and not (re.search("停牌|现金选择权|配股|吸收合并", row["title"])
+                             and not halt_date(parts[0], observed.strftime("%Y%m%d")))):
+                continue
+            try:
+                content, entry = read_pdf(self, url, aliases)
+                files.append(entry)
+                parts.append(content)
+            except Exception:  # 拒绝附件及超时仅留编号，绝不把原件内容或第三方异常写入日志。
+                issues.append("公告附件待核 " + row["art"])
+        if not parts:
+            issues.append("公告正文待核 " + row["art"])
+        return "。".join(parts), files
 
     def aliases(self, code):
         if not code.endswith(".BJ"):
@@ -82,7 +126,7 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
     for row in rows:
         art, date, title = row["art"], row["date"], row["title"]
         annual = re.search(r"\d{4}年?年度报告(?:全文)?$", title)
-        if not (annual or annual_update(title) or classify(title) or art in table or any(observations(title))):
+        if not (annual or annual_update(title) or need_text(title, "") or classify(title) or art in table or any(observations(title))):
             continue
         try:
             at = available(row, observed)
@@ -101,7 +145,8 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
                 and (check["published"] >= _start(signal) or CASE_TITLE.search(check["title"]))):
             issues.append("已核公告未在索引找到 " + art)
     events = []
-    for (date, title), group in groups.items():
+    # 先处理当晚新披露，之后核历史，避免旧附件挤掉当天新增的风险。
+    for (date, title), group in sorted(groups.items(), reverse=True):
         row, at = min(group, key=lambda pair: (pair[0]["art"] not in VERIFIED and pair[0]["art"] not in table,
                                               pair[0]["art"]))
         art = row["art"]
@@ -113,13 +158,27 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
         if art in VERIFIED:
             _need(VERIFIED[art][:3] == (code, date, title), "已核案号与公告不符")
             reference = VERIFIED[art][-1]
-        if (not (verified or reference) and CASE_TITLE.search(title)
-                and classify(title)[0] in ("公司", "主体待核") and classify(title)[1] != "否认或问询"):
+        summary = classify(title)
+        attachments = []
+        if not (verified or reference) and need_text(title, summary[1] if summary else ""):
             try:
-                text = source.body(row, observed)
-            except (EvidenceError, ValueError, TypeError, KeyError):
+                if hasattr(source, "evidence_text"):
+                    text, attachments = source.evidence_text(row, observed, aliases or [code], issues)
+                else:
+                    text = source.body(row, observed)
+            except (EvidenceError, ValueError, TypeError, KeyError, AttributeError):
                 issues.append("公告正文待核 " + art)
         result = event(code, row, at, text, verified, reference)
+        if not result and (text or need_text(title, "")):
+            result = dict(art=art, title=title, date=date, available_at=at, actor="正文待核",
+                          kind="补充公告", case="", level=0, code=code, verified=False,
+                          source="https://pdf.dfcfw.com/pdf/H2_" + art + "_1.pdf", body_checked=bool(text))
+        if result:
+            result["facts"] = findings(result, text, buy)
+            if attachments:
+                result["attachments"] = attachments
+            if result["kind"] == "补充公告" and not result["facts"] and not attachments:
+                result = None
         update = annual_update(title)
         extra = list(observations(title))
         if update:
@@ -257,9 +316,10 @@ def summarize(code, signal, buy, observed, info, notices, events, issues):
             if item.get("context"):
                 label += "，" + item["context"]
             notices.append((item["active"], label))
+    red = exclusions(info, events)
     ordered = sorted(set(notices), key=lambda pair: (-pair[0], pair[1]))
     level = ordered[0][0] if ordered else 0
-    return dict(code=code, signal=signal, buy=buy, observed_at=observed.isoformat(), data=info,
+    return dict(code=code, signal=signal, buy=buy, red=red, observed_at=observed.isoformat(), data=info,
                 status="资料不足" if issues else "已核对", level=level,
                 grade=LEVELS[level] if level else "资料不足" if issues else "未发现所查线索",
                 reasons=[s for _, s in ordered], issues=sorted(set(issues)), events=events)

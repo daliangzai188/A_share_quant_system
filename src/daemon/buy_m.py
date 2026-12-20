@@ -115,6 +115,10 @@ def _m_signal_for_today(today_str: str) -> dict[str, Any] | None:
     if not gate["allowed"]:
         logger().error("%s", gate["reason"])
         return None
+    from src.candidate_risk import filter_m
+    signal, notes = filter_m(signal, today_str)
+    for note in notes:
+        logger().warning("M候选 %s", note)
     return signal
 
 
@@ -591,6 +595,8 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     part = float(lt.get("pov_participation", 0.10))
     signal = item.get("signal") or _m_signal_for_today(today_str)
     if item.get("stage") == "select":
+        from src.candidate_risk import filter_m
+        signal, _ = filter_m(signal, today_str)
         if signal is None:
             item["done"], item["done_reason"] = True, "无M信号"
             return

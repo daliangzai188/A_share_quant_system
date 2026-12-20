@@ -190,6 +190,13 @@ def _qn_read_close_ref_feed(name=QN_CLOSE_REF_VALUE):
         return ''
 
 
+def _qn_candidate_reader(live):
+    # 影子环境不读取实盘注册表。实盘读取失败时交给策略端按缺凭据处理。
+    if not live:
+        return lambda: None
+    return lambda: _qn_read_close_ref_feed('CandidateRisk') or ''
+
+
 def _qn_parse_close_ref_feed(text):
     """(JSON 文本, None) 或 (None, 原因)。"""
     parts = str(text).strip().split('|')
@@ -1157,6 +1164,8 @@ class QnHost(object):
         QN_NOTIFY_MODE[0] = 'live' if self.deploy.get('mode') == 'live' else 'shadow'
         if not QN_ENVIRON.get('BARK_URL'):
             QN_ENVIRON['BARK_URL'] = QN_NOTIFY_BASE
+        # 单值原子换批，仅读取本地凭据。无网络、无额外轮询，影子版不读取实盘信息。
+        qn_host_module.candidate_risk_feed = _qn_candidate_reader(self.deploy.get('mode') == 'live')
         QN_NATIVE_SERVICE.bind(self.C, self.g)
         QN_SQLITE_SKIP_TABLES.update(QN_PERSIST_SKIP_TABLES)
         engine_loader = QnLoader(self.codebase)

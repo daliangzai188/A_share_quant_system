@@ -1,6 +1,43 @@
 # 候选公告风险复核
 
-这项检查只生成证据、分级和通知。它没有买卖接口，不修改选股、排序、计划、资金分配、停手判定或现有 C 风控。收到高风险提示时，原有交易规则仍照常执行。资料不足或未检出线索都不能证明公司安全。
+## 新版候选准入
+
+在 A、C、M、L 原始候选生成后，同股一次取证，确认红色即从本批可开仓名单排除。保留原始候选文件、排序和证据，以便更正和审计。橙色、黄色只作提醒，不改变目标仓位。原有 C 公告核验、市场状态、持仓互斥、交易时段等条件仍分别生效。该检查不处置旧仓，不拦截卖出、撤单和已报委托的对账。
+
+| 红色类别 | 适用边界 |
+|---|---|
+| 上市公司本身被证监会立案且未核到同案结案 | 需有公司主体和证券监管机关依据。仅股东、个人、子公司涉案或性质不明留作提醒。 |
+| 已披露的公司财务造假或重大财报虚假记载 | 需确切认定或已核事实。疑问、否认、一般处罚及公告保证条款不足以排除。 |
+| 已公告实施或可能被实施 ST、*ST | 包括明确的风险警示公告和可见的名称状态，区分申请撤销与已解除。 |
+| 已公告可能终止上市或明确终止上市 | 区分股票和债券，排除单纯规则说明和否认。 |
+| 明确的股票停牌 | 识别在买入日或之后开始的已公告股票停牌，包括明确配股日程。停产、历史停牌、可能停牌不能单独判红。 |
+| 财报审计否定或无法表示意见 | 区分财报与内控意见，保留意见只作提示。 |
+| 重大持续经营风险或破产重整 | 确认重大不确定性、法院受理等情形时排除并提示专项复核。仅有申请或预重整需要进一步核对。 |
+
+原始第一名仍供取证。A 或 C 正式计划被挡后不另选一只。L 不递补。M 在原顺序中去掉红色，只有已核到的候选可参与递补，遇到暂未核实的顺位不能继续向后越位。已有未结承诺仍须正常核对。收盘名单初次形成、公告尚未返回时只展示待核状态，后续按最新凭据重算。晨间与正式开仓均须盘前轮，只有同信号日、同买入日、同股票、匹配策略且时点合格的凭据才有效。旧计划、POV 和重试在新买单交给券商前还会检查。
+
+资料缺口与风险颜色分开。局部附件、财报或补充证据缺失会列入报告，不能推出无风险。整票未取证、主公告索引失败、凭据丢失、批次不符或校验失败，该股暂不进入可执行计划。不能因重查失败、名单更正、隔夜重启把同批次已确认的红色自动放行。本批次保留已核红色，下一信号日按届时可见的同案结案、公告解除和最新审计重新核验。
+
+## 识别、传递与核验
+
+转发程序沿用原轮询。按公告索引核对时间、编号和标题。正文不全时查同公告 PDF，有额外附件时按同编号白名单核验。PDF 只接受固定 HTTPS 来源，禁止重定向，单件最多 6 MB、60 页、40 万字符，单次最多 4 件。解析使用独立限时子进程，检查证券代码。扫描件、主体不符或无法读取的附件保留待核提示。完整正文不写入报告。
+
+外部程序在 Windows 当前用户的既有 QmtNative 键下单独写 CandidateRisk。单个值包含版本、日期、时段、核验时间、各策略覆盖、红色原因和校验摘要。校验摘要用于发现写入或传输损坏。新版内置宿主按需读这一项，不导入 PDF 库，不发网络请求。不会改写行情核验、C 凭据、原始信号或交易开关。影子宿主不读实盘注册表，历史工具应显式传入当时可见的凭据。原冻结收益基准不覆盖这套新增过滤，不能直接用作过滤后的收益。
+
+| 文件与位置 | 本次修改及目的 |
+|---|---|
+| qmt_native_phase0/qn_candidate_rules.py | 新增 need_text、halt_date、findings、exclusions，从可见资料提取七类事实并处理时效。 |
+| qmt_native_phase0/qn_candidate_pdf.py、requirements.txt | 新增 documents、read_pdf、worker、extract 与外部依赖 pypdf。校验原件并限时解析。 |
+| qmt_native_phase0/qn_candidate_evidence.py | 在 ReviewSource.body 后增加 evidence_text，扩大 filings 的目标公告范围，summarize 增加独立 red 字段。 |
+| qmt_native_phase0/qn_candidate_gate.py、qn_candidate_review.py | 新增 receipt、publish，在 run、tick、notices、deliver 中替换单一只读提示，保留存档与去重。 |
+| qmt_native/inqmt/qn_host.py、src/candidate_risk.py | 在宿主启动处挂接 _qn_candidate_reader。新增 encode、decode、check、candidate_reason、filter_m，统一校验和顺位。 |
+| src/combined_live_engine.py、src/daemon/plans.py | 在 _mode1_open_decisions 选定原腿后过滤，_select_unique_buy_order_for_action 复核缓存，_l_plan_signal 先核首选再计算分仓。 |
+| src/daemon/buy_m.py、src/broker_execution_service.py | _m_signal_for_today、_m_pov_round 核原递补表及恢复状态，_execute_prepared 仅对新 BUY 增加发单前复核。 |
+| src/daemon/reports.py、plan_notice.py、qmt_native_phase0/qmt_notify_forwarder.py | report_next_day_candidates、_log_final_decision_summary、_log_decision_chain_summary、_render_open_plan_notice、push_open_plan_notification、_m_plan_line、l_plan_line、l_plan_message 区分原始候选和可执行计划，过滤后不沿用旧分仓。 |
+| tests/test_candidate_exclusions.py、tests/golden/expected/production_modules.txt | 新增七类正反例、附件、跨轮、模拟注册表、组合及模拟委托测试，登记 4 个新增模块。 |
+| research/certify_plan_jia_release.py、reports/current_portfolio_alignment/return_first_live_certification.json | 在 NOT_COVERED 说明旧历史基准边界，刷新认证代码摘要和清单。没有删除原有校验或调整基准。 |
+
+在独立副本执行 `python -m pytest -q tests/test_candidate_exclusions.py tests/test_candidate_review.py tests/test_candidate_finance.py tests/test_c_risk_execution.py`，随后走文末完整测试与生产链对照。核验红色无新买单、橙黄可保留、同股跨策略不绕过、缺凭据不直通、卖出可提交。只推送代码不会更换内置程序。下次换版需在外部转发程序使用的 Windows Python 3.11 隔离模式下确认 `py -3.11 -I -c "import pypdf"`，按 requirements.txt 准备依赖，重载转发程序并核对内置程序与盘前凭据。缺少解析库时会记录附件待核，不能声称已经核完附件。
 
 ## 检查对象与时段
 
@@ -33,7 +70,7 @@
 
 同一信号日按证券、策略、证据和资料缺口去重。风险变化时提示，单纯的资料缺口在盘前集中提示。通知给出候选、主要原因和可用的公告原文链接。发送成功才记回执，发送失败下次重试。资料不全时不发送风险解除通知。已有的 C 风控通知独立运行。
 
-## 改动与核验
+## 原有取证模块与全量验证
 
 | 文件 | 方法及用途 |
 |---|---|
@@ -44,7 +81,7 @@
 | `tests/test_candidate_review.py` | 新增离线测试，使用模拟时钟、临时路径和接口替身 |
 | `.gitignore`、生产模块清单、正式认证记录 | 忽略运行输出，登记新增依赖，刷新认证时间，不更改对照标准和认证门槛 |
 
-输出目录为 `reports/candidate_risk/<信号日>/`。每个时段按核验时间保存一份记录，`latest.json` 是最近一次完整写入的结果，`notified.json` 保存通知回执。可按 `stocks` 查看股票、`events` 查看公告编号、原文链接、核验时间、案号及关联结案，`issues` 和 `missing` 分列证据缺口与候选来源缺口。全文不进报告，取到的正文记录摘要。这个目录不会写入 C 的风控凭据或交易计划。
+输出目录为 `reports/candidate_risk/<信号日>/`。每个时段按核验时间保存一份记录，`latest.json` 是最近一次完整写入的结果，`notified.json` 保存通知回执。可按 `stocks` 查看股票、`events` 查看公告编号、原文链接、核验时间、案号及关联结案，`issues` 和 `missing` 分列证据缺口与候选来源缺口。全文不进报告，取到的正文记录摘要。这个目录不会写入 C 的风控凭据或交易计划。新版报告的 receipt 字段包含本批判定。
 
 在独立开发副本中执行下列命令。单元测试不连接券商，不发送手机通知。完整对照依赖项目已冻结的历史数据。
 
@@ -58,7 +95,7 @@ python research/certify_plan_jia_release.py
 
 分级只针对已经公开且能检索到的资料。标题规则、选择性正文核对及索引可能漏报或误报，无法预知尚未披露的造假和突发停牌。历史回放验证时序与解析能力，不能推断未来风险命中率或收益。
 
-## 已留存数据的离线复核
+## 原只读版本的历史核验记录
 
 在连续 10 个交易日的存档中，A、C、M、L 各 10 份状态均能解析，包含明确无候选的记录。北交所 920526.BJ 关联 831526.BJ 后，按 2023 年 12 月 1 日往前一年核对，最长连续停牌从只查新代码时的 0 个交易日补到 15 个交易日。清水源的同案公告在 2025 年 4 月 30 日北京时间 20:00 复核时仍有立案提示，22:00 复核时才匹配到已经公开的结案公告。
 
@@ -71,9 +108,9 @@ python research/certify_plan_jia_release.py
 
 样本按时期及后续连续下跌程度分层抽取，无法据此计算全市场的风险概率。这里仅验证标题和年审能提供多少线索，没有模拟完整的三轮取证和真实通知。对照组也可能确有其他风险，不能将所有关注项都解释成误报。
 
-## 六项只读预警的判定和复核
+## 原六项只读预警的判定和复核
 
-沿用原有三轮复核，只更新证据、分级和外部通知。所有分级均不阻断交易，不改动实盘策略、仓位、名单或已有的 C 风控。单独出现的提醒也不能用来断言公司将被 ST。
+下列六项是原观察层的依据。新版排除按本文开头的七类事实独立判断。单独出现的提醒也不能用来断言公司将被 ST。
 
 | 线索 | 判定方法 |
 |---|---|

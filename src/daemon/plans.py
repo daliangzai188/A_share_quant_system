@@ -267,6 +267,11 @@ def _l_plan_signal(today_str: str, *, path: Path | None = None, calendar_loader=
     if not isinstance(signal.get("l_allowed", False), bool):
         logger().error("L自身停手状态异常，今日L不开仓。")
         return None
+    from src.candidate_risk import candidate_reason
+    reason = candidate_reason("L", signal["ts_code"], previous, today_str)
+    if reason:
+        logger().warning("L首选 %s %s，不递补。", signal["ts_code"], reason)
+        return None
     return signal
 
 
@@ -858,6 +863,12 @@ def _select_unique_buy_order_for_action(
                 len(selected),
                 codes,
             )
+            return orders.iloc[0:0].copy()
+        from src.candidate_risk import candidate_reason
+        row = selected.iloc[0]
+        reason = candidate_reason(leg, row["ts_code"], row["signal_date"], today_str)
+        if reason:
+            logger().warning("%s：%s %s %s。", context, leg, row["ts_code"], reason)
             return orders.iloc[0:0].copy()
         return selected
     logger().error(

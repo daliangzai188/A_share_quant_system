@@ -1,4 +1,4 @@
-"""转发程序的只读候选风险提示。复用现有轮询，所有取证和通知均离开转发主线程。"""
+"""转发程序的候选风险核验、过滤凭据与提示。复用现有轮询，所有取证和通知均离开转发主线程。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -12,12 +12,13 @@ import time
 from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candidate, summarize
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
+from qmt_native_phase0.qn_candidate_gate import publish, receipt
 from src.c_risk import review_stage
 from src.portfolio_ace_m import AC_LEGS, ALL_LEGS, M_LEG
 
 M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
-FORMAT = 1
+FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
 NAMES = {"CLOSE": "收盘", "NIGHT": "夜间", "PREOPEN": "盘前"}
 LIMIT = 180
@@ -41,7 +42,7 @@ def window(stamp, dates):
     if not buy:
         return None
     stage = review_stage(signal, buy, stamp.strftime("%Y%m%d%H%M%S"))
-    # 08:40 后只读模块仍接受 09:10 截止前的新计划，不延长 C2 的核验窗口。
+    # 08:40 后候选核验仍接受 09:10 截止前的新计划，不延长 C2 的核验窗口。
     if not stage and today == buy and "0840" <= stamp.strftime("%H%M") < "0912":
         stage = "PREOPEN"
     return (signal, buy, stage) if stage else None
@@ -162,14 +163,14 @@ def notices(report):
     """同一信号日按股票和有效事实去重。正常无变化不推送，原有风险和核验缺口分别保留。"""
     items = {}
     for code, data in report["stocks"].items():
-        if not data["level"] and not data["issues"]:
+        if not data.get("red") and not data["level"] and not data["issues"]:
             continue
         active = [e for e in data["events"] if e["active"]]
         ids = sorted({e["art"] for e in active})
         # 未取得的资料首次在盘前集中提示。已发现的风险随查随报。
-        if data["level"] or report["stage"] == "PREOPEN":
+        if data.get("red") or data["level"] or report["stage"] == "PREOPEN":
             items[code] = dict(legs=data["legs"], grade=data["grade"], reasons=data["reasons"],
-                               pending=data["issues"], evidence=ids)
+                               pending=data["issues"], evidence=ids, red=data.get("red", []))
     if report["missing"] and report["stage"] == "PREOPEN":
         items["missing"] = report["missing"]
     return items
@@ -202,17 +203,25 @@ def deliver(folder, report, push):
         else:
             value = items[key]
             data = report["stocks"][key]
-            head = "候选风险 · " + data["grade"]
+            head = "候选风险 · " + ("红色排除" if value["red"] else
+                                  "橙色预警" if data["level"] >= 2 else "黄色预警" if data["level"] else "资料待核")
             lines = ["、".join(data["legs"]) + " " + data["name"] + " " + key]
-            lines += value["reasons"][:3] + value["pending"][:1]
+            lines += value["red"] + value["reasons"][:3] + value["pending"][:1]
             if len(value["reasons"]) > 3:
                 lines.append("另有%d项线索，详见候选复核记录" % (len(value["reasons"]) - 3))
-            top = max(data["events"], key=lambda e: (e["active"], e["available_at"].replace("-", "")), default=None)
-            if top and top["active"]:
+            sources = [e for e in data["events"] if e.get("red")] if value["red"] else data["events"]
+            top = max(sources, key=lambda e: (e["active"], e["available_at"].replace("-", "")), default=None)
+            if top and (top["active"] or top.get("red")):
                 seen = top["available_at"].replace("T", " ")[:16]
                 lines.extend(["公开 " + seen + " " + top["title"][:48], top["source"]])
             body = "\n".join(lines)
-        if not push(head + "｜" + label, body + "\n只读提示，未改变交易计划。", True):
+        receipt_data = report.get("receipt", {})
+        tail = "仅作风险提醒，未改变交易计划。"
+        if key in receipt_data.get("red", {}):
+            tail = "新版规则排除该股本轮新开仓，已有持仓按原计划处理。"
+        elif key in report["stocks"] and receipt_data and not receipt_data["covered"].get(key):
+            tail = "尚无有效核验凭据，等待补核。"
+        if not push(head + "｜" + label, body + "\n" + tail, True):
             return False
         if key in items:
             previous[key] = items[key]
@@ -257,14 +266,14 @@ def collect(root, names, signal, buy, stage, prior, clock):
     return stocks
 
 
-def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=collect):
+def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=collect, writer=None):
     signal, buy, stage = period
     folder = root / "reports/candidate_risk" / signal
     path = folder / "latest.json"
     old = load(path)
     stamp = clock()
     picks, missing = read(root, base, signal, buy, stamp, cache)
-    if old.get("buy") != buy or old.get("signal") != signal:
+    if old.get("buy") != buy or old.get("signal") != signal or (writer and old.get("readonly")):
         old = {}
     same = old.get("stage") == stage and old.get("picks") == picks and old.get("missing") == missing
     attempts = old.get("attempt", 1) if same else 0
@@ -272,6 +281,9 @@ def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=c
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
         if stamp.timestamp() - cache.get("retry", 0) >= 60:
             cache["retry"] = stamp.timestamp()
+            if writer and cache.get("sent") != old["checked"]:
+                writer(old["receipt"])
+                cache["sent"] = old["checked"]
             deliver(folder, old, push)
         return
     stocks = gather(root, picks, signal, buy, stage, old, clock)
@@ -279,9 +291,13 @@ def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=c
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。
     report = dict(format=FORMAT, signal=signal, buy=buy, stage=stage, checked=end.timestamp(),
-                  checked_at=end.isoformat(), attempt=attempts + 1, readonly=True, stocks=stocks, missing=missing, picks=picks)
+                  checked_at=end.isoformat(), attempt=attempts + 1, readonly=writer is None, stocks=stocks, missing=missing, picks=picks)
+    report["receipt"] = receipt(report, old)
     save(folder / (stage + "_" + end.strftime("%Y%m%d%H%M%S%f") + ".json"), report)
     save(path, report)
+    if writer:
+        writer(report["receipt"])
+        cache["sent"] = report["checked"]
     cache["retry"] = end.timestamp()
     deliver(folder, report, push)
 
@@ -297,9 +313,9 @@ def tick(root, base, runner, dates, push, log, clock=now, thread=threading.Threa
 
     def task():
         try:
-            run(root, base, period, dates, runner.setdefault("risk_cache", {}), push, clock)
+            run(root, base, period, dates, runner.setdefault("risk_cache", {}), push, clock, writer=publish)
         except Exception as exc:
-            log("候选风险只读核验异常 " + type(exc).__name__)
+            log("候选风险核验或凭据写入异常 " + type(exc).__name__)
 
     worker = thread(target=task, name="candidate-review", daemon=True)
     runner["risk_worker"] = worker
