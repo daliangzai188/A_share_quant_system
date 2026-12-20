@@ -163,14 +163,16 @@ def test_report_never_clears_other_cases():
     assert r["level"] == 2 and "公司立案" in r["reasons"][0]
 
 
-def test_updated_annual_reason_delivered_once(tmp_path):
+def test_updated_annual_reason_retained_for_audit_only(tmp_path):
     api = client(annual_pair(), audit=ev.AUDIT_OK)
-    push = Mock(return_value=True)
     for stamp, stage in [(SIGNAL+"1800", "CLOSE"), (SIGNAL+"2200", "NIGHT"), (BUY+"0832", "PREOPEN")]:
         stock = dict(check(api, stamp), legs=["L"], name="示例")
-        review.deliver(tmp_path, dict(stocks={CODE: stock}, stage=stage, buy=BUY, missing=[]), push)
-    assert push.call_count == 2
-    assert "对应年报" in push.call_args.args[1] and annual_pair()[1]["art"] in push.call_args.args[1]
+        review.save(tmp_path / (stage + ".json"), dict(format=review.FORMAT, stocks={CODE: stock}))
+    stock = review.load(tmp_path / "PREOPEN.json")["stocks"][CODE]
+    assert not stock["red"]
+    assert any("对应年报" in e.get("history_reason", "") and e.get("closed_by") == annual_pair()[1]["art"]
+               for e in stock["events"])
+    assert not (tmp_path / "notified.json").exists()
 
 
 @pytest.mark.parametrize("title", ["关于延期回复2025年年报问询函", "2025年半年度报告延期披露",

@@ -122,3 +122,23 @@ def filter_m(signal, buy, preview=False):
     if not kept:
         return None, notes
     return dict(signal, candidates=kept, ts_code=kept[0]["ts_code"], name=kept[0].get("name", "")), notes
+
+
+def confirmed_exclusion(leg, code, signal, buy, expected):
+    """供计划推送复核。候选阶段的预判不能代替当日终核，不改交易侧的保守阻断。"""
+    try:
+        raw = _read()
+        if raw is None:
+            return ""
+        data = decode(raw)
+        stamp = _stamp()
+        if stamp[:8] == buy and data["stage"] == "PREOPEN":
+            reason = check(data, leg, code, signal, buy, stamp)
+            if expected == reason and reason.startswith(RED + "，"):
+                article = (data.get("articles") or {}).get(code)
+                link = (" https://pdf.dfcfw.com/pdf/H2_" + article + "_1.pdf"
+                        if isinstance(article, str) and re.fullmatch(r"AN[0-9]{8,32}", article) else "")
+                return reason + link
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
+        pass  # 无法确认时不发风险结论，交易端仍按原有凭据检查。
+    return ""

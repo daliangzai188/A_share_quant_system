@@ -213,7 +213,6 @@ class ObservationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.folder = self.root / "reports/candidate_risk" / S
-        self.push = Mock(return_value=True)
         self.rows = {STOCK: dict(name="清水源", legs=["A", "M"])}
         self.cache = {}
         self.read = Mock(return_value=(self.rows, []))
@@ -227,7 +226,7 @@ class ObservationTests(unittest.TestCase):
 
     def invoke(self, value="202511061800", read=None, clock_fn=None):
         timer = clock_fn or (lambda: clock(value))
-        review.run(self.root, self.root, review.window(clock(value), [S, B]), [S, B], self.cache, self.push,
+        review.run(self.root, self.root, review.window(clock(value), [S, B]), [S, B], self.cache,
                    timer, read or self.read, self.gather)
 
     def test_stages_weekend_and_late_replacement(self):
@@ -281,10 +280,10 @@ class ObservationTests(unittest.TestCase):
         self.invoke()
         self.invoke("202511062109")
         self.invoke(B + "0832")
-        self.assertEqual(self.push.call_count, 1)
+        self.assertFalse((self.folder / "notified.json").exists())
         self.assertEqual(self.gather.call_count, 3)
         self.assertEqual(len(list(self.folder.glob("*_*.json"))), 3)
-        self.assertIn("未改变交易计划", self.push.call_args.args[1])
+        self.assertIn("重点事项", review.load(self.folder / "latest.json")["stocks"][STOCK]["reasons"])
         self.assertTrue(review.load(self.folder / "latest.json")["readonly"])
         for f in self.root.rglob("*"):
             if f.is_file():
@@ -294,44 +293,42 @@ class ObservationTests(unittest.TestCase):
         self.invoke(read=Mock(side_effect=[(self.rows, []), ({}, ["L"])]))
         self.invoke(clock_fn=Mock(side_effect=[clock(), clock(), clock("202511062101")]))
         self.assertFalse(self.folder.exists())
-        self.push.assert_not_called()
+        self.assertFalse((self.folder / "notified.json").exists())
 
     def test_replaced_l_and_changed_facts(self):
         self.invoke()
         self.level = 3
         self.invoke("202511062100")
-        self.assertEqual(self.push.call_count, 2)
+        self.assertEqual(review.load(self.folder / "latest.json")["stocks"][STOCK]["level"], 3)
         self.read.return_value = ({CODE: dict(name="凯华材料", legs=["L"])}, [])
         self.invoke("202511062103")
-        self.assertEqual(self.push.call_count, 4)
-        self.assertEqual(list(review.load(self.folder / "notified.json")["items"]), [CODE])
-
-    def test_push_retry_without_refetch_and_no_false_recovery(self):
-        self.push.side_effect = [False, True, True]
-        self.invoke()
+        self.assertEqual(list(review.load(self.folder / "latest.json")["stocks"]), [CODE])
         self.assertFalse((self.folder / "notified.json").exists())
+
+    def test_missing_roster_is_local_and_does_not_announce_recovery(self):
+        self.invoke()
         self.invoke("202511061801")
-        self.assertEqual(self.push.call_count, 2)
         self.assertEqual(self.gather.call_count, 1)
         self.read.return_value = ({}, ["A", "M"])
         self.invoke("202511061803")
-        self.assertEqual(self.push.call_count, 2)
         self.invoke(B + "0832")
-        self.assertIn("未核实", self.push.call_args.args[1])
-        self.assertIn(STOCK, review.load(self.folder / "notified.json")["items"])
+        report = review.load(self.folder / "latest.json")
+        self.assertEqual(report["missing"], ["A", "M"])
+        self.assertEqual(report["receipt"]["covered"], {})
+        self.assertFalse((self.folder / "notified.json").exists())
 
-    def test_failed_source_retry_and_clear_once(self):
+    def test_failed_source_retry_is_archived_not_pushed(self):
         self.bad, self.level = True, 0
         self.invoke()
         self.invoke("202511061802")
-        self.push.assert_not_called()
         self.assertEqual(self.gather.call_count, 1)
         self.invoke(B + "0832")
-        self.assertEqual(self.push.call_count, 1)
+        self.assertEqual(review.load(self.folder / "latest.json")["stocks"][STOCK]["issues"], ["待重查"])
         self.bad = False
         self.invoke(B + "0834")
         self.invoke(B + "0836")
-        self.assertEqual(self.push.call_count, 2)
+        self.assertFalse((self.folder / "notified.json").exists())
+        self.assertEqual(review.load(self.folder / "latest.json")["stocks"][STOCK]["issues"], [])
         self.assertEqual(self.gather.call_count, 3)
 
     def test_limit_retries_without_delaying_corrections(self):
@@ -350,7 +347,7 @@ class ObservationTests(unittest.TestCase):
         fake = Mock()
         fake.return_value.is_alive.return_value = True
         for _ in range(2):
-            review.tick(self.root, self.root, runner, [S, B], self.push, log, clock, fake)
+            review.tick(self.root, self.root, runner, [S, B], log, clock, fake)
         fake.assert_called_once()
         self.assertTrue(fake.call_args.kwargs["daemon"])
         with patch.object(review, "run", side_effect=ValueError("sensitive")):
@@ -369,13 +366,8 @@ class ObservationTests(unittest.TestCase):
             dates.assert_not_called()
             forwarder.review_candidates("live", runner)
             forwarder.review_candidates("live", runner)
-            tick.assert_called_once_with(forwarder.ROOT, forwarder.BASE, runner, [S, B],
-                                         forwarder.candidate_push, forwarder.log)
-        with patch.object(forwarder, "send", return_value=True) as send, \
-                patch.object(forwarder, "bark_base", return_value="https://example.invalid"):
-            self.assertTrue(forwarder.candidate_push("风险", "https://example.invalid/a.pdf", True))
-            self.assertEqual(send.call_args.args[1].count("/"), 2)
-            self.assertIn("%2F", send.call_args.args[1])
+            tick.assert_called_once_with(forwarder.ROOT, forwarder.BASE, runner, [S, B], forwarder.log)
+            self.assertFalse(hasattr(forwarder, "candidate_push"))
 
     def test_public_warning_survives_missing_token(self):
         rec = article("关于公司股票将被实施退市风险警示的公告")

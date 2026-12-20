@@ -1,4 +1,4 @@
-"""转发程序的候选风险核验、过滤凭据与提示。复用现有轮询，所有取证和通知均离开转发主线程。"""
+"""转发程序只负责核验、归档和凭据。只有正式开仓计划知道风险是否实际改变了开仓。"""
 from __future__ import annotations
 
 import datetime as dt
@@ -20,7 +20,7 @@ M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-NAMES = {"CLOSE": "收盘", "NIGHT": "夜间", "PREOPEN": "盘前"}
+REVIEW_RULES = 2
 LIMIT = 180
 MAX_TRIES = 3
 CODE = re.compile(r"\d{6}\.(?:SH|SZ|BJ)")
@@ -159,78 +159,6 @@ def load(path):
     return {}
 
 
-def notices(report):
-    """同一信号日按股票和有效事实去重。正常无变化不推送，原有风险和核验缺口分别保留。"""
-    items = {}
-    for code, data in report["stocks"].items():
-        if not data.get("red") and not data["level"] and not data["issues"]:
-            continue
-        active = [e for e in data["events"] if e["active"]]
-        ids = sorted({e["art"] for e in active})
-        # 未取得的资料首次在盘前集中提示。已发现的风险随查随报。
-        if data.get("red") or data["level"] or report["stage"] == "PREOPEN":
-            items[code] = dict(legs=data["legs"], grade=data["grade"], reasons=data["reasons"],
-                               pending=data["issues"], evidence=ids, red=data.get("red", []))
-    if report["missing"] and report["stage"] == "PREOPEN":
-        items["missing"] = report["missing"]
-    return items
-
-
-def deliver(folder, report, push):
-    receipt = folder / "notified.json"
-    previous = load(receipt).get("items", {})
-    items = notices(report)
-    label = "%s · %s" % (report["buy"][4:6] + "-" + report["buy"][6:], NAMES[report["stage"]])
-    for key in sorted(set(items) | set(previous)):
-        if previous.get(key) == items.get(key):
-            continue
-        if key == "missing":
-            head = "候选资料待核" if key in items else "候选资料已补齐"
-            body = "、".join(items.get(key, previous.get(key, []))) + " 候选来源" + (
-                "未核实，不能判定为无候选。" if key in items else "已收到。")
-        elif key not in items:
-            if report["missing"] or any(r["issues"] for r in report["stocks"].values()):
-                continue
-            head = "候选复核更新"
-            body = key + (" 已不在本轮候选中。" if key not in report["stocks"] else " 本轮未再检出先前提示的线索。")
-            if key in report["stocks"]:
-                updates = [e for e in report["stocks"][key]["events"]
-                           if e.get("closed_by") and e["art"] in previous[key].get("evidence", [])]
-                if updates:
-                    item = updates[-1]
-                    body = key + " " + item["kind"] + "已转历史记录，" + item.get("history_reason", "已匹配同案结案文书")
-                    body += "\nhttps://pdf.dfcfw.com/pdf/H2_" + item["closed_by"] + "_1.pdf"
-        else:
-            value = items[key]
-            data = report["stocks"][key]
-            head = "候选风险 · " + ("红色排除" if value["red"] else
-                                  "橙色预警" if data["level"] >= 2 else "黄色预警" if data["level"] else "资料待核")
-            lines = ["、".join(data["legs"]) + " " + data["name"] + " " + key]
-            lines += value["red"] + value["reasons"][:3] + value["pending"][:1]
-            if len(value["reasons"]) > 3:
-                lines.append("另有%d项线索，详见候选复核记录" % (len(value["reasons"]) - 3))
-            sources = [e for e in data["events"] if e.get("red")] if value["red"] else data["events"]
-            top = max(sources, key=lambda e: (e["active"], e["available_at"].replace("-", "")), default=None)
-            if top and (top["active"] or top.get("red")):
-                seen = top["available_at"].replace("T", " ")[:16]
-                lines.extend(["公开 " + seen + " " + top["title"][:48], top["source"]])
-            body = "\n".join(lines)
-        receipt_data = report.get("receipt", {})
-        tail = "仅作风险提醒，未改变交易计划。"
-        if key in receipt_data.get("red", {}):
-            tail = "新版规则排除该股本轮新开仓，已有持仓按原计划处理。"
-        elif key in report["stocks"] and receipt_data and not receipt_data["covered"].get(key):
-            tail = "尚无有效核验凭据，等待补核。"
-        if not push(head + "｜" + label, body + "\n" + tail, True):
-            return False
-        if key in items:
-            previous[key] = items[key]
-        else:
-            previous.pop(key, None)
-        save(receipt, dict(format=FORMAT, items=previous))
-    return True
-
-
 def collect(root, names, signal, buy, stage, prior, clock):
     """同股只查一次。失败重试时先处理上轮未覆盖的标的，不重复抓取已完成的股票。"""
     import requests
@@ -266,7 +194,7 @@ def collect(root, names, signal, buy, stage, prior, clock):
     return stocks
 
 
-def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=collect, writer=None):
+def run(root, base, period, dates, cache, clock=now, read=roster, gather=collect, writer=None):
     signal, buy, stage = period
     folder = root / "reports/candidate_risk" / signal
     path = folder / "latest.json"
@@ -275,7 +203,8 @@ def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=c
     picks, missing = read(root, base, signal, buy, stamp, cache)
     if old.get("buy") != buy or old.get("signal") != signal or (writer and old.get("readonly")):
         old = {}
-    same = old.get("stage") == stage and old.get("picks") == picks and old.get("missing") == missing
+    same = (old.get("rules") == REVIEW_RULES and old.get("stage") == stage
+            and old.get("picks") == picks and old.get("missing") == missing)
     attempts = old.get("attempt", 1) if same else 0
     if same and (attempts >= MAX_TRIES or not any(v["issues"] for v in old["stocks"].values())
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
@@ -284,13 +213,12 @@ def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=c
             if writer and cache.get("sent") != old["checked"]:
                 writer(old["receipt"])
                 cache["sent"] = old["checked"]
-            deliver(folder, old, push)
         return
     stocks = gather(root, picks, signal, buy, stage, old, clock)
     end = clock()
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。
-    report = dict(format=FORMAT, signal=signal, buy=buy, stage=stage, checked=end.timestamp(),
+    report = dict(format=FORMAT, rules=REVIEW_RULES, signal=signal, buy=buy, stage=stage, checked=end.timestamp(),
                   checked_at=end.isoformat(), attempt=attempts + 1, readonly=writer is None, stocks=stocks, missing=missing, picks=picks)
     report["receipt"] = receipt(report, old)
     save(folder / (stage + "_" + end.strftime("%Y%m%d%H%M%S%f") + ".json"), report)
@@ -299,10 +227,9 @@ def run(root, base, period, dates, cache, push, clock=now, read=roster, gather=c
         writer(report["receipt"])
         cache["sent"] = report["checked"]
     cache["retry"] = end.timestamp()
-    deliver(folder, report, push)
 
 
-def tick(root, base, runner, dates, push, log, clock=now, thread=threading.Thread):
+def tick(root, base, runner, dates, log, clock=now, thread=threading.Thread):
     """沿用原有轮询，无常驻线程。单轮网络和通知失败不会卡住转发主循环。"""
     previous = runner.get("risk_worker")
     if previous is not None and previous.is_alive():
@@ -313,7 +240,7 @@ def tick(root, base, runner, dates, push, log, clock=now, thread=threading.Threa
 
     def task():
         try:
-            run(root, base, period, dates, runner.setdefault("risk_cache", {}), push, clock, writer=publish)
+            run(root, base, period, dates, runner.setdefault("risk_cache", {}), clock, writer=publish)
         except Exception as exc:
             log("候选风险核验或凭据写入异常 " + type(exc).__name__)
 

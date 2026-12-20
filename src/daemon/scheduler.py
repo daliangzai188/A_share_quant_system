@@ -83,6 +83,7 @@ from src.daemon.close import (
 from src.daemon.takeprofit import _intraday_takeprofit_monitor
 from src.daemon.reports import (
     _decision_chain_broadcast_loop,
+    _late_exclusion_notice,
     _notify_missed_open_window_if_needed,
     _retry_morning_plan_notification_if_needed,
     job_open_plan_fill_check,
@@ -654,6 +655,7 @@ class _PremarketTradeJobs:
             job_morning()
             for family, job in (("ACE", job_premarket_buy), (L_LEG, job_l_premarket_buy), (M_LEG, job_m_premarket_buy)):
                 self._dispatch(f"auction-{family}", job, auction_family=family)
+            _late_exclusion_notice()  # 三族预挂均已调度，再核对 09:00 后修订的排除结论。
 
         self._launch("premarket-auction", run)
 
@@ -703,6 +705,7 @@ def run_job(scheduled_time: datetime.time, *, premarket: _PremarketTradeJobs | N
             job_premarket_buy()
             job_l_premarket_buy()   # 2026-11-26 ACE+M+L：同日顺序 ACE→L→M（只在新框架下执行，现行框架直接返回）
             job_m_premarket_buy()   # 2026-11-12 ACE+M：M在ACE预挂之后预挂
+            _late_exclusion_notice()
         else:
             logger().info("非交易日，跳过盘前复核与买入")
     elif scheduled_time == SCHED_PREMARKET_SELL:   # 09:23

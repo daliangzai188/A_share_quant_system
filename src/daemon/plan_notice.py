@@ -21,6 +21,20 @@ from src.daemon.plans import (
 from src.daemon.buy_l import L_POV_END_TIME
 
 
+def record_exclusion(plan, leg, candidate, reason):
+    """只接受原可执行首选。收盘、看板、备选、未核验和其他原因已阻断的票不生成风险推送。"""
+    from src.candidate_risk import RED, confirmed_exclusion
+
+    affected = plan.get("_excluded")
+    code = str(candidate.get("ts_code") or "")
+    if (affected is None or not reason.startswith(RED + "，") or plan.get("execution_block_reason")
+            or plan.get("execution_expired") or not code):
+        return
+    detail = confirmed_exclusion(leg, code, plan.get("signal_date"), plan.get("action_date"), reason)
+    if detail:
+        affected.setdefault(code, (reason, f"⛔ {leg} {_format_candidate_stock(candidate)} 本次不开仓｜{detail}"))
+
+
 def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) -> tuple[str, str, dict]:
     """ACE+M+L新框架的L计划摘要（推送用）；返回(文字, 首选名称, 给M摘要用的新框架参数)。现行框架返回空。"""
     try:
@@ -32,13 +46,11 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
 
         signal = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date))
         streak = loss_streak_multiplier_for(str(action_date), config)
+        reason = ""
         if signal and signal.get("ts_code"):
             from src.candidate_risk import candidate_reason
             reason = candidate_reason("L", signal["ts_code"], signal.get("signal_date"), action_date,
                                       preview=occasion == "收盘")
-            if reason:
-                return ("L：" + signal["ts_code"] + " " + reason + "，不递补。", "",
-                        {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak})
         positions = load_positions()
         ace_codes = {str(p.get("ts_code", "")) for p in positions
                      if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, "ACE")}
@@ -53,7 +65,7 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
             return ("L：首选与C公告风险标的同票，不开L、不递补。", "",
                     {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak})
         cl_preference = ""
-        if (buy.get("strategy") == "C" and signal and not window_closed and not plan.get("execution_expired")
+        if (not reason and buy.get("strategy") == "C" and signal and not window_closed and not plan.get("execution_expired")
                 and not st_open_forbidden(buy.get("ts_code", ""), buy.get("name"))
                 and not (plan.get("live_sizing") or {}).get("blocked_by_existing_position")
                 and (config.get("strategy_l") or {}).get("enabled", True)
@@ -72,6 +84,11 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
             has_l_position=has_open_local_position(L_LEG), streak_mult=streak, ace_codes=ace_codes,
             l_version=L_VERSION, plan=plan, positions=positions, config=config, al_eligible=eligible,
             window_closed=window_closed, cl_preference=cl_preference)
+        if reason:
+            if first:
+                record_exclusion(plan, "L", signal, reason)
+                text = "L：首选未通过开仓核验，不开仓、不递补。"
+            return text, "", {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak}
         return text, first, {"framework": FRAMEWORK_ACE_M_L, "l_reserve_pct": reserve, "streak_mult": streak,
                              "al_joint": joint, "cl_preference": cl_preference,
                              "l_self_allowed": (signal or {}).get("l_allowed") is True,
@@ -209,7 +226,7 @@ def _close_recovery_message(action: str, signal_date: str, data_summary: str,
 
 def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str, body: str,
                              sections: dict[str, str], notify, *, force: bool = False,
-                             recovery: tuple[str, str, str] | None = None) -> bool:
+                             recovery: tuple[str, str, str] | None = None, exclusions_only: bool = False) -> bool:
     """只在推送渠道接受后落标，兼容仅有 last_pushed 的旧记录。"""
     key = f"{action}-{occasion}"
     with _PLAN_NOTICE_LOCK:
@@ -227,11 +244,27 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
                 return True
             title, body, level = _close_recovery_message(action, signal_date, summary, sections, previous)
             event = "system_error"
-        elif state.get("last_pushed") == key and not force:
+        elif state.get("last_pushed") == key and not (force or exclusions_only):
+            return True
+        # 不把证据附件、资料缺口、复核时刻、持仓估值作为风险去重键。
+        sent = state.get("excluded", {}) if state.get("excluded_day") == action else {}
+        fresh = {}
+        for key_code, line in sections.items():
+            if not key_code.startswith("排除正文/"):
+                continue
+            code = key_code.split("/", 1)[1]
+            reason = sections["排除原因/" + code]
+            if sent.get(code) == reason:
+                body = "\n".join(item for item in body.splitlines() if item != line)
+            else:
+                fresh[code] = reason
+        if exclusions_only and not fresh:
             return True
         if not notify(event, title, body, level=level):
             logger().error("[开仓计划推送] %s通知未获渠道确认，保留重试资格：%s", occasion, title)
             return False
+        if fresh:
+            state.update(excluded_day=action, excluded={**sent, **fresh})
         state["last_pushed"] = key
         if occasion == "收盘":
             state["close_plan"] = {"action_date": action, "sent_at": now_beijing().strftime("%H:%M"),

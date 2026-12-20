@@ -157,6 +157,49 @@ def classify(title, body="", fact=""):
     return None
 
 
+# 逐份核实的共同立案与公司结案文书。必须同时命中两个公告指纹、可见时点和发行人。
+# 2024-074 第1、2页对照 2024-070，证监立案字0272024004、0272024005。
+# https://static.cninfo.com.cn/finalpage/2024-12-27/1222165275.PDF
+# 2021-063 对照 2018-081，沪调查通字2018-2-026、027。结案只针对公司。
+# https://pdf.dfcfw.com/pdf/H2_AN202107091502761216_1.pdf
+CHECKED_CLOSURES = {
+    ("300518.SZ", "AN202412201641379289", "20241220", "新迅达:关于公司及实际控制人收到中国证券监督管理委员会《立案告知书》的公告"):
+        ("300518.SZ", "AN202412271641452538", "20241227", "新迅达:关于公司及实际控制人收到《行政处罚决定书》的公告"),
+    ("300004.SZ", "AN201806281160161743", "20180628", "南风股份:关于公司及杨子善收到中国证监会立案调查通知的公告"):
+        ("300004.SZ", "AN202107091502761216", "20210709", "南风股份:关于公司收到中国证监会结案通知书的公告"),
+}
+OLD_CASE = re.compile(r"([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤青藏川宁琼深]调查通字[0-9]{4}-[0-9]+-[0-9]+)号")
+
+
+def _identity(row):
+    return tuple(row[k] for k in ("code", "art", "date", "title"))
+
+
+def _case_proof(title, body, actor, kind):
+    """正文独立核对。多号联案必须整组相同，且受决定约束的人明确包括上市公司。"""
+    t = title.split(":", 1)[-1]
+    ids = sorted(set(CASE.findall(body)) | set(OLD_CASE.findall(body)))
+    if not ids or subject(t) != "公司" or re.search("另案|子公司|仅对股东|其他案件|分案", body):
+        return [], False
+    joint = bool(re.search(r"公司(?:及|与|和).{0,18}收到", t))
+    if len(ids) > 1 and not joint and kind != "结案":
+        return [], False
+    if kind == "立案" or (joint and "立案" in t and "处罚" not in t):
+        return ids, False
+    if re.search("尚未结案|未终止调查|尚未.{0,12}终结|未收到.{0,12}结案|拟结案|拟终结|尚无结论", body):
+        return [], False
+    if kind == "结案" and actor == "公司" and not joint:
+        return ids, bool(re.search("公司.{0,40}收到.{0,65}结案通知书", body) and
+                         re.search("对.{1,20}不予行政处罚[,，]本案结案", body))
+    if (not re.search("行政处罚决定书", t) or re.search("事先|预告|进展|拟处罚|撤销|更正|复议|诉讼", t)
+            or not re.search("中国证券监督管理委员会|证监会|证监局", body)
+            or not re.search("本案(?:现)?已调查[、,，]?(?:办理|审理)终结", body)
+            or not re.search("公司.{0,45}收到.{0,80}行政处罚决定书", body)
+            or not re.search("对(?:本公司|上市公司|公司|[^。;；]{2,20}股份有限公司)(?:给予|责令|处以|予以|警告|作出|,|，)", body)):
+        return [], False
+    return ids, True
+
+
 def event(code, rec, at, body="", fact="", reference=""):
     title, art = rec["title"], rec["art"]
     clean = re.sub(r"\s+", "", unicodedata.normalize("NFKC", body))
@@ -178,22 +221,36 @@ def event(code, rec, at, body="", fact="", reference=""):
             kind, level = "结案进展待核", 2
         elif not case:
             level = 1
+    group, conclusive = _case_proof(title, clean, actor, kind) if CASE_TITLE.search(title) else ([], False)
+    # 联合公告正文中出现另一名当事人并不推翻明确写出的对公司立案决定。
+    if (kind == "主体或事由待核" and group and ISSUER.search(title)
+            and re.search(r"(?:中国证监会|中国证券监督管理委员会)决定对(?:本公司|上市公司|公司)"
+                          r"(?:(?:及|和|与).{1,28})?立案[。，,；;]", clean)):
+        actor, kind = "公司", "立案"
     return dict(art=art, title=title, date=rec["date"], available_at=at, actor=actor, kind=kind,
+                investigation_ids=group, final_decision=conclusive,
                 case=case, level=level, source="https://pdf.dfcfw.com/pdf/H2_" + art + "_1.pdf",
                 verified=bool(fact or reference), body_checked=bool(body), code=code)
 
 
 def resolve(events):
-    """只有同公司同一证监立案号的明确结案才能结束该案。其他决定、整改、复牌都不能冲销它。"""
+    """公司同案终结只消除本次立案，处罚本身的财报风险等事实继续独立核验。"""
     rows = sorted(events, key=lambda v: (v["available_at"].replace("-", ""), v["art"]))
     for row in rows:
         row["active"] = row["level"]
-        if row["kind"] != "立案" or not row["case"]:
+        known = CHECKED_CLOSURES.get(_identity(row))
+        if row["kind"] != "立案" and not (row["kind"] == "主体或事由待核" and "立案" in row["title"]):
             continue
         for later in rows:
-            if (later["kind"] == "结案" and later["actor"] == "公司"
-                    and later["level"] == 0 and later["code"] == row["code"] and later["case"] == row["case"]
-                    and later["available_at"].replace("-", "")[:8] > row["available_at"].replace("-", "")[:8]):
+            if (later["code"] != row["code"] or later["art"] == row["art"]
+                    or later["available_at"].replace("-", "")[:8] <= row["available_at"].replace("-", "")[:8]):
+                continue
+            matched = (row["case"] and later["kind"] == "结案" and later["actor"] == "公司"
+                       and later["level"] == 0 and later["case"] == row["case"])
+            explicit = (row.get("investigation_ids") and later.get("final_decision")
+                        and row["investigation_ids"] == later.get("investigation_ids"))
+            if (matched or explicit or (known and known == _identity(later)
+                                        and later["kind"] not in ("结案进展待核", "处罚预告"))):
                 row.update(active=0, closed_by=later["art"])
                 break
     return rows

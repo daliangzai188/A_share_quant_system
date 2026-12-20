@@ -70,7 +70,11 @@ def halt_date(body, buy):
             if DATE.search(head) or len(head) > 52:
                 continue
             prev = re.sub(r"\([^()]{0,45}\)", "", before)
-            context = prev[-65:] + head
+            # PDF 表头经常直接连到下一项正文。只截断已结束的表格，不裁掉同句的假设条件。
+            clause = re.split(r"复牌日.{0,50}股停牌20\d{2}[./年]\d{1,2}[./月]\d{1,2}日?\d{1,2}、", prev)[-1]
+            # 《停复牌》是规则名称，并非公司在公告复牌。保留规则名称外的条件和否定词。
+            clause = re.sub(r"《[^《》]{0,70}停复牌》", "", clause)
+            context = clause[-65:] + head
             if re.search(
                 "若|倘|如果|可能|预计|拟于|假如|视情况|申请中|尚需|复牌|转股|"
                 "停牌前|停牌期间|临时|不确定|无需|不停牌|不会|终止停牌|不超过|未获批准",
@@ -112,10 +116,11 @@ def _direct(line, title=False):
         return found
     if not title and re.search("如果|若|如公司|假如|倘|法律法规规定|根据.*第.{1,10}条规定.*一旦", line):
         return found
+    warning = re.sub(r"(?<!未)(?<!不)(?<!无法)避免了[^,，。;；]{0,24}风险警示(?:处理)?", "", line)
     if re.search(
         r"(?:被|将|可能|或将|继续|叠加|实行|实施|触及|存在).{0,16}(?:风险警示|[*]?ST(?:处理|风险|的|$))"
         r"|风险警示(?:的)?风险提示|(?:实施|实行)(?:其他|退市)?风险警示",
-        line,
+        warning,
         re.I,
     ):
         found.add(ST)

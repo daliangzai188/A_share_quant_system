@@ -258,9 +258,9 @@ def test_pdf_fallback_and_duplicate_ids(monkeypatch):
             pdf.documents({"attach_url": link}, rec["art"])
 
 
-def test_actual_round_writes_receipt_and_only_pushes_changes(tmp_path):
+def test_actual_round_writes_receipt_without_pushing_raw_candidates(tmp_path):
     result = dict(inspect("公司股票可能被实施其他风险警示"), legs=["A"], name="示例")
-    writer, push = Mock(), Mock(return_value=True)
+    writer = Mock()
     for time in [S + "1800", S + "1810", B + "0840"]:
         review.run(
             tmp_path,
@@ -268,15 +268,14 @@ def test_actual_round_writes_receipt_and_only_pushes_changes(tmp_path):
             review.window(clock(time), [S, B]),
             [S, B],
             {},
-            push,
             lambda: clock(time),
             lambda *_: ({STOCK: dict(legs=["A"], name="示例")}, []),
             lambda *_: {STOCK: dict(result, observed_at=clock(time).isoformat())},
             writer=writer,
         )
     assert writer.call_args.args[0]["red"] == {STOCK: [rules.ST]}
-    assert writer.call_args.args[0]["stage"] == "PREOPEN" and push.call_count == 1
-    assert "红色排除" in push.call_args.args[0]
+    assert writer.call_args.args[0]["stage"] == "PREOPEN" and writer.call_count >= 2
+    assert not (tmp_path / "reports" / "candidate_risk" / S / "notified.json").exists()
 
 
 def test_atomic_transport_real_reader_and_shadow_isolation(monkeypatch):

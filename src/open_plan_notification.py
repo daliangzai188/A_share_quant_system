@@ -119,7 +119,7 @@ def _m_budget_preview(plan, gate_mode, ace_active, positions, config, *, framewo
 
 def m_plan_notice(signal, *, action_date, ace_active, plan, positions, config, gate_mode, has_m_position,
                   window_closed=False, framework=FRAMEWORK_ACE_M, l_reserve_pct=0.0, streak_mult=1.0, l_codes=(),
-                  l_self_allowed=False, l_signal_date=""):
+                  l_self_allowed=False, l_signal_date="", eligible_first=None):
     """返回(M正文, 首个可展示的M计划名称)；不写状态、不修改信号、不调用交易接口。
     新框架（ACE+M+L）：ACE当天有计划或持仓时M不开；M不买L的股票；预算给L留出今天的规则目标。"""
     if not signal:
@@ -186,6 +186,8 @@ def m_plan_notice(signal, *, action_date, ace_active, plan, positions, config, g
         funding += "，M、L同日分仓"
     if streak_mult < 1:
         funding += f"，连亏降仓×{streak_mult:.1f}"
+    if eligible_first is not None:
+        eligible_first.append(cands[0])
     return (f"M计划：{names}｜{amount}；规则仓位上限为总资产{rule_pct}%{funding}"
             "（预算受可用现金、ACE预留及账户总仓位上限约束）。按顺序最多买1只，"
             "开盘涨停则换下一只，跳过ACE同票。09:20限价预挂（最高为涨停价减0.01元），余量由POV尝试补仓"

@@ -448,11 +448,11 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     from qmt_native_phase0.qn_candidate_review import load
     risk = load(ROOT / 'reports' / 'candidate_risk' / signal_date / 'latest.json').get('receipt') or {}
     if risk.get("signal") == signal_date and risk.get("buy") == buy and risk.get("red", {}).get(code):
-        return ("⛔ %sL候选红色风险排除" % label,
-                "%s。%s。新版规则本次不买、不递补。" % (head, "、".join(risk["red"][code])))
+        return ("📋 %sL计划：暂无可执行首选" % label,
+                "%s。暂不计入开仓预算，不递补，最终以早盘正式计划为准。" % head)
     if (risk.get("buy") != buy or "L" not in risk.get("covered", {}).get(code, [])
             or (morning and risk.get("stage") != "PREOPEN")):
-        source_note += "候选公告风险待核，以下为预估，须通过盘前终核。"
+        source_note += "预算为预估，以早盘正式计划为准。"
     allowed = plan.get('l_allowed')
     own = '待核实'
     if isinstance(allowed, bool):
@@ -822,15 +822,6 @@ def run_duty_safely(runner: dict, error_key: str, label: str, duty, *args, **kwa
         return False
 
 
-def candidate_push(title: str, body: str, alert: bool) -> bool:
-    base = bark_base()
-    if not base:
-        return False
-    # 公告原文链接里的斜杠也要编码，防止通知标题或正文被截断。
-    path = '/' + urllib.parse.quote(title, safe='') + '/' + urllib.parse.quote(body, safe='')
-    return send(base, path + (L_ALERT_QUERY if alert else L_PLAN_QUERY))
-
-
 def review_candidates(mode: str, runner: dict) -> None:
     if mode != 'live' or time.time() < runner.get('risk_check_at', 0):
         return
@@ -839,7 +830,7 @@ def review_candidates(mode: str, runner: dict) -> None:
     if '0912' <= dt.datetime.fromtimestamp(stamp, BJ).strftime('%H%M') < '1500':
         return
     from qmt_native_phase0.qn_candidate_review import tick
-    tick(ROOT, BASE, runner, open_dates(), candidate_push, log)
+    tick(ROOT, BASE, runner, open_dates(), log)
 
 
 def run_candidate_risk(mode: str, runner: dict) -> None:
