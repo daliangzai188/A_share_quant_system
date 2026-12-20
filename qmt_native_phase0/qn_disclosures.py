@@ -87,16 +87,16 @@ def classify(title, body="", fact=""):
     if fact in known:
         return ("公司", *known[fact])
     if re.search("风险警示|终止上市|退市|实施.{0,4}ST", t, re.I) and (
-            "股票" in t or not re.search("债券|转债|公司债|基金|子公司", t)):
-        if re.search("撤销|取消|撤消", t) and not re.search("申请|未获|不予|继续实施|叠加|同时实施", t):
+            "股票" in t or not re.search("债券|转债|公司债|可交换债|基金|子公司", t)):
+        if re.search("撤销|取消|撤消", t) and not re.search("尚未|未撤销|无法撤销|申请|未获|不予|继续实施|叠加|同时实施|仍实施|变更为|新增|暨实施", t):
             if re.search("停牌|停复牌", t):
                 return "公司", "停复牌日期待核", 2
             return "公司", "解除警示", 0
-        if re.search("不会|不存在|无需|未触及|不涉及|是否|申请撤销", t) and "继续实施" not in t:
+        if re.search("不会|不存在|无需|未触及|不涉及|是否|申请撤销", t) and not re.search("继续实施|不予|叠加|同时实施|新增|暨实施", t):
             return "公司", "警示进展待核", 1
         planned = re.search("可能|或将|风险提示|存在.*风险", t) is not None
         return "公司", "可能实施警示或退市" if planned else "警示或退市公告", 2 if planned else 3
-    if re.search("停牌|复牌", t) and ("股票" in t or not re.search("转债|债券|转股|基金|公司债", t)):
+    if re.search("停牌|复牌", t) and ("股票" in t or not re.search("转债|债券|转股|基金|公司债|可交换债", t)):
         if re.search("停牌前|盘中临时|不需停牌|不停牌|不涉及|不申请|不予|无需停牌", t):
             return "公司", "停牌相关说明", 0
         if "停复牌" in t or ("复牌" in t and re.search("继续停牌|申请停牌|再次停牌", t)):
@@ -106,7 +106,8 @@ def classify(title, body="", fact=""):
         return "公司", "股票停牌公告", 3
     if CASE_TITLE.search(t):
         who = case_subject(t, body)
-        if re.search("未被立案|未收到.*立案|不存在.*立案|是否.*立案|不予立案", t):
+        if (re.search("未被立案|未收到.*立案|不存在.*立案|是否.*立案|不予立案|未受到.*行政处罚|不存在.*行政处罚", t)
+                and not re.search("已被立案|仍被立案|暨收到|同时收到", t)):
             return who, "否认或问询", 0
         if who != "公司":
             if who == "主体待核":
@@ -115,11 +116,13 @@ def classify(title, body="", fact=""):
         if re.search("公安|法院|海关|税务|生态环境|市场监督|消防|安全生产|应急管理局", t + body[:450]) and not re.search(
                 "证监立案字|中国证券监督管理委员会", t + body[:450]):
             return "其他案件", "其他机关事项", 1
-        if re.search("未.{0,3}结案|尚未.*终止调查|拟结案|申请.*(?:结案|撤销案件|终止调查)|是否结案", t):
+        if re.search("未.{0,3}结案|尚未.*终止调查|拟结案|申请.*(?:结案|撤销案件|终止调查)|是否结案|未收到.*结案", t):
             return who, "结案进展待核", 2
+        if re.search("立案告知书|新立案|被立案调查", t) and re.search("结案|终止调查|撤销案件", t):
+            return who, "立案与结案并列待核", 2
         if re.search("结案|终止调查|撤销案件|不予处罚|免于处罚", t):
             return who, "结案", 0
-        if re.search("整改|改正", t):
+        if re.search("整改|改正", t) and not re.search("立案告知书|处罚决定书|事先告知", t):
             return who, "整改", 1
         if re.search("事先告知|处罚预告", t):
             return who, "处罚预告", 2
@@ -133,13 +136,17 @@ def classify(title, body="", fact=""):
                 return "主体待核", "立案性质待核", 2
             return who, "立案", 2
         return who, "处罚事项待核", 2
+    if re.search("非标|审计", t) and re.search("消除情况|影响已消除|影响消除|事项消除|因素.*消除", t) and not re.search(
+            "未消除|未能消除|尚未|仍未|无法消除|未完全消除|无法表示意见|否定意见", t):
+        return who, "旧审计事项消除说明", 0
     if who != "公司" and not re.search("公司被债权人|申请公司重整", t):
         return None
-    if re.search("整改|责令改正", t):
+    if re.search("整改|责令改正", t) and not re.search("无法表示意见|否定意见", t):
         return who, "整改", 1
-    if re.search("影响.*消除|重整计划执行完毕|终结重整|不予受理|撤回.*申请", t):
+    if re.search("影响.*消除|重整计划执行完毕|终结重整|不予受理|撤回.*申请", t) and not re.search("未消除|未能消除|尚未|仍未|无法消除|未完全消除", t):
         return who, "整改或重整进展", 0
-    if re.search("财务造假|财报虚假|虚假记载|破产|重整|持续经营.*不确定|无法按期披露|无法在法定期限", t):
+    if re.search("财务造假|财报虚假|虚假记载|破产|重整|持续经营.*不确定|无法按期披露|无法在法定期限", t) and not re.search(
+            "不存在财务造假|未发现虚假记载|没有虚假记载|不存在虚假记载", t):
         return "公司", "财务或持续经营风险待核", 2
     if re.search("无法表示意见|否定意见|非标.*审计|审计.*非标|(?<!无)保留意见", t):
         return who, "审计公告待核", 2
@@ -160,7 +167,9 @@ def event(code, rec, at, body="", fact="", reference=""):
     ids = set(CASE.findall(clean))
     if reference:
         ids.add(reference)
-    if len(ids) != 1 or actor != "公司":
+    ambiguous = (re.search("股东|实控人|实际控制人|董事|高管|子公司", clean)
+                 and re.search("分别收到|分别被|另案|各自收到", clean))
+    if len(ids) != 1 or actor != "公司" or (not reference and ambiguous):
         ids.clear()
     case = next(iter(ids), "")
     if kind == "结案":
@@ -183,8 +192,45 @@ def resolve(events):
             continue
         for later in rows:
             if (later["kind"] == "结案" and later["actor"] == "公司"
-                    and later["code"] == row["code"] and later["case"] == row["case"]
+                    and later["level"] == 0 and later["code"] == row["code"] and later["case"] == row["case"]
                     and later["available_at"].replace("-", "")[:8] > row["available_at"].replace("-", "")[:8]):
                 row.update(active=0, closed_by=later["art"])
                 break
     return rows
+
+
+def annual_update(title):
+    """只给年报本身的延期、年度预告修正加年度标签。"""
+    t = title.split(":", 1)[-1]
+    if re.search("问询|回复|答复|工作函|说明会|未延期|无需延期|取消延期|不涉及延期|未修正|不延期", t):
+        return None
+    revision = re.search(r"(?<!半)年度业绩(?:快报暨业绩)?预告.{0,6}(?:修正|更正|修订)", t)
+    delayed = re.search(r"(?:延期|延迟|推迟).{0,14}(?:(?<!半)年度报告|(?<!半)年报)|"
+                        r"(?:(?<!半)年度报告|(?<!半)年报).{0,18}(?:延期|延迟|推迟)", t)
+    if not (revision or delayed):
+        return None
+    years = set(re.findall(r"(\d{4})年?(?:年度报告|年报|年度业绩)", t))
+    return ("年度业绩预告修正" if revision else "年报延期披露",
+            next(iter(years)) if len(years) == 1 else None)
+
+
+def observations(title):
+    """返回独立线索，不能覆盖同一公告中的警示、停牌或案件结论。"""
+    t = title.split(":", 1)[-1]
+    if re.search("股票交易异常波动|严重异常波动|异常波动风险提示|股价异常波动", t) and not re.search(
+            "不存在异常|未发生异常|不属于异常|债券交易|转债交易", t):
+        yield "异动公告", 0
+    if re.search("停产|停工|停业|停止生产|停顿|停滞|停止营业|许可证.*(?:吊销|到期)", t) and not re.search(
+            "未停产|不停产|无需停产|不存在.*停产|恢复生产|恢复营业|全面复工|全面复产|换证|停产影响已消除", t):
+        yield "停产或经营中断待核", 2 if re.search("持续|继续|重要|主要|风险提示|吊销", t) else 1
+    if re.search("配股发行公告|配股提示性公告|配股说明书|换股吸收合并|主动终止上市", t) and not re.search(
+            "终止配股|取消|暂缓|终止.*合并|撤回|债券", t):
+        yield "配股或退出事项，核实停复牌日期", 1
+    if re.search("补充确认.*关联方|补充披露.*关联交易|补充确认.*关联交易", t) and not re.search("日常|预计|管理制度", t):
+        yield "历史关联方及交易补披露", 1
+    if re.search("存单.*质押|质押.*存单", t) and not re.search("解押|解除|已归还|不存在", t):
+        yield "存单质押事项待核", 1
+    if re.search("(?:自查发现|存在|涉及|发现).{0,14}(?:资金占用|占用资金|违规担保)|"
+                 "(?:资金占用|占用资金|违规担保).{0,15}(?:清偿|偿还|整改|解决|归还)", t) and not re.search(
+            "是否|不存在|无违规|未发生|已消除|已归还|完成整改|尚未发现|制度|情况表|汇总表|专项审计|防范", t):
+        yield "资金占用或违规担保待核", 2

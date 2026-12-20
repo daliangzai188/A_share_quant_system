@@ -10,7 +10,11 @@ from qmt_native_phase0.qn_c_risk_evidence import (
     _audit_history, _date, _halt_streak, _index_time, _name_status, _need, _registry, _start,
 )
 from qmt_native_phase0.qn_disclosures import (
-    CASE_TITLE, LEVELS, VERIFIED, available, classify, event, resolve,
+    CASE_TITLE, LEVELS, VERIFIED, annual_update, available, classify, event, observations, resolve,
+)
+
+from qmt_native_phase0.qn_candidate_finance import (
+    MOVE_DATES, MOVE_SESSIONS, RECENT_DAYS, review_financials,
 )
 
 CONTENT = "https://np-cnotice-stock.eastmoney.com/api/content/ann"
@@ -59,7 +63,7 @@ class ReviewSource(Source):
         return [code, self._mapping[code]] if code in self._mapping else [code]
 
 
-def filings(source, code, signal, buy, observed, issues, aliases=()):
+def filings(source, code, signal, buy, observed, issues, aliases=(), releases=None):
     rows = []
     for alias in aliases or [code]:
         try:
@@ -77,7 +81,8 @@ def filings(source, code, signal, buy, observed, issues, aliases=()):
     seen, groups = set(), {}
     for row in rows:
         art, date, title = row["art"], row["date"], row["title"]
-        if not classify(title) and art not in table:
+        annual = re.search(r"\d{4}年?年度报告(?:全文)?$", title)
+        if not (annual or annual_update(title) or classify(title) or art in table or any(observations(title))):
             continue
         try:
             at = available(row, observed)
@@ -86,6 +91,8 @@ def filings(source, code, signal, buy, observed, issues, aliases=()):
             continue
         if not at:
             continue
+        if annual and releases is not None:
+            releases.append(dict(art=art, date=date, available_at=at, title=title))
         seen.add(art)
         groups.setdefault((date, title), []).append((row, at))
     today = observed.strftime("%Y%m%d")
@@ -113,6 +120,21 @@ def filings(source, code, signal, buy, observed, issues, aliases=()):
             except (EvidenceError, ValueError, TypeError, KeyError):
                 issues.append("公告正文待核 " + art)
         result = event(code, row, at, text, verified, reference)
+        update = annual_update(title)
+        extra = list(observations(title))
+        if update:
+            extra.append((update[0], 1))
+            if result and result["kind"] == "财务异常线索" and not re.search(
+                    "资金占用|违规担保|会计差错|追溯调整|监管函|债务逾期|账户.*冻结", title):
+                result = None  # 同一条预告仅按报告年度核对，避免原来的泛化标题再次触发。
+        for kind, level in extra:
+            detail = dict(art=art, title=title, code=code, date=date, available_at=at, kind=kind,
+                          actor="公告主体待核", case="", level=level, verified=False, body_checked=False,
+                          related_ids=sorted(v[0]["art"] for v in group),
+                          source="https://pdf.dfcfw.com/pdf/H2_" + art + "_1.pdf")
+            if update and kind == update[0]:
+                detail["year"] = update[1]
+            events.append(detail)
         if result:
             result["related_ids"] = sorted(v[0]["art"] for v in group)
             if text:
@@ -121,7 +143,29 @@ def filings(source, code, signal, buy, observed, issues, aliases=()):
     return resolve(events)
 
 
-def fundamentals(source, code, signal, observed, issues):
+def time_sensitive(events, signal, info, notices, issues):
+    cutoff = (_date(signal) - dt.timedelta(days=RECENT_DAYS)).strftime("%Y%m%d")
+    moves = set()
+    sessions = info.get("recent_sessions", [])
+    for item in events:
+        stamp = item["available_at"].replace("-", "")[:8]
+        if item["kind"] == "异动公告":
+            if sessions and stamp >= sessions[0]:
+                moves.add(stamp)
+            elif not sessions and stamp >= cutoff:
+                issues.append("异动公告交易日窗口待核")
+        elif item["kind"] in ("停产或经营中断待核", "历史关联方及交易补披露", "存单质押事项待核",
+                              "资金占用或违规担保待核", "配股或退出事项，核实停复牌日期") and stamp < cutoff:
+            item.update(active=0, history_reason="超过近期补充提示窗口")
+    info["move_dates"] = sorted(moves)
+    if len(moves) >= MOVE_DATES:
+        notices.append((1, "近%d个交易日至本轮有%d天异动公告，留意停牌核查" % (MOVE_SESSIONS, len(moves))))
+        for item in events:
+            if item["kind"] == "异动公告" and item["available_at"].replace("-", "")[:8] in moves:
+                item["active"] = 1
+
+
+def fundamentals(source, code, signal, observed, issues, audit_rows=None):
     today = observed.strftime("%Y%m%d")
     first = _start(signal)
     aliases = [code]
@@ -145,11 +189,15 @@ def fundamentals(source, code, signal, observed, issues):
         stops.extend(load("suspend_d", ("ts_code", "trade_date", "suspend_timing", "suspend_type"),
                           ts_code=alias, start_date=first, end_date=signal))
     calendar = load("trade_cal", ("exchange", "cal_date", "is_open"), exchange="SSE", start_date=first, end_date=signal)
+    if audit_rows is not None:
+        audit_rows.extend(audits)
     notices = []
     data = dict(aliases=aliases)
     try:
         next_day = (observed.date() + dt.timedelta(days=1)).strftime("%Y%m%d")
         active, pending, removed = _name_status(names, next_day)
+        if removed and removed > today:
+            removed = ""  # 未来生效的撤销标记不能提前冲销今天的风险。
         data.update(active_st=active, pending_st=pending, removed=removed)
         if active or pending:
             notices.append((3, "风险警示或退市标记" + ("，预计" + pending + "生效" if pending else "")))
@@ -173,6 +221,9 @@ def fundamentals(source, code, signal, observed, issues):
     try:
         days = {row["trade_date"] for row in stops if row["suspend_type"] == "S" and not row["suspend_timing"]}
         data["longest_halt"] = _halt_streak([s for s in stops if s["trade_date"] < signal], calendar, signal)
+        sessions = sorted(r["cal_date"] for r in calendar if str(r["is_open"]) == "1")
+        if len(sessions) >= MOVE_SESSIONS:
+            data["recent_sessions"] = sessions[-MOVE_SESSIONS:]
         data["last_halt"] = max(days, default="")
         if signal in days:
             notices.append((2, "信号日全天停牌，需核实复牌时间"))
@@ -197,8 +248,15 @@ def summarize(code, signal, buy, observed, info, notices, events, issues):
                 item["active"] = 0
         if kind in ("警示或退市公告", "可能实施警示或退市") and date < info.get("removed", ""):
             item["active"] = 0
-        if item["active"]:
-            notices.append((item["active"], kind + (" " + item["case"] if item["case"] else "")))
+        if item["active"] and kind != "异动公告":
+            label = (item.get("year") or "") + kind
+            if kind == "立案":
+                label = "公司立案，尚未匹配同案结案文书"
+            if item["case"]:
+                label += " " + item["case"]
+            if item.get("context"):
+                label += "，" + item["context"]
+            notices.append((item["active"], label))
     ordered = sorted(set(notices), key=lambda pair: (-pair[0], pair[1]))
     level = ordered[0][0] if ordered else 0
     return dict(code=code, signal=signal, buy=buy, observed_at=observed.isoformat(), data=info,
@@ -208,11 +266,16 @@ def summarize(code, signal, buy, observed, info, notices, events, issues):
 
 
 def inspect_candidate(source, code, signal, buy, observed):
-    issues = []
-    info, notices = fundamentals(source, code, signal, observed, issues)
+    issues, audits, releases = [], [], []
+    info, notices = fundamentals(source, code, signal, observed, issues, audits)
     try:
-        events = filings(source, code, signal, buy, observed, issues, info["aliases"])
+        events = filings(source, code, signal, buy, observed, issues, info["aliases"], releases)
     except (EvidenceError, ValueError, TypeError, KeyError) as exc:
         issues.append("公告未核全" + ("，" + str(exc) if isinstance(exc, EvidenceError) else ""))
         events = []
+    time_sensitive(events, signal, info, notices, issues)
+    try:
+        review_financials(source, signal, buy, observed, info, notices, events, issues, audits, releases)
+    except (EvidenceError, ValueError, KeyError, TypeError, OverflowError):
+        issues.append("补充财务证据待核")
     return summarize(code, signal, buy, observed, info, notices, events, issues)

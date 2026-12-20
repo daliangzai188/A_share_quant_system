@@ -41,6 +41,11 @@ def source(notices=()):
         if api == "fina_audit":
             return [] if code == CODE else [dict(ann_date="20250415", end_date="20241231",
                                                   audit_result="标准无保留意见", ts_code=code)]
+        if api in ("income", "balancesheet"):
+            return [dict(ts_code=code, ann_date="20250415", f_ann_date="20250415", end_date="20241231",
+                         report_type="1", n_income_attr_p=100, total_hldr_eqy_exc_min_int=1000)]
+        if api == "forecast":
+            return []
         if api == "suspend_d":
             if code != OLD:
                 return []

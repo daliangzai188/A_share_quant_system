@@ -165,7 +165,7 @@ def notices(report):
         if not data["level"] and not data["issues"]:
             continue
         active = [e for e in data["events"] if e["active"]]
-        ids = sorted(e["art"] for e in active)
+        ids = sorted({e["art"] for e in active})
         # 未取得的资料首次在盘前集中提示。已发现的风险随查随报。
         if data["level"] or report["stage"] == "PREOPEN":
             items[code] = dict(legs=data["legs"], grade=data["grade"], reasons=data["reasons"],
@@ -192,15 +192,25 @@ def deliver(folder, report, push):
                 continue
             head = "候选复核更新"
             body = key + (" 已不在本轮候选中。" if key not in report["stocks"] else " 本轮未再检出先前提示的线索。")
+            if key in report["stocks"]:
+                updates = [e for e in report["stocks"][key]["events"]
+                           if e.get("closed_by") and e["art"] in previous[key].get("evidence", [])]
+                if updates:
+                    item = updates[-1]
+                    body = key + " " + item["kind"] + "已转历史记录，" + item.get("history_reason", "已匹配同案结案文书")
+                    body += "\nhttps://pdf.dfcfw.com/pdf/H2_" + item["closed_by"] + "_1.pdf"
         else:
             value = items[key]
             data = report["stocks"][key]
             head = "候选风险 · " + data["grade"]
             lines = ["、".join(data["legs"]) + " " + data["name"] + " " + key]
             lines += value["reasons"][:3] + value["pending"][:1]
+            if len(value["reasons"]) > 3:
+                lines.append("另有%d项线索，详见候选复核记录" % (len(value["reasons"]) - 3))
             top = max(data["events"], key=lambda e: (e["active"], e["available_at"].replace("-", "")), default=None)
             if top and top["active"]:
-                lines.extend([top["date"] + " " + top["title"][:48], top["source"]])
+                seen = top["available_at"].replace("T", " ")[:16]
+                lines.extend(["公开 " + seen + " " + top["title"][:48], top["source"]])
             body = "\n".join(lines)
         if not push(head + "｜" + label, body + "\n只读提示，未改变交易计划。", True):
             return False
