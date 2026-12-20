@@ -6,7 +6,7 @@ import hashlib
 import re
 
 from qmt_native_phase0.qn_c_risk_evidence import (
-    AUDIT_BLOCK, AUDIT_OK, BJ, HISTORY_START, HISTORY_TITLES, MIN_HALT_DAYS, EvidenceError, Source,
+    AUDIT_BLOCK, AUDIT_OK, BJ, HISTORY_START, HISTORY_TITLES, MIN_HALT_DAYS, EvidenceError, Source, TemporaryFetchError, interrupted,
     _audit_history, _date, _halt_streak, _index_time, _name_status, _need, _registry, _start,
 )
 from qmt_native_phase0.qn_disclosures import (
@@ -14,6 +14,7 @@ from qmt_native_phase0.qn_disclosures import (
 )
 
 from qmt_native_phase0 import qn_candidate_clearance as clearance
+from qmt_native_phase0.qn_candidate_documents import issuer
 from qmt_native_phase0.qn_candidate_pdf import documents, read_pdf
 from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date
 
@@ -27,6 +28,12 @@ CONTENT = "https://np-cnotice-stock.eastmoney.com/api/content/ann"
 class ReviewSource(Source):
     """只复用既有只读接口。正文不可得或不能核对时，保留标题和待核原因。"""
 
+    batch = None
+
+    def bind(self, batch, signal, buy):
+        self.batch = batch if batch is not None and batch.period == (signal, buy) else None
+        self.reused = {}
+
     def tushare(self, name, columns, **params):
         _need(bool(self.token), "缺少数据凭据")
         return super().tushare(name, columns, **params)
@@ -35,16 +42,21 @@ class ReviewSource(Source):
         pages, total = [], None
         for index in range(1, 9):
             params = dict(art_code=record["art"], client_source="web", page_index=index)
+            self._page = index
             data = self.fetch(CONTENT, "公告正文", params=params)["data"]
             _need(data.get("art_code") == record["art"], "正文编号不符")
             title = re.sub(r"<[^>]*>|\s", "", data.get("notice_title") or "").replace("：", ":")
             _need(title and title.split(":", 1)[-1] == record["title"].split(":", 1)[-1], "正文标题不符")
+            if ":" in title and ":" in record["title"] and title != record["title"]:
+                self._consistent = False
             if data.get("eitime"):
                 try:
                     published = _index_time(data["eitime"])
                 except (TypeError, ValueError):
                     raise EvidenceError("正文时间待核") from None
                 _need(published <= observed, "正文时间待核")
+                if record.get("indexed") and published != _index_time(record["indexed"]):
+                    self._consistent = False
             if index == 1:
                 self._attachments = documents(data, record["art"])
             count = int(data.get("page_size_ch") or data.get("page_size") or 0)
@@ -60,15 +72,26 @@ class ReviewSource(Source):
     def evidence_text(self, row, observed, aliases, issues):
         """正文不可用时回退同公告 PDF，有附加文档时逐件核验。"""
         self._attachments = None
-        parts, files = [], []
+        self._page, self._consistent = 1, True
+        batch, art = self.batch, row["art"]
+        parts, files, missing = [], [], []
+        transient = False
+        body_error = ""
         try:
             text = self.body(row, observed)
             if text:
+                _need(issuer(text, aliases) is not False, "正文主体不符")
                 parts.append(text)
-        except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             if self.session is None:
                 raise
-            if str(exc) in ("正文编号不符", "正文标题不符", "正文时间待核", "附件来源或数量待核"):
+            body_error = type(exc).__name__
+            transient = self._page == 1 and (isinstance(exc, TemporaryFetchError) or interrupted(exc))
+            if not transient:
+                self._consistent = False
+            if str(exc) in ("正文编号不符", "正文标题不符", "正文主体不符", "正文时间待核", "附件来源或数量待核"):
+                if batch:
+                    batch.reject(art)
                 issues.append("正文身份或时点待核 " + row["art"])
                 return "", []
         if self.session is None:
@@ -86,11 +109,26 @@ class ReviewSource(Source):
                 content, entry = read_pdf(self, url, aliases)
                 files.append(entry)
                 parts.append(content)
-            except Exception:  # 拒绝附件及超时仅留编号，绝不把原件内容或第三方异常写入日志。
-                issues.append("公告附件待核 " + row["art"])
+            except Exception as exc:  # 仅保留编号，不记录第三方异常或原文。
+                pdf_error = type(exc).__name__
+                transient = transient and interrupted(exc)
+                missing.append("公告附件待核 " + art)
+        text = "。".join(parts)
+        if batch:
+            if not parts and transient and missing:
+                old = batch.restore(row, aliases, observed)
+                if old:
+                    self.reused[art] = dict(observed=old.observed, sha256=old.digest,
+                                            body_error=body_error, pdf_error=pdf_error)
+                    return old.text, [dict(source=url, sha256=sha) for url, sha in old.files]
+            elif missing or not self._consistent:
+                batch.reject(art)
+            else:
+                batch.remember(row, aliases, observed, text, files)
         if not parts:
-            issues.append("公告正文待核 " + row["art"])
-        return "。".join(parts), files
+            missing.append("公告正文待核 " + art)
+        issues.extend(missing)
+        return text, files
 
     def aliases(self, code):
         if not code.endswith(".BJ"):
@@ -123,10 +161,13 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
         except (EvidenceError, ValueError, TypeError, KeyError):
             issues.append("公告索引待核 " + alias)
     table = _registry()
+    batch = getattr(source, "batch", None)
     seen, groups = set(), {}
     for row in rows:
         art, date, title = row["art"], row["date"], row["title"]
         annual = re.search(r"\d{4}年?年度报告(?:全文)?$", title)
+        if batch and art in batch.items:
+            batch.check(row, aliases or [code], observed)
         if not (annual or annual_update(title) or need_text(title, "") or classify(title) or art in table or any(observations(title))):
             continue
         try:
@@ -347,4 +388,9 @@ def inspect_candidate(source, code, signal, buy, observed):
         review_financials(source, signal, buy, observed, info, notices, events, issues, audits, releases)
     except (EvidenceError, ValueError, KeyError, TypeError, OverflowError):
         issues.append("补充财务证据待核")
-    return summarize(code, signal, buy, observed, info, notices, events, issues, source)
+    result = summarize(code, signal, buy, observed, info, notices, events, issues, source)
+    if getattr(source, "reused", None):
+        result["reused_documents"] = source.reused.copy()
+        result["issues"].append("原件临时不可用，已复核同批原件，仍按原时点重试")
+        result["status"] = "同批原件复用待重查" if not issues else "资料不足"
+    return result

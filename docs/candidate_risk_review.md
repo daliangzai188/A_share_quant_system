@@ -1,5 +1,27 @@
 # 候选公告风险复核
 
+## 同批原件复核与夜间新增公告
+
+原来的收盘、夜间、08:32 盘前核验及重试照常执行。改动只在外部转发程序，沿用既有轮询。北京时间 08:15 开始，计划买入日的空闲夜间轮询按候选去重，补查信号日 21:00 后至查阅时已经公开的相关公告。覆盖跨周末披露及已验证的北交所旧代码。每只候选最多补查一次，每轮网络预算 90 秒、单股 30 秒，08:27 起不再启动补取。取证失败仍由盘前核验按当时的索引处理。没有额外推送、定时器、开仓凭据或独立的交易线程。
+
+| 文件和方法 | 变动及核对方式 |
+|---|---|
+| qn_candidate_review.py 的 run、collect、prefetch、overnight | 增加按信号日和操作日切换的内存批次。升级核验版本，旧完成标记不能跳过新检查。预取不写结论，正式盘前报告的 overnight 记录尝试、补取编号和失败。 |
+| qn_candidate_documents.py 的 DocumentBatch、issuer | 新增原件管理。每批最多 256 件、400 万字符，换批不沿用，重启失效。每份原文核对证券代码和别名、公告编号、落款、标题、索引与展示时间、原文及附件摘要。可靠发布时间缺失、同号冲突、摘要不符或资料尚未公开均不得复用。 |
+| qn_c_risk_evidence.py 的 Source.fetch、interrupted 和 qn_candidate_pdf.py 的 read_pdf | 区分连接中断、超时和指定临时 HTTP 错误。禁止将权限、限流、TLS 验证、解析或身份错误当作临时断网。 |
+| qn_candidate_evidence.py 的 ReviewSource.body、evidence_text、filings、inspect_candidate | 仍先查当前公告与附件。仅当两路均临时中断，且当前索引与较早核实的同批原件一致才可复用。重新计算本轮风险，保留重试。报告的 reused_documents 记录首次核验时间、摘要和故障类别，不写正文。 |
+| tests/test_candidate_documents.py 和 tests/golden/expected/production_modules.txt | 增加模拟时钟、传输和原件冲突测试，生产模块清单仅增原件管理模块。未删除过滤条件或交易逻辑。 |
+
+在隔离副本执行以下命令。正式认证只覆盖证书列出的组合规则。全量验证和生产链对照在副本提交后执行。
+
+```sh
+python -m pytest -q -p no:cacheprovider tests/test_candidate* tests/test_c_risk* tests/test_production_modules.py
+python research/certify_plan_jia_release.py
+sh tools/verify_dev_copy.sh .
+```
+
+历史验证需把冻结原档和补齐正文的资料分开比较。每组分别检查临时中断前后逐股准入、委托、逐笔和净值，不能把新增资料导致的分歧当作执行偏差。文字归档模拟不覆盖 Windows 实际网络、PDF 获取时延或未来成交。下次正式换版重载外部转发程序后，再由值守核对真实的补查与正式盘前报告。
+
 ## 新版候选准入
 
 在 A、C、M、L 原始候选生成后，同股一次取证，确认红色即从本批可开仓名单排除。保留原始候选文件、排序和证据，以便更正和审计。橙色、黄色只作内部记录，不改变目标仓位。原有 C 公告核验、市场状态、持仓互斥、交易时段等条件仍分别生效。该检查不处置旧仓，不拦截卖出、撤单和已报委托的对账。

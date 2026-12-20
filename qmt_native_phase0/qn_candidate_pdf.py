@@ -71,6 +71,8 @@ def read_pdf(source, url, aliases):
     with source.session.request(
         "GET", url, stream=True, allow_redirects=False, timeout=(min(4, budget / 2), min(6, budget / 2))
     ) as resp:
+        if resp.status_code in (408, 500, 502, 503, 504):
+            raise TimeoutError("附件暂时不可用")
         if resp.status_code != 200 or int(resp.headers.get("Content-Length") or 0) > MAX_BYTES:
             raise ValueError("附件响应异常")
         buf = bytearray()

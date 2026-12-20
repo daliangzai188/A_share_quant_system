@@ -13,14 +13,20 @@ from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candid
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
 from qmt_native_phase0.qn_candidate_gate import publish, receipt
-from src.c_risk import review_stage
+from qmt_native_phase0.qn_candidate_documents import DocumentBatch
+from qmt_native_phase0.qn_candidate_rules import need_text
+from qmt_native_phase0.qn_disclosures import available, classify
+from src.c_risk import NIGHT_AT, review_stage
 from src.portfolio_ace_m import AC_LEGS, ALL_LEGS, M_LEG
 
 M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 3
+REVIEW_RULES = 4
+WARM_START = "081500"
+WARM_STOP = "082700"
+WARM_SECONDS = 90
 LIMIT = 180
 MAX_TRIES = 3
 CODE = re.compile(r"\d{6}\.(?:SH|SZ|BJ)")
@@ -159,13 +165,82 @@ def load(path):
     return {}
 
 
-def collect(root, names, signal, buy, stage, prior, clock):
+def overnight(source, code, stamp):
+    """只补取信号日晚间核验窗口开启后新公开的相关材料，不产生结论。"""
+    batch = source.batch
+    signal, buy = batch.period
+    aliases = source.aliases(code)
+    start = dt.datetime.strptime(signal + NIGHT_AT, "%Y%m%d%H%M%S").replace(tzinfo=BJ)
+    rows = {}
+    for alias in aliases:
+        for art, row in source.notices(alias, signal, buy).items():
+            if art != row["art"] or (art in rows and rows[art] != row):
+                batch.reject(art)
+                batch.failures[code] = "新增索引冲突"
+                continue
+            rows[art] = row
+    for row in sorted(rows.values(), key=lambda r: r["date"], reverse=True):
+        if source.until - time.monotonic() <= 1:
+            batch.failures[code] = "新增核验时间不足"
+            break
+        title = row["title"]
+        kind = classify(title)
+        if not need_text(title, kind[1] if kind else ""):
+            continue
+        if not batch.check(row, aliases, stamp) or row["art"] in batch.items:
+            continue
+        if available(row, start):
+            continue
+        issues = []
+        source.evidence_text(row, stamp, aliases, issues)
+        if issues or row["art"] not in batch.items:
+            batch.failures[code] = "新增原件未核全"
+        else:
+            batch.added.setdefault(code, []).append(row["art"])
+
+
+def _warm_window(buy, stamp):
+    when = stamp.astimezone(BJ).strftime("%Y%m%d%H%M%S")
+    return buy + WARM_START <= when < buy + WARM_STOP
+
+
+def _public_token(root):
+    try:
+        return _token(root)
+    except (OSError, UnicodeError):
+        return ""  # 凭据不可读仍检查公开公告，各项缺口单独留档。
+
+
+def prefetch(root, picks, batch, clock):
+    """夜间轮次完成后的空闲轮询。每个候选仅尝试一次，失败仍由原盘前流程正式核验。"""
+    signal, buy = batch.period
+    if not _warm_window(buy, clock()):
+        return
+    todo = sorted(set(picks) - batch.warmed)
+    if not todo:
+        return
+    import requests
+    deadline = time.monotonic() + WARM_SECONDS
+    with requests.Session() as session:
+        session.trust_env = False
+        source = ReviewSource(session, _public_token(root))
+        source.bind(batch, signal, buy)
+        for code in todo:
+            seen = clock()
+            if deadline - time.monotonic() <= 1 or not _warm_window(buy, seen):
+                break
+            batch.warmed.add(code)
+            source.until = min(deadline, time.monotonic() + 30)
+            try:
+                overnight(source, code, seen)
+            except Exception as exc:
+                batch.failures[code] = type(exc).__name__
+
+
+def collect(root, names, signal, buy, stage, prior, clock, batch=None):
     """同股只查一次。失败重试时先处理上轮未覆盖的标的，不重复抓取已完成的股票。"""
     import requests
-    try:
-        token = _token(root)
-    except (OSError, UnicodeError):
-        token = ""  # 凭据不可读仍检查公开公告，各项缺口单独留档。
+    token = _public_token(root)
     stocks, done = {}, {}
     until = time.monotonic() + LIMIT
     if prior.get("stage") == stage:
@@ -184,6 +259,7 @@ def collect(root, names, signal, buy, stage, prior, clock):
                 reason = "本轮取证时间不足"
             else:
                 try:
+                    source.bind(batch, signal, buy)
                     stocks[code] = dict(inspect_candidate(source, code, signal, buy, seen), **names[code])
                     if not token:
                         stocks[code]["issues"].insert(0, "缺少核验资料凭据")
@@ -194,13 +270,16 @@ def collect(root, names, signal, buy, stage, prior, clock):
     return stocks
 
 
-def run(root, base, period, dates, cache, clock=now, read=roster, gather=collect, writer=None):
+def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, writer=None):
     signal, buy, stage = period
     folder = root / "reports/candidate_risk" / signal
     path = folder / "latest.json"
     old = load(path)
     stamp = clock()
     picks, missing = read(root, base, signal, buy, stamp, cache)
+    batch = cache.get("documents")
+    if batch is None or batch.period != (signal, buy):
+        batch = cache["documents"] = DocumentBatch(signal, buy)
     if old.get("buy") != buy or old.get("signal") != signal or (writer and old.get("readonly")):
         old = {}
     same = (old.get("rules") == REVIEW_RULES and old.get("stage") == stage
@@ -213,15 +292,22 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=collect
             if writer and cache.get("sent") != old["checked"]:
                 writer(old["receipt"])
                 cache["sent"] = old["checked"]
+        if stage == "NIGHT" and writer and picks:
+            prefetch(root, picks, batch, clock)
         return
     # 规则升级不能跳过新核验。旧凭据仍交给 receipt 逐项承接。
     prior = old if old.get("rules") == REVIEW_RULES else {}
-    stocks = gather(root, picks, signal, buy, stage, prior, clock)
+    if gather is None:
+        stocks = collect(root, picks, signal, buy, stage, prior, clock, batch)
+    else:
+        stocks = gather(root, picks, signal, buy, stage, prior, clock)
     end = clock()
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。
     report = dict(format=FORMAT, rules=REVIEW_RULES, signal=signal, buy=buy, stage=stage, checked=end.timestamp(),
                   checked_at=end.isoformat(), attempt=attempts + 1, readonly=writer is None, stocks=stocks, missing=missing, picks=picks)
+    if stage == "PREOPEN" and batch.warmed:
+        report["overnight"] = dict(attempted=sorted(batch.warmed), added=batch.added, failures=batch.failures)
     report["receipt"] = receipt(report, old)
     save(folder / (stage + "_" + end.strftime("%Y%m%d%H%M%S%f") + ".json"), report)
     save(path, report)

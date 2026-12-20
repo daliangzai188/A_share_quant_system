@@ -31,6 +31,16 @@ class EvidenceError(ValueError):
     """仅抛出不包含账户、原始请求和供应商响应的错误。"""
 
 
+class TemporaryFetchError(EvidenceError):
+    """仅标记暂时性传输中断，原调用方仍可统一捕获 EvidenceError。"""
+
+
+def interrupted(exc):
+    from requests import exceptions as errors
+    return (isinstance(exc, (TimeoutError, ConnectionError, errors.Timeout, errors.ConnectionError))
+            and not isinstance(exc, errors.SSLError))
+
+
 def _need(flag, message):
     if not flag:
         raise EvidenceError(message)
@@ -76,6 +86,7 @@ class Source:
         self.last = 0.0
 
     def fetch(self, url, label, **kwargs):
+        transport_only = True
         for attempt in range(2):
             delay = self.last + 0.60 - time.monotonic()
             if delay > 0:
@@ -88,6 +99,8 @@ class Source:
                 with self.session.request(method, url, allow_redirects=False,
                                           timeout=(min(5, budget / 2), min(10, budget / 2)), **kwargs) as response:
                     _need(response.status_code not in (401, 403, 429), label + "访问受限")
+                    if transport_only and response.status_code in (408, 500, 502, 503, 504):
+                        raise TemporaryFetchError(label + "未返回有效响应")
                     _need(response.status_code == 200, label + "未返回有效响应")
                     obj = response.json()
                     _need(isinstance(obj, dict) and isinstance(obj.get("data"), dict),
@@ -95,9 +108,11 @@ class Source:
                     return obj
             except EvidenceError:
                 raise
-            except (OSError, ValueError):
+            except (OSError, ValueError) as exc:
+                transport_only = transport_only and interrupted(exc)
                 if attempt:
-                    raise EvidenceError(label + "连接或解析失败") from None
+                    kind = TemporaryFetchError if transport_only else EvidenceError
+                    raise kind(label + "连接或解析失败") from None
                 time.sleep(1)
 
     def tushare(self, name, columns, **params):
