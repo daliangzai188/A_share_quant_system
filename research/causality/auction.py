@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import math
 from types import SimpleNamespace
 
+from research.fill_audit.windows import EvidencePolicy, assess, vwap
 from src import market_rules as rules
 from src.market_data_quality import opening_bar, trading_date
 from src.daemon import buy_l, buy_m, common
@@ -78,6 +79,7 @@ class AuctionReplay:
 
     # 研究时可切换到保守情景。原始基线始终保留。
     conservative = False
+    evidence_policy: EvidencePolicy | None = None
 
     def active(self, day):
         return self.start <= day <= self.end
@@ -141,14 +143,17 @@ class AuctionReplay:
             raise ValueError("盘前参考日期错误")
         order = self.order(leg, code, **{k: bar[k] for k in ("base", "up", "prev_close", "prev_amt")})
         result = match(order, bar, self.cfg, self.open_cash, self.commission_rate, self.minimum,
-                       self.transfer_rate, previous=self.payments, conservative=self.conservative)
+                       self.transfer_rate, previous=self.payments, conservative=self.conservative,
+                       policy=self.evidence_policy)
         self.payments.extend(result["payments"])
         self.fills[self.day, code] = result
         return result["qty"] / self.scale, result["cost"] / self.scale
 
 
-def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=(), conservative=False):
+def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=(), conservative=False, policy=None):
     """先定量，再观察下一分钟区间。分钟 OHLC 不能还原盘口和排队。"""
+    if policy is not None and (conservative or not isinstance(policy, EvidencePolicy)):
+        raise ValueError("新的成交证据情景与旧版保守情景必须分开回放")
     rows = minute_rows(bar, order.day, order.code)
     op, up, code = bar["op"], bar["up"], order.code
     lower = rules.limit_down_price(bar["base"], rules.price_limit_pct(code, trade_date=order.day))
@@ -182,6 +187,13 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
             evidence.append(dict(slice=i, requested=n, limit=limit, touch_only=not later,
                                  first_open_above=window[0][0] > limit + 1e-8,
                                  first_open=window[0][0], lowest=min(r[2] for r in window)))
+            if policy is not None:
+                window, reason = assess(code, limit, rows[i + 1], window, policy)
+                evidence[-1]["review"] = reason
+                if not window:
+                    return
+                if policy.use_vwap:
+                    price = min(limit, vwap(window[0]))
             if conservative:
                 window = later
                 price = limit  # 不额外假设低价成交
@@ -254,7 +266,7 @@ def match(order, bar, cfg, opening_cash, rate, minimum, transfer, *, previous=()
                     break
                 if price <= cage + 1e-7:
                     # 09:31 行是开市第一分钟。保守情景丢弃可能早于送单的首分钟和含撤单时点的末分钟。
-                    active = rows[2:5] if conservative else rows[1:6]
+                    active = rows[2:5] if conservative or (policy and policy.inner) else rows[1:6]
                     deal(i, n, min(price, p0), [z for z in active if z[4] > 0 and z[2] <= price + 1e-8],
                          5, limit=price)
                     accepted = True

@@ -3,7 +3,7 @@
   "status": "PASS",
   "scenario": "acde_plan_jia_stop_gate_20260919",
   "release_id": "ACDE_PLAN_JIA_STOP_GATE_20260919",
-  "generated_at": "2026-12-19T19:39:06.950513+00:00",
+  "generated_at": "2026-12-20T03:36:53.893812+00:00",
   "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
   "covers": "方案甲v1历史回放逐笔对齐（停手日不开新仓）和两次独立构建。另验现行ACE三笔确认逐日判定及A/L双计划目标比例",
   "current_ace_gate": {
