@@ -231,6 +231,8 @@ def exclusions(info, events):
         row.pop("red", None)
         date = row["available_at"].replace("-", "")[:8]
         for reason in row.get("facts", []):
+            if reason in row.get("clearance", {}):
+                continue
             if reason == CASE and not row.get("active"):
                 continue
             if reason in (ST, EXIT) and date < info.get("removed", ""):

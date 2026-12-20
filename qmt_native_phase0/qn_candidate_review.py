@@ -20,7 +20,7 @@ M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 2
+REVIEW_RULES = 3
 LIMIT = 180
 MAX_TRIES = 3
 CODE = re.compile(r"\d{6}\.(?:SH|SZ|BJ)")
@@ -214,7 +214,9 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=collect
                 writer(old["receipt"])
                 cache["sent"] = old["checked"]
         return
-    stocks = gather(root, picks, signal, buy, stage, old, clock)
+    # 规则升级不能跳过新核验。旧凭据仍交给 receipt 逐项承接。
+    prior = old if old.get("rules") == REVIEW_RULES else {}
+    stocks = gather(root, picks, signal, buy, stage, prior, clock)
     end = clock()
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。

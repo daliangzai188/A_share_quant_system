@@ -1,6 +1,7 @@
 phase0.qmt_external_checks
 phase0.qmt_notify_forwarder
 phase0.qn_c_risk_evidence
+phase0.qn_candidate_clearance
 phase0.qn_candidate_evidence
 phase0.qn_candidate_finance
 phase0.qn_candidate_gate

@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import datetime as dt
 
-from qmt_native_phase0.qn_candidate_rules import CASE, EXCLUDE
+from qmt_native_phase0.qn_candidate_clearance import REASONS
+from qmt_native_phase0.qn_candidate_rules import AUDIT, CASE, EXCLUDE, ST
+from qmt_native_phase0.qn_c_risk_evidence import AUDIT_BLOCK
 from qmt_native_phase0.qn_c_risk_evidence import BJ
 from src.candidate_risk import CODE, VALUE, VERSION, encode
 from src.c_risk import FINAL_AT, NIGHT_AT
@@ -19,15 +21,46 @@ def _prior_cases(old, prior, code):
     return {e["art"] for e in stock.get("events", []) if CASE in e.get("red", [])} or {"unmatched"}
 
 
+def _sources(stock, reason):
+    """基本面与公告并存时，不能用一份公告抹去独立的证券状态或审计意见。"""
+    data = stock.get("data", {})
+    ids = {e["art"] for e in stock.get("events", []) if reason in e.get("red", [])}
+    if reason == ST and (data.get("active_st") or data.get("pending_st")):
+        ids.add("name_status")
+    if reason == AUDIT and (data.get("audit") or {}).get("opinion") in AUDIT_BLOCK:
+        ids.add("audit_status")
+    return ids or {"unmatched"}
+
+
+def _carry(red, ledger, alias, stock):
+    """同日重试只扣除本轮有肯定证据的同一公告、同一原因。缺席或丢失证据不等于核销。"""
+    for reason in list(ledger.get(alias, {})):
+        ids = ledger[alias][reason]
+        ids.difference_update(e["art"] for e in stock.get("events", [])
+                              if e.get("code") == stock["code"] and e.get("clearance", {}).get(reason))
+        if not ids:
+            del ledger[alias][reason]
+            red[alias] = [r for r in red[alias] if r != reason]
+            if not red[alias]:
+                del red[alias]
+    for reason in REASONS.intersection(stock["red"]):
+        ledger.setdefault(alias, {}).setdefault(reason, set()).update(_sources(stock, reason))
+
+
 def receipt(report, old):
     signal, buy = report["signal"], report["buy"]
     end = dt.datetime.fromisoformat(report["checked_at"]).astimezone(BJ)
     prior = old.get("receipt") or {}
-    red, cases, articles = {}, {}, {}
+    red, cases, articles, ledger = {}, {}, {}, {}
     if (prior.get("version"), prior.get("signal"), prior.get("buy")) == (VERSION, signal, buy):
         # 同一批次已确认的风险不因重试、来源缺失、换股再换回而消失。新信号日重新判断。
         red = dict(prior["red"])
         cases = {k: _prior_cases(old, prior, k) for k, reasons in red.items() if CASE in reasons}
+        for alias, reasons in red.items():
+            previous = prior.get("risk_sources", {}).get(alias, {})
+            for reason in REASONS.intersection(reasons):
+                # 旧协议缺少逐项来源时保守保留，不能猜测先前是否另有一项。
+                ledger.setdefault(alias, {})[reason] = set(previous.get(reason) or ["unmatched"])
     covered = {}
     for code, stock in report["stocks"].items():
         observed = dt.datetime.fromisoformat(stock["observed_at"])
@@ -56,7 +89,8 @@ def receipt(report, old):
         for alias in aliases:
             if not CODE.fullmatch(alias):
                 raise ValueError("股票别名错误")
-            # 同批只撤回有特定结案证据的原立案，缺正文、查不到、换股或恢复均不能自动解禁。
+            _carry(red, ledger, alias, stock)
+            # 立案仍需逐案核销，财报更正不会消除新的立案。
             if alias in cases and resolved:
                 cases[alias].difference_update(resolved)
                 if not cases[alias]:
@@ -90,6 +124,7 @@ def receipt(report, old):
         covered=covered,
         red=red,
         articles=articles,
+        risk_sources={k: {r: sorted(ids) for r, ids in v.items()} for k, v in ledger.items() if v},
         case_sources={k: sorted(ids) for k, ids in cases.items()},
     )
 

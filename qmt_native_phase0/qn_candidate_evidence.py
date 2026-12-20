@@ -13,6 +13,7 @@ from qmt_native_phase0.qn_disclosures import (
     CASE_TITLE, LEVELS, VERIFIED, annual_update, available, classify, event, observations, resolve,
 )
 
+from qmt_native_phase0 import qn_candidate_clearance as clearance
 from qmt_native_phase0.qn_candidate_pdf import documents, read_pdf
 from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date
 
@@ -175,6 +176,7 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
                           source="https://pdf.dfcfw.com/pdf/H2_" + art + "_1.pdf", body_checked=bool(text))
         if result:
             result["facts"] = findings(result, text, buy)
+            clearance.record_decision(result, text)
             if attachments:
                 result["attachments"] = attachments
             if result["kind"] == "补充公告" and not result["facts"] and not attachments:
@@ -258,6 +260,10 @@ def fundamentals(source, code, signal, observed, issues, audit_rows=None):
         if removed and removed > today:
             removed = ""  # 未来生效的撤销标记不能提前冲销今天的风险。
         data.update(active_st=active, pending_st=pending, removed=removed)
+        data["effective_lifts"] = clearance.name_history(names, today)
+        if any(r.get("ts_code") not in aliases for r in names + audits):
+            data["identity_conflict"] = True
+            issues.append("年审或简称主体不符，不能解除历史风险")
         if active or pending:
             notices.append((3, "风险警示或退市标记" + ("，预计" + pending + "生效" if pending else "")))
         elif removed:
@@ -293,9 +299,12 @@ def fundamentals(source, code, signal, observed, issues, audit_rows=None):
     return data, notices
 
 
-def summarize(code, signal, buy, observed, info, notices, events, issues):
+def summarize(code, signal, buy, observed, info, notices, events, issues, source=None):
     """保留历史与本轮风险两栏。即使一项资料缺失，也展示其他已发现的线索。"""
+    clearance.apply(source, code, buy, observed, info, events, issues)
     for item in events:
+        if item.get("clearance") and set(item["facts"]) <= item["clearance"].keys():
+            item.update(active=0, history_reason="原事项已核销，见逐项解除依据")
         date = item["available_at"].replace("-", "")[:8]
         kind = item["kind"]
         # 历史停牌或风险警示留档。仅凭过往记录不能断定即将停牌或仍然处于 ST。
@@ -338,4 +347,4 @@ def inspect_candidate(source, code, signal, buy, observed):
         review_financials(source, signal, buy, observed, info, notices, events, issues, audits, releases)
     except (EvidenceError, ValueError, KeyError, TypeError, OverflowError):
         issues.append("补充财务证据待核")
-    return summarize(code, signal, buy, observed, info, notices, events, issues)
+    return summarize(code, signal, buy, observed, info, notices, events, issues, source)
