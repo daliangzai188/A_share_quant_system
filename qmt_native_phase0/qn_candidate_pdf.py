@@ -67,7 +67,7 @@ def documents(data, art):
 def read_pdf(source, url, aliases):
     budget = source.until - time.monotonic()
     if budget <= 1:
-        raise ValueError("核验时限不足")
+        raise TimeoutError("核验时限不足")
     with source.session.request(
         "GET", url, stream=True, allow_redirects=False, timeout=(min(4, budget / 2), min(6, budget / 2))
     ) as resp:

@@ -241,3 +241,37 @@ def test_time_changed_and_limits_do_not_displace_verified_text(saved):
     bounded.remember(ROW, [STOCK], NIGHT, TEXT, [DOC])
     bounded.remember(dict(ROW, art="AN2025110600000003"), [STOCK], NIGHT, TEXT, [])
     assert len(bounded.items) == 1 and bounded.restore(ROW, [STOCK], PRE)
+
+
+def test_expired_budget_preserves_original_without_network_or_new_coverage(saved):
+    api = ev.ReviewSource(Mock(), "")
+    api.bind(saved, S, B)
+    api.until = 0
+    issues = []
+    assert api.evidence_text(ROW, PRE, [STOCK], issues) == (TEXT, [DOC])
+    assert api.reused[ROW["art"]]["body_error"] == "FetchBudgetExpired"
+    assert not issues and not api.session.request.called
+    missing = dict(ROW, art="AN2025110600000008")
+    assert not api.evidence_text(missing, PRE, [STOCK], issues)[0]
+    assert issues and not api.session.request.called
+    # 无当轮索引时即便内存有原件也无法取用。
+    api.bind(saved, S, B)
+    assert not ev.filings(api, STOCK, S, B, PRE, issues)
+    assert not api.reused and any("公告索引待核" in item for item in issues)
+
+
+def test_deadline_cannot_hide_malformed_first_response(saved, monkeypatch):
+    from unittest.mock import MagicMock
+    api = ev.ReviewSource(MagicMock(), "")
+    api.bind(saved, S, B)
+    response = api.session.request.return_value.__enter__.return_value
+    response.status_code = 200
+
+    def broken():
+        api.until = 0
+        raise ValueError("损坏响应")
+
+    monkeypatch.setattr("time.sleep", lambda _: None)
+    response.json.side_effect = broken
+    assert not api.evidence_text(ROW, PRE, [STOCK], [])[0]
+    assert not saved.restore(ROW, [STOCK], PRE) and not api.reused

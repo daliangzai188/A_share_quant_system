@@ -9,7 +9,7 @@
 | qn_candidate_review.py 的 run、collect、prefetch、overnight | 增加按信号日和操作日切换的内存批次。升级核验版本，旧完成标记不能跳过新检查。预取不写结论，正式盘前报告的 overnight 记录尝试、补取编号和失败。 |
 | qn_candidate_documents.py 的 DocumentBatch、issuer | 新增原件管理。每批最多 256 件、400 万字符，换批不沿用，重启失效。每份原文核对证券代码和别名、公告编号、落款、标题、索引与展示时间、原文及附件摘要。可靠发布时间缺失、同号冲突、摘要不符或资料尚未公开均不得复用。 |
 | qn_c_risk_evidence.py 的 Source.fetch、interrupted 和 qn_candidate_pdf.py 的 read_pdf | 区分连接中断、超时和指定临时 HTTP 错误。禁止将权限、限流、TLS 验证、解析或身份错误当作临时断网。 |
-| qn_candidate_evidence.py 的 ReviewSource.body、evidence_text、filings、inspect_candidate | 仍先查当前公告与附件。仅当两路均临时中断，且当前索引与较早核实的同批原件一致才可复用。重新计算本轮风险，保留重试。报告的 reused_documents 记录首次核验时间、摘要和故障类别，不写正文。 |
+| qn_candidate_evidence.py 的 ReviewSource.body、evidence_text、filings、inspect_candidate | 仍先查当前公告与附件。仅当两路均临时中断或取件前本轮预算已用尽，且当前索引与较早核实的同批原件一致才可复用。已收到冲突或不完整响应不得用随后的超时覆盖。重新计算本轮风险，保留重试。报告的 reused_documents 记录首次核验时间、摘要和故障类别，不写正文。 |
 | tests/test_candidate_documents.py 和 tests/golden/expected/production_modules.txt | 增加模拟时钟、传输和原件冲突测试，生产模块清单仅增原件管理模块。未删除过滤条件或交易逻辑。 |
 
 在隔离副本执行以下命令。正式认证只覆盖证书列出的组合规则。全量验证和生产链对照在副本提交后执行。

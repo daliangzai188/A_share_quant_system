@@ -35,6 +35,10 @@ class TemporaryFetchError(EvidenceError):
     """仅标记暂时性传输中断，原调用方仍可统一捕获 EvidenceError。"""
 
 
+class FetchBudgetExpired(TemporaryFetchError):
+    """尚未发出请求，本轮取证时间已用尽。"""
+
+
 def interrupted(exc):
     from requests import exceptions as errors
     return (isinstance(exc, (TimeoutError, ConnectionError, errors.Timeout, errors.ConnectionError))
@@ -92,7 +96,10 @@ class Source:
             if delay > 0:
                 time.sleep(delay)
             budget = self.until - time.monotonic()
-            _need(budget > 1.0, "采集超时，需重试")
+            if budget <= 1.0:
+                # 如果前次返回了损坏的内容，不能用随后的超时掩盖它。
+                reason = FetchBudgetExpired if transport_only else EvidenceError
+                raise reason("采集超时，需重试")
             self.last = time.monotonic()
             try:
                 method = "POST" if url == PRO_URL else "GET"
