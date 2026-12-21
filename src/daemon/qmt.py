@@ -128,6 +128,24 @@ def _waiting_for_own_exit_fill(code: str, name: str, rows: list[dict[str, Any]],
     return False
 
 
+def _notify_manual_exit(code: str, name: str, rows: list[dict[str, Any]], detected_at: str) -> None:
+    """每只已保存结案的股票发一次；正文含代码，避免不同股票共用节流键。"""
+    try:
+        shares = sum(int(row.get("shares") or 0) for row in rows)
+        legs = "/".join(sorted({str(row.get("strategy_leg") or "未知") for row in rows}))
+        sent = _notify(
+            "sell_success", "⚠️ 持仓在系统外卖出，已按手动卖出结案",
+            f"{code} {name}｜策略腿 {legs}｜合计 {shares} 股｜发现时间（北京时间）{detected_at}。\n"
+            "本系统没有卖出这只股票；14:55 不再卖出；卖出价等券商成交记录补记",
+            level="timeSensitive",
+        )
+        if not sent:
+            logger().warning("[逐票同步] %s 手动卖出结案通知未确认送达。", code)
+    except Exception as exc:
+        # 通知失败不能影响已保存的结案或后续股票；异常原文可能包含推送地址。
+        logger().warning("[逐票同步] %s 手动卖出结案通知失败（%s）。", code, type(exc).__name__)
+
+
 def reconcile_missing_local_positions(
     broker_positions: Any,
     source: str,
@@ -180,6 +198,7 @@ def reconcile_missing_local_positions(
         today = today_beijing().strftime("%Y%m%d")
         now_str = now_beijing().strftime("%Y-%m-%d %H:%M:%S")
         changed = 0
+        manual_exits = []
         rows_by_code: dict[str, list[dict[str, Any]]] = {}
         for pos in open_like:
             code = _normalize_ts_code(pos.get("ts_code", ""))
@@ -234,6 +253,7 @@ def reconcile_missing_local_positions(
                 "已将本地%d条分片标closed(来源=%s)，按手动处理解除开仓占用。",
                 code, name, need, len(rows), source,
             )
+            manual_exits.append((code, name, rows))
         # 清理已消失(已 closed 或不再 open)的 code 的计数,防泄漏
         for code in list(_broker_missing_streak):
             if code not in seen_codes:
@@ -255,6 +275,9 @@ def reconcile_missing_local_positions(
         # 本地到期仓已经关闭时必须立刻解除交易优先暂停，不能继续每15秒
         # 打印“等待平仓”直到守护进程重启。
         _maybe_resume_pipeline_after_trade()
+        # 先持久化并释放持仓锁、恢复流水线，再推送，避免保存失败时误报已结案。
+        for code, name, rows in manual_exits:
+            _notify_manual_exit(code, name, rows, now_str)
     return changed
 
 

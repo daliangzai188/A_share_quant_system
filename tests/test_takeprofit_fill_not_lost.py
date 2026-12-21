@@ -15,13 +15,16 @@ import datetime
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import unquote, urlsplit
 from unittest.mock import Mock, patch
 
 from tests.daemon_testing import patch_daemon
 
 from scripts import live_execution_audit as audit
+from src import notify as notify_module
 from src.daemon import close, qmt, state
 
 TODAY = datetime.date(2026, 11, 19)
@@ -79,6 +82,7 @@ class OwnExitInFlightTests(unittest.TestCase):
         changed = []
         with patch_daemon("load_positions", side_effect=store.load), \
                 patch_daemon("save_positions", side_effect=store.save), \
+                patch_daemon("_notify", return_value=True), \
                 patch_daemon("load_json_config", return_value=CONFIG), \
                 patch_daemon("today_beijing", return_value=TODAY), \
                 patch_daemon("_track_execution"), \
@@ -110,6 +114,96 @@ class OwnExitInFlightTests(unittest.TestCase):
             store = MemoryStore([e_position()])
             self.assertEqual(self.run_rounds(store, in_flight, [0, 10, 20]), [0, 0, 1])
             self.assertEqual(store.positions[0]["status"], "closed")
+
+
+class ManualExitNotificationTests(unittest.TestCase):
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.store = MemoryStore([
+            e_position(order_id="L1", ts_code="688651.SH", name="盛邦安全", strategy_leg="L", shares=200),
+            e_position(order_id="L2", ts_code="688651", name="盛邦安全", strategy_leg="L",
+                       status="sell_pending", shares=100, entry_shares=200),
+        ])
+        self.now = datetime.datetime(2026, 12, 21, 9, 35, 0, tzinfo=qmt.BEIJING_TZ)
+        stack.enter_context(patch_daemon("_broker_missing_streak", {}))
+        stack.enter_context(patch_daemon("_own_exit_missing_since", {}))
+        stack.enter_context(patch_daemon("load_positions", side_effect=self.store.load))
+        self.save = stack.enter_context(patch_daemon("save_positions", side_effect=self.store.save))
+        stack.enter_context(patch_daemon("load_json_config", return_value=CONFIG))
+        stack.enter_context(patch_daemon("today_beijing", return_value=self.now.date()))
+        stack.enter_context(patch_daemon("now_beijing", side_effect=lambda: self.now))
+        stack.enter_context(patch_daemon("_exit_in_flight_local_order_ids", return_value=set()))
+        self.track = stack.enter_context(patch_daemon("_track_execution"))
+        self.resume = stack.enter_context(patch_daemon("_maybe_resume_pipeline_after_trade"))
+        self.log = stack.enter_context(patch_daemon("logger")).return_value
+
+    def heartbeat(self, broker=(), *, complete=True):
+        return qmt.reconcile_missing_local_positions(broker, "账户心跳", snapshot_complete=complete)
+
+    def test_only_third_complete_snapshot_notifies_once_for_all_open_slices(self):
+        self.store.positions.append(dict(self.store.positions[0], status="closed", shares=500))
+        with patch_daemon("_notify", return_value=True) as send:
+            self.assertEqual(self.heartbeat(complete=False), 0)
+            self.assertEqual([self.heartbeat(), self.heartbeat()], [0, 0])
+            send.assert_not_called()
+            self.assertEqual(self.heartbeat(), 2)
+            self.now += datetime.timedelta(minutes=6)
+            self.assertEqual([self.heartbeat() for _ in range(4)], [0] * 4)
+        send.assert_called_once_with(
+            "sell_success", "⚠️ 持仓在系统外卖出，已按手动卖出结案",
+            "688651.SH 盛邦安全｜策略腿 L｜合计 300 股｜发现时间（北京时间）2026-12-21 09:35:00。\n"
+            "本系统没有卖出这只股票；14:55 不再卖出；卖出价等券商成交记录补记",
+            level="timeSensitive",
+        )
+        self.save.assert_called_once()
+
+    def test_two_stocks_four_minutes_apart_both_pass_real_throttle(self):
+        self.store.positions.append(e_position(ts_code="301210.SZ", name="金杨精密", shares=400))
+        broker_e = SimpleNamespace(ts_code="301210.SZ", volume=400)
+        cfg = {"enabled": True, "throttle_sec": 300, "events": {"sell_success": True}}
+        # 只模拟传输端，保留实际节流键与判重逻辑，不访问手机推送服务。
+        with (
+            patch.object(notify_module, "_last_sent", {}),
+            patch.object(notify_module, "_inflight", set()),
+            patch.object(notify_module, "_load_notify_config", return_value=cfg),
+            patch.object(notify_module, "_bark_url", return_value="https://example.invalid/test"),
+            patch.object(notify_module.urllib.request, "urlopen") as transport,
+            patch.object(notify_module, "_notifications_disabled_by_environment", return_value=False),
+        ):
+            transport.return_value.__enter__.return_value.status = 200
+            self.assertEqual([self.heartbeat([broker_e]) for _ in range(3)], [0, 0, 2])
+            self.assertEqual(transport.call_count, 1)
+            self.now += datetime.timedelta(minutes=4)
+            self.assertEqual([self.heartbeat() for _ in range(4)], [0, 0, 1, 0])
+        self.assertEqual(transport.call_count, 2)
+        messages = [unquote(urlsplit(c.args[0].full_url).path) for c in transport.call_args_list]
+        self.assertIn("688651.SH 盛邦安全｜策略腿 L｜合计 300 股", messages[0])
+        self.assertIn("301210.SZ 金杨精密｜策略腿 E｜合计 400 股", messages[1])
+        self.assertIn("09:39:00", messages[1])
+
+    def test_push_error_does_not_block_save_resume_or_next_stock(self):
+        self.store.positions.append(e_position(ts_code="301210.SZ", name="金杨精密", shares=400))
+        with patch_daemon("_notify", side_effect=[OSError("private-endpoint"), False]) as send:
+            self.assertEqual([self.heartbeat() for _ in range(4)], [0, 0, 3, 0])
+        self.assertEqual(send.call_count, 2)
+        self.assertTrue(all(p["status"] == "closed" and p["sell_price"] == 0 for p in self.store.positions))
+        self.save.assert_called_once()
+        self.track.assert_called_once_with("rebuild_summary")
+        self.resume.assert_called_once()
+        warnings = str(self.log.warning.call_args_list)
+        self.assertIn("OSError", warnings)
+        self.assertNotIn("private-endpoint", warnings)
+        self.assertIn("未确认送达", warnings)
+
+    def test_failed_save_does_not_announce_closure(self):
+        self.save.side_effect = OSError("disk full")
+        with patch_daemon("_notify") as send, patch_daemon(
+            "_critical_execution_state_failure", side_effect=SystemExit
+        ), self.assertRaises(SystemExit):
+            for _ in range(3):
+                self.heartbeat()
+        send.assert_not_called()
 
 
 class InFlightStateTests(unittest.TestCase):
