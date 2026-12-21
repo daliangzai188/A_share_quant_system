@@ -32,6 +32,8 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
   - 取决于当时持仓的说明行：E策略优先级结论、E信号脚本说明（E 2026-12-18 删除前的旧日志才有）；
   - “特征已加载 … 行数”（QMT 重启后内存里的特征表只补最近几天，行数比正常收盘少；用到的结果行仍逐字比对）。
 启动到补跑后第一个计划框之间的 ERROR 行全部列出，供人看一眼。
+盘后 13 步同版规则：仅当一侧缺整对 M 结果行、另一侧无候选，才用两轮已提交的实盘快照
+交叉核对信号、运行记录和汇总，按快照复算两行；缺证据、其他行不同或有候选均不豁免。
 
 发布号写错时（日志里有代码摘要相同、时间戳不同的启动行）直接报出来，不空等。
 
@@ -41,6 +43,9 @@ Syncthing 同步到本机同名目录（*.tmp 不同步，复制到一半的文�
 from __future__ import annotations
 
 import argparse
+import base64
+import hashlib
+import zlib
 import csv
 import json
 import math
@@ -53,6 +58,8 @@ from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+if __name__ == "__main__":
+    sys.path.insert(0, str(ROOT))
 DEFAULT_LOG_DIR = ROOT / "reports" / "qmt_native"
 TRADE_CALENDAR = ROOT / "data" / "raw" / "trade_calendar.csv"
 STRATEGY = "A_SYSTEM_QMT_INNER"  # 实盘副本的策略文件名（QMT 日志 reqid 里带它）
@@ -453,6 +460,103 @@ def _code_part(release: str) -> str:
     return release.split("-", 1)[1] if "-" in release else ""
 
 
+_M_PREFIX = "  [run_strategy_m_signal.py] "
+
+
+def _m_snapshot(entries: list[Entry], run: Run, action: str) -> tuple[dict, dict]:
+    """只用本轮实盘日志，取 M 脚本成功后的首份提交。只在内存拼片，不接触注册表。"""
+    from qmt_native_phase0.qn_state_sink import DictRegistry, STATE_LINE, StateSink
+
+    lines = [e for e in entries if run.start_seq < e.seq < run.end_seq]
+    starts = [e for e in lines if (p := log_msg(e.payload)) and p[1] ==
+              "执行: python -u -B /A_System/scripts/run_strategy_m_signal.py --signal-date " + run.target]
+    ends = [e for e in lines if (p := log_msg(e.payload)) and p[1].startswith("run_strategy_m_signal.py 完成，")]
+    if len(starts) != 1 or len(ends) != 1 or starts[0].seq >= ends[0].seq:
+        raise ValueError("无法唯一定位本轮 M 执行")
+    begin, end = (log_msg(e.payload)[0] for e in (starts[0], ends[0]))
+    sink = StateSink(DictRegistry())
+    for e in entries:
+        if e.seq <= starts[0].seq:
+            continue
+        if STARTED.match(e.payload) or ((p := log_msg(e.payload)) and RUN_START.match(p[1])):
+            break
+        if not e.payload.startswith("[A_SYSTEM_STATE live] "):
+            continue
+        raw = e.payload.encode("ascii")
+        m = STATE_LINE.fullmatch(raw)
+        if not m:
+            raise ValueError("状态行不完整")
+        if not m[7]:
+            if sink.feed(raw):
+                raise ValueError("快照片段损坏")
+            continue
+        if e.seq <= ends[0].seq:
+            continue
+        manifest = sink._manifest(m[7].decode("ascii"))  # 已验证提交指针和清单摘要
+        if not manifest or not end <= manifest["saved_at"] <= e.qmt_time:
+            raise ValueError("快照未提交或时间不符")
+
+        def record(filename: str, key: str) -> dict:
+            bid, _, size, _ = manifest["files"]["reports/strategy_m/" + filename]
+            packed = sink._get_blob("B_" + bid)
+            if not packed:
+                raise ValueError("缺本轮 M 文件")
+            body = zlib.decompress(base64.b64decode(packed, validate=True))
+            if len(body) != size or hashlib.sha256(body).hexdigest()[:32] != bid:
+                raise ValueError("M 文件校验失败")
+            obj = json.loads(body)
+            rows = [row for row in obj[key] if row["signal_date"] == run.target]
+            if obj["strategy_leg"] != "M" or len(rows) != 1 or rows[0]["strategy_leg"] != "M":
+                raise ValueError("M 日期或策略不唯一")
+            return rows[0]
+
+        signal = record("m_signals_recent.json", "signals")
+        result = record("m_signal_runs_recent.json", "runs")
+        diag = signal["diagnostics"]
+        if not (begin <= result["started_at"] <= result["generated_at"] <= end
+                and signal["generated_at"] == result["generated_at"]
+                and signal["planned_buy_date"] == action
+                and signal["status"] == result["status"] == "NO_CANDIDATE"
+                and signal["candidates"] == [] and result["candidates"] == 0
+                and signal["m_version"] == result["m_version"] == diag["version"]
+                and diag["mood"] == result["mood"] and math.isfinite(diag["mood"])
+                and diag["n20_limit_up"] == result["n20_limit_up"]
+                and type(diag["n20_limit_up"]) is int and diag["n20_limit_up"] >= 0
+                and isinstance(diag["mood_ok"], bool) and isinstance(diag["n20_ok"], bool)
+                and isinstance(diag["rejects"], dict)):
+            raise ValueError("M 信号与运行记录不符或存在候选")
+        summary = "M 20cm强势接力：已计算｜昨日涨停今日平均%.2f%%｜20cm涨停%d只｜候选0只" % (
+            diag["mood"] * 100, diag["n20_limit_up"])
+        if [x.payload for x in lines if x.payload.startswith("┃ ③ M ")] != ["┃ ③ " + summary]:
+            raise ValueError("M 汇总缺失或不符")
+        del signal["generated_at"], result["generated_at"], result["started_at"]
+        return signal, result
+    raise ValueError("未找到本轮 M 已提交快照")
+
+
+def _verify_missing_m(entries: list[Entry], old: Run, new: Run, action: str,
+                      left: list[str], right: list[str]) -> bool:
+    """仅补证单侧整对缺失的零候选日志。保留原文，其他行（含顺序）必须严格一致。"""
+    if old.steps_total != 13 or new.steps_total != 13:
+        return False
+    short, full = sorted((left, right), key=len)
+    if len(full) != len(short) + 2 or any(_M_PREFIX in x for x in short):
+        return False
+    if len(full) < 4 or not full[-4].startswith("A/C候选分布：") or not STOP_DECISION.search(full[-1]):
+        return False
+    if full[:-3] + full[-1:] != short or not all(x.startswith(_M_PREFIX) for x in full[-3:-1]):
+        return False
+    first = _m_snapshot(entries, old, action)
+    second = _m_snapshot(entries, new, action)
+    if json.dumps(first, sort_keys=True, allow_nan=False) != json.dumps(second, sort_keys=True, allow_nan=False):
+        return False
+    d = first[0]["diagnostics"]
+    summary = "M 信号 %s：昨日涨停今日平均 %.2f%%，20cm 涨停 %d 只，候选 0 只" % (
+        old.target, d["mood"] * 100, d["n20_limit_up"])
+    detail = json.dumps({k: d[k] for k in ("rejects", "mood_ok", "n20_ok")}, ensure_ascii=False)
+    return full[-3:-1] == [_M_PREFIX + summary, _M_PREFIX + detail]
+
+
 def check(entries: list[Entry], release: str | None = None, *,
           confirm3_reference: dict | None = None, retire_e_reference: dict | None = None,
           open_days: dict[str, bool] | None = None) -> Report:
@@ -609,6 +713,17 @@ def check(entries: list[Entry], release: str | None = None, *,
             return _finish(out, fails + ["三笔确认迁移基准校验失败：%s" % exc], pending)
         out.append("  按已批准的迁移核对：新增三笔确认、移除未启动的 D，其他结果逐行比较。")
         out.append("  原判定：" + old.stop_decision)
+    m_verified = False
+    if (old.steps_total == new.steps_total == 13 and not any(_M_PREFIX in x for x in old_res + new_res)
+            and RENAMED_M_STEP[1] in old.steps_done):
+        fails.append("双方均缺 M 结果行")
+        out.append("  ❌ 双方均缺 M 结果行，不能相互印证")
+    if old_res != new_res and dates and not intraday and not (retire_e_reference or confirm3_reference):
+        try:
+            m_verified = _verify_missing_m(entries, old, new, dates[1], old_res, new_res)
+        except (ValueError, KeyError, TypeError, IndexError, AttributeError, OverflowError, zlib.error) as exc:
+            # 不打印可能含账户信息的快照内容；证据缺损，仍按原始差异判失败。
+            out.append("  ⚠️ M 快照补证失败（%s），保留原始差异" % type(exc).__name__)
     for label, a, b in (("%d 步名单" % len(expected_steps), expected_steps, new.steps_done),
                         ("⑬停手判定", [expected_stop], [new.stop_decision]),
                         ("各步结果行", old_res, new_res),
@@ -616,6 +731,9 @@ def check(entries: list[Entry], release: str | None = None, *,
         if not a or a == [""]:
             fails.append("换版前缺%s" % label)
             out.append("  ❌ %s：换版前那次没有这一项" % label)
+        elif label == "各步结果行" and m_verified:
+            side = "换版前" if len(a) < len(b) else "换版后"
+            out.append("  ✅ 各步结果核对通过：%s缺两行 M 日志，双侧实盘快照、运行记录、候选汇总和两行复算一致（无候选），其余结果逐行一致" % side)
         elif a == b:
             shown = "：%s" % a[0] if label == "⑬停手判定" else "（%d 行）" % len(a)
             out.append("  ✅ %s 一致%s" % (label, shown))

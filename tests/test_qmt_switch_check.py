@@ -1,7 +1,11 @@
 """QMT 换版核对（tools/qmt_switch_check.py，2026-11-26）：换版后补跑的收盘流水线和换版前逐项对比。"""
 from __future__ import annotations
 
+import base64
+import hashlib
 import io
+import json
+import zlib
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -650,6 +654,103 @@ class CalendarAndReleaseTests(unittest.TestCase):
         real = qsc.load_open_days()
         self.assertIs(real.get("20261219"), False)
         self.assertIs(real.get("20261218"), True)
+
+
+class MStateCheckTests(unittest.TestCase):
+    """夹具包含真实格式的分片、摘要、提交指针，走同一套只读日志解析。"""
+
+    def sample(self, hour, *, missing=False, fault=""):
+        def t(mmss):
+            return "2026-12-18 %s:%s" % (hour, mmss)
+
+        run_lines = named_run("2026-12-18", hour + ":10", with_e=False, stop=OLD_STOP)
+        j = next(i for i, x in enumerate(run_lines) if "[run_strategy_m_signal.py]" in x)
+        a, b = t("11:03"), t("11:09")
+        prefix = "  [run_strategy_m_signal.py] "
+        results = [log(b, prefix + "M 信号 20261218：昨日涨停今日平均 3.01%，20cm 涨停 13 只，候选 0 只"),
+                   log(b, prefix + '{"rejects": {}, "mood_ok": false, "n20_ok": false}')]
+        if fault == "partial":
+            results = results[:1]
+        elif missing:
+            results = []
+        run_lines[j-1:j+1] = [log(a, "执行: python -u -B /A_System/scripts/run_strategy_m_signal.py --signal-date 20261218"),
+                              *results, log(b, "run_strategy_m_signal.py 完成，用时6秒"), run_lines[j-1]]
+        run_lines.insert(-3, "┃ ③ M 20cm强势接力：已计算｜昨日涨停今日平均3.01%｜20cm涨停13只｜候选0只")
+        diag = dict(mood=0.03012, mood_samples=50, n20_limit_up=13, mood_ok=False,
+                    n20_ok=False, rejects={}, version="v1")
+        info = dict(strategy_leg="M", signal_date="20261218", status="NO_CANDIDATE", m_version="v1", generated_at=b)
+        signal = dict(info, planned_buy_date="20261221", candidates=[], diagnostics=diag)
+        result = dict(info, candidates=0, started_at=a, mood=diag["mood"], n20_limit_up=13)
+        if fault == "diag":
+            diag["mood_samples"] += 1
+        if fault == "run":
+            result["candidates"] = 1
+        if fault == "candidate":
+            signal["candidates"] = [{"ts_code": "000001.SZ"}]
+        if fault == "stale":
+            signal["generated_at"] = result["generated_at"] = t("10:00")
+        if fault == "wrong_day":
+            signal["signal_date"] = result["signal_date"] = "20261217"
+        if fault == "wrong_action":
+            signal["planned_buy_date"] = "20261222"
+        if fault == "other_step":
+            run_lines = [x.replace("A=4，C=0", "A=5，C=0") for x in run_lines]
+        if fault == "summary":
+            run_lines = [x.replace("20cm涨停13只", "20cm涨停12只") for x in run_lines]
+        state = "[A_SYSTEM_STATE %s] " % ("shadow" if fault == "shadow" else "live")
+        at = t("13:26")
+
+        def blob(kind, obj):
+            raw = json.dumps(obj).encode()
+            packed = base64.b64encode(zlib.compress(raw))
+            ident = hashlib.sha256(raw if kind == "B" else packed).hexdigest()[:32]
+            if fault == "damaged" and kind == "B":
+                ident = "0" * 32
+            mid = len(packed) // 2
+            for n, data in enumerate((packed[:mid], packed[mid:]), 1):
+                run_lines.append(head(at, f"{state}{kind} {ident} {n}/2 " + data.decode()))
+            return [ident, 0, len(raw), 0]
+
+        files = {}
+        for name, key, data in [("m_signals_recent", "signals", signal), ("m_signal_runs_recent", "runs", result)]:
+            obj = {"strategy_leg": "M", key: [data] * (2 if fault == "duplicate" else 1)}
+            files["reports/strategy_m/" + name + ".json"] = blob("B", obj)
+        pointer = blob("M", {"saved_at": at, "files": files})[0]
+        if fault != "uncommitted":
+            run_lines.append(head(at, state + "C " + pointer))
+        return run_lines + plan_box(t("35:00"), with_e=False, first="其他标的" if fault == "plan" else "同一标的")
+
+    def verify(self, old, new):
+        lines = [head("2026-12-18 15:00:00", "[A_SYSTEM] started: mode=live release=old")]
+        lines += old + switch("2026-12-18", "16:05:00", release="new") + new
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "day.log"
+            path.write_text("\n".join(lines), encoding="utf-8")
+            entries = qsc.read_entries([path])
+            before = [e.payload for e in entries]
+            report = qsc.check(entries, "new")
+            self.assertEqual(before, [e.payload for e in entries])
+            return report
+
+    def test_one_missing_pair_verified_in_either_direction(self):
+        for missing in (True, False):
+            with self.subTest(missing=missing):
+                r = self.verify(self.sample("15", missing=missing), self.sample("16", missing=not missing))
+                self.assertEqual(r.code, 0, r.lines)
+                self.assertIn("缺两行 M 日志", "\n".join(r.lines))
+
+    def test_incomplete_ambiguous_or_contradictory_evidence_fails(self):
+        for fault in ("partial", "diag", "run", "candidate", "stale", "wrong_day", "wrong_action",
+                      "duplicate", "summary", "shadow", "damaged", "uncommitted", "other_step", "plan"):
+            with self.subTest(fault=fault):
+                r = self.verify(self.sample("15", missing=True, fault=fault), self.sample("16"))
+                self.assertEqual(r.code, 1, r.lines)
+        self.assertEqual(self.verify(self.sample("15", missing=True), self.sample("16", missing=True)).code, 1)
+
+    def test_wrong_printed_diagnostics_never_corrected_from_snapshot(self):
+        new = [x.replace('"mood_ok": false', '"mood_ok": true') for x in self.sample("16")]
+        for missing in (True, False):
+            self.assertEqual(self.verify(self.sample("15", missing=missing), new).code, 1)
 
 
 if __name__ == "__main__":
