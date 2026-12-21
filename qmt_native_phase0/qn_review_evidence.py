@@ -23,7 +23,8 @@ TRACK = "reports/execution_tracking/"
 SUMMARY = TRACK + "trade_completion_summary.csv"
 ACCOUNT = TRACK + "account_daily.csv"
 PLANS = TRACK + "trade_execution_plan.csv"
-FILES = (DB, SUMMARY, ACCOUNT, PLANS)
+POSITIONS = "data/processed/positions.json"
+FILES = (DB, SUMMARY, ACCOUNT, PLANS, POSITIONS)
 TERMINAL = {"FILLED", "REJECTED", "CANCELLED"}
 CASH = re.compile(r"(\d{4}-\d\d-\d\d) (09:[12]\d:\d\d) .*实盘定仓：.*可用资金([0-9.]+)元，总资产([0-9.]+)元")
 

@@ -20,6 +20,7 @@ from qmt_native_phase0.qn_execution_review import (
 )
 from qmt_native_phase0.qn_review_evidence import (
     DB,
+    POSITIONS,
     auction_review,
     disk_snapshot,
     observations,
@@ -192,12 +193,13 @@ def test_cutoff_protection_takeprofit_and_cross_release():
     assert bad["issues"] and bad["price_edge"] is None
 
 
-def test_snapshot_integrity_and_cutoff(tmp_path):
+@pytest.mark.parametrize("file_key", [DB, POSITIONS])
+def test_snapshot_integrity_and_cutoff(tmp_path, file_key):
     raw = b"example"
     packed = base64.b64encode(zlib.compress(raw))
     bid = hashlib.sha256(raw).hexdigest()[:32]
     content = json.dumps(
-        dict(saved_at="2026-12-15 16:00:00", release="build-1", files={DB: [bid, 1, len(raw), 1]})
+        dict(saved_at="2026-12-15 16:00:00", release="build-1", files={file_key: [bid, 1, len(raw), 1]})
     )
     m = base64.b64encode(zlib.compress(content.encode()))
     mid = hashlib.sha256(m).hexdigest()[:32]
@@ -207,13 +209,13 @@ def test_snapshot_integrity_and_cutoff(tmp_path):
     with pytest.raises(ValueError):
         observations(tmp_path, DAY, bodies=True)
     path.write_text(log + f"[A_SYSTEM_STATE live] C {mid}\n")
-    assert observations(tmp_path, DAY, bodies=True)[2][DB] == raw
+    assert observations(tmp_path, DAY, bodies=True)[2][file_key] == raw
     folder = tmp_path / "state" / "live"
     folder.mkdir(parents=True)
     (folder / "pointer.json").write_text(json.dumps(dict(Pointer=mid)))
     (folder / ("M_" + mid)).write_bytes(m)
     (folder / ("B_" + bid)).write_bytes(packed)
-    assert disk_snapshot(tmp_path, DAY)[1][DB] == raw
+    assert disk_snapshot(tmp_path, DAY)[1][file_key] == raw
     with pytest.raises(ValueError):
         disk_snapshot(tmp_path, "20261214")
     (folder / ("B_" + bid)).write_bytes(base64.b64encode(zlib.compress(b"bad")))
@@ -362,6 +364,11 @@ def test_dual_match_shared_cash_missing_input_and_attribution():
             v = r[model]
             assert v["gross_edge"] == pytest.approx(v["quantity_edge"] + v["buy_edge"] + v["sell_edge"])
 
+    a.update(external_exit=True, sell_edge=None)
+    external, regular = dual_match(report, bars, funds, config)
+    assert "gross_edge" not in external["standard"] and "sell_edge" not in external["conservative"]
+    assert "gross_edge" in regular["standard"]
+
 
 def test_metadata_cache_is_optional_and_rechecked(tmp_path):
     log = tmp_path / "XtClient_FormulaOutput_20261214.log"
@@ -428,3 +435,130 @@ def test_external_failure_replaces_latest_and_keeps_existing_archive(tmp_path, m
     assert latest == dict(status="ERROR", reason="ValueError", asof=DAY)
     assert "sensitive" not in capsys.readouterr().out
     assert (folder / "execution_review_20261214.json").is_file()
+
+
+def outside_input(leg="A"):
+    from qmt_native_phase0.qn_execution_review import BROKER_EXIT_SOURCE
+
+    t = trade(strategy_leg=leg, trade_key="one", entry_plan_source="BACKFILLED",
+              execution_status="已平仓", exit_date="20261216", exit_fill_amount=132000,
+              exit_filled_qty=6000, exit_other_filled_qty=6000, exit_other_fill_amount=132000,
+              exit_remaining_qty=0, benchmark_close=21)
+    orders = [order(leg=leg), order(leg=leg, day=t["exit_date"], side="SELL",
+                                   status="CANCELLED", qty=0, amount=0)]
+    parts = [
+        dict(order_id="private-id-" + str(n), buy_date=DAY, sell_date=t["exit_date"],
+             strategy_leg=leg, ts_code=CODE, entry_shares=n, sell_price=22, status="closed",
+             broker_confirmed_absent=True, ghost_clear_source="逐票同步-账户心跳",
+             broker_confirmed_absent_at="2026-12-16 10:15:00",
+             sell_price_backfilled_at="2026-12-16 15:01:01", sell_price_source=BROKER_EXIT_SOURCE,
+             sell_price_evidence=dict(broker_sell_qty=6000, broker_sell_amount=132000,
+                                      broker_order_ids=["private-ticket"], local_applied_qty_before=0),
+             exit_fills_by_date={"20261216": dict(qty=n, amount=n * 22)})
+        for n in (5000, 1000)
+    ]
+    return t, orders, parts
+
+
+def outside_review(monkeypatch, t, orders, parts):
+    import qmt_native_phase0.qn_execution_review as audit
+
+    flat = dict(position_count=0, total_asset=135000, available_cash=135000)
+    accounts = [sample_account(), sample_account(date="20261216", **flat),
+                sample_account(date="20261217", **flat)]
+    files = {audit.DB: b"", audit.SUMMARY: b"summary", audit.ACCOUNT: b"daily"}
+    if parts is not None:
+        files[audit.POSITIONS] = json.dumps(parts).encode()
+    monkeypatch.setattr(audit, "parse_intents", lambda *_: orders)
+    monkeypatch.setattr(audit, "ClosingPrices", lambda *_: lambda *_: (21.5, 20.4))
+    monkeypatch.setattr(audit, "rows", lambda payload: {b"summary": [t], b"daily": accounts, b"": []}[payload])
+    return audit.review("20261217", files, {}, {}, None, 1000)
+
+
+@pytest.mark.parametrize("leg", ["A", "L", "E"])
+def test_external_exit_once_per_stock_from_exit_day(monkeypatch, tmp_path, leg):
+    from research.execution_review import export_tables
+
+    t, orders, parts = outside_input(leg)
+    original = json.dumps((t, orders, parts))
+    result = outside_review(monkeypatch, t, orders, parts)
+    assert original == json.dumps((t, orders, parts))
+    assert result["external_exits"] == [
+        dict(entry=DAY, day="20261216", leg=leg, code=CODE, qty=6000, amount=132000)
+    ]
+    assert "private" not in json.dumps(result)
+    assert not any(r["issues"] for r in result["account"])
+    field = "l_market_value" if leg == "L" else "ace_market_value"
+    assert [r[field] for r in result["account"]] == [122400, 0, 0]
+    assert result["orders"] + result["legacy_orders"] == orders
+    if leg == "E":
+        assert not result["orders"] and not result["trades"] and not result["versions"]
+        assert result["legacy_orders"] == orders and result["auction"][0]["legs"] == ["E"]
+    else:
+        row, = result["trades"]
+        assert row["external_exit"] and row["closed"] and row["sell_release"] == "系统外卖出"
+        assert row["sell_vwap"] == 22 and row["gross"] == 3000 and not row["issues"]
+        assert row["price_edge"] is None and row["sell_edge"] is None
+        version, = result["versions"]
+        assert version["external_closed"] == 1 and version["closed"] == version["same_release_closed"] == 0
+    export_tables(result, tmp_path)
+    assert "132000" in (tmp_path / "系统外卖出.csv").read_text(encoding="utf-8-sig")
+    assert all("private" not in p.read_text(encoding="utf-8-sig") for p in tmp_path.glob("*.csv"))
+
+
+@pytest.mark.parametrize("bad", [
+    "missing", "incomplete", "unconfirmed", "sold_by_system", "wrong_day", "future", "duplicate",
+    "different_leg", "different_stock", "wrong_entry", "partial", "mismatch", "bad_fill",
+    "wrong_amount", "pending", "mixed", "bad_buy", "missing_qty",
+])
+def test_unconfirmed_external_exit_still_reports_differences(monkeypatch, bad):
+    t, orders, parts = outside_input()
+    first = parts[0]
+    if bad == "missing":
+        parts = None
+    elif bad == "incomplete":
+        parts.pop()
+    elif bad == "unconfirmed":
+        first["broker_confirmed_absent"] = False
+    elif bad == "sold_by_system":
+        first["sell_price_source"] = "QMT当天系统卖单成交（逐票同步关仓后补价）"
+    elif bad == "wrong_day":
+        first["sell_date"] = "20261217"
+    elif bad == "future":
+        first["sell_price_backfilled_at"] = "2026-12-18 08:00:00"
+    elif bad == "duplicate":
+        first["order_id"] = parts[1]["order_id"]
+    elif bad == "different_leg":
+        first["strategy_leg"] = "M"
+    elif bad == "different_stock":
+        first["ts_code"] = "300001.SZ"
+    elif bad == "wrong_entry":
+        first["buy_date"] = "20261214"
+    elif bad == "partial":
+        first["sell_price_evidence"]["local_applied_qty_before"] = 100
+    elif bad == "mismatch":
+        first["sell_price_evidence"]["broker_sell_amount"] += 1
+    elif bad == "bad_fill":
+        first["exit_fills_by_date"]["20261216"]["qty"] -= 1
+    elif bad == "wrong_amount":
+        t["exit_fill_amount"] -= 1
+    elif bad == "pending":
+        orders[-1]["status"] = "SUBMITTED"
+    elif bad == "mixed":
+        orders[-1].update(qty=100, amount=2200)
+    elif bad == "bad_buy":
+        orders[0]["amount"] -= 1
+    elif bad == "missing_qty":
+        first["sell_price_evidence"].pop("broker_sell_qty")
+    result = outside_review(monkeypatch, t, orders, parts)
+    assert not result["external_exits"]
+    assert "卖方委托与成交不一致" in result["trades"][0]["issues"]
+    assert all("成交数量与持仓不符" in r["issues"] for r in result["account"][1:])
+    assert all(r["corrected_by"] == {} for r in result["account"][1:])
+
+
+def test_ambiguous_exit_cannot_be_reused_by_another_leg():
+    from qmt_native_phase0.qn_execution_review import external_exits
+
+    t, orders, parts = outside_input()
+    assert not external_exits(json.dumps(parts).encode(), [t, dict(t, strategy_leg="E")], orders, "20261217")

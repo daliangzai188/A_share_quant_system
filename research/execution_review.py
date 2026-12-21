@@ -188,7 +188,7 @@ def dual_match(result, bars, funds, config):
                     evidence=f["evidence"],
                     completion=amount / t["target"],
                 )
-                if n and t["closed"]:
+                if n and t["closed"] and not t.get("external_exit"):
                     sim = amount / n
                     reference = t["sell_reference"]
                     rec.update(
@@ -222,8 +222,8 @@ def export_tables(report, folder):
             "trades",
         ),
         "版本统计": (
-            "version leg entries unresolved frozen completion closed same_release_closed same_release_edge buy_edge",
-            "开仓版本 策略 开仓笔数 待核对 有冻结目标笔数 加权完成率 已平笔数 同版本平仓笔数 同版本双边价差贡献 买入价差贡献",
+            "version leg entries unresolved frozen completion closed external_closed same_release_closed same_release_edge buy_edge",
+            "开仓版本 策略 开仓笔数 待核对 有冻结目标笔数 加权完成率 程序已平笔数 系统外已平笔数 同版本平仓笔数 同版本双边价差贡献 买入价差贡献",
             "versions",
         ),
         "竞价冻结": (
@@ -241,6 +241,16 @@ def export_tables(report, folder):
             "day time leg code side version price requested status qty amount reason",
             "日期 申请时间 策略 代码 方向 版本 限价 申请股数 终态 成交股数 成交额 原因分类",
             "orders",
+        ),
+        "旧E委托核对": (
+            "day time leg code side version price requested status qty amount reason",
+            "日期 申请时间 策略 代码 方向 版本 限价 申请股数 终态 成交股数 成交额 原因分类",
+            "legacy_orders",
+        ),
+        "系统外卖出": (
+            "entry day leg code qty amount",
+            "买入日 卖出日 策略 代码 卖出股数 卖出金额",
+            "external_exits",
         ),
         "分钟验证": (
             "day leg code status actual auction_qty standard.qty conservative.qty sensitive "

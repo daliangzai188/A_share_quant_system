@@ -7,12 +7,14 @@ import json
 import os
 import re
 from collections import Counter, defaultdict
+from datetime import datetime
 from pathlib import Path
 
 from qmt_native_phase0.qn_review_evidence import (
     ACCOUNT,
     DB,
     PLANS,
+    POSITIONS,
     SUMMARY,
     TERMINAL,
     auction_review,
@@ -26,6 +28,7 @@ from qmt_native_phase0.qn_review_evidence import (
 from src.portfolio_ace_m import ALL_LEGS as ACTIVE
 
 UNKNOWN = "未知"
+BROKER_EXIT_SOURCE = "券商当天全部卖出成交（含手动卖出），接口核对股数一致且券商已无持仓"
 
 
 class ClosingPrices:
@@ -66,7 +69,100 @@ def consolidate(items, fields):
     return result
 
 
-def close_values(account, trades, intents, price):
+def _matches_external_exit(parts, trade, asof):
+    """逐片核对。券商整票成交额在各片重复保存，不能相加。"""
+    day = trade["exit_date"]
+    qty = shares(trade["entry_filled_qty"])
+    amount = number(trade["exit_fill_amount"])
+    if not (
+        parts and qty and amount and trade["entry_date"] < day <= asof
+        and trade.get("execution_status") == "已平仓"
+        and shares(trade["exit_filled_qty"]) == qty
+        and shares(trade["exit_remaining_qty"]) == 0
+        and shares(trade["exit_other_filled_qty"]) == qty
+        and abs(number(trade["exit_other_fill_amount"]) - amount) <= 0.011
+    ):
+        return False
+    seen = set()
+    total_qty, total_amount = 0, 0.0
+    for pos in parts:
+        # 仅接受逐票同步结案后由券商全量卖出成交补记的路径，排除程序卖单补价。
+        if not (
+            pos.get("status") == "closed" and pos.get("sell_date") == day
+            and pos.get("broker_confirmed_absent") is True
+            and str(pos.get("ghost_clear_source", "")).startswith("逐票同步-")
+            and pos.get("sell_price_source") == BROKER_EXIT_SOURCE
+            and pos.get("order_id") and pos["order_id"] not in seen
+        ):
+            return False
+        seen.add(pos["order_id"])
+        absent = datetime.strptime(pos["broker_confirmed_absent_at"], "%Y-%m-%d %H:%M:%S")
+        filled = datetime.strptime(pos["sell_price_backfilled_at"], "%Y-%m-%d %H:%M:%S")
+        if absent.strftime("%Y%m%d") != day or filled < absent or filled.strftime("%Y%m%d") > asof:
+            return False
+        evidence = pos["sell_price_evidence"]
+        ledger = pos["exit_fills_by_date"]
+        n = shares(pos["entry_shares"])
+        if not (
+            n and set(ledger) == {day} and shares(ledger[day]["qty"]) == n
+            and shares(evidence["local_applied_qty_before"]) == 0
+            and shares(evidence["broker_sell_qty"]) == qty
+            and abs(number(evidence["broker_sell_amount"]) - amount) <= 0.011
+        ):
+            return False
+        value = number(ledger[day]["amount"])
+        if not value or abs(number(pos["sell_price"]) * n - value) > 0.011:
+            return False
+        total_qty += n
+        total_amount += value
+    return total_qty == qty and abs(total_amount - amount) <= 0.011
+
+
+def external_exits(payload, trades, intents, asof):
+    """仅为只读复核提供独立的系统外卖出证据，不构造委托，不修改成交总账。"""
+    if not payload:
+        return {}
+    positions = json.loads(payload.decode("utf-8-sig"))
+    if not isinstance(positions, list) or not all(isinstance(p, dict) for p in positions):
+        raise ValueError("持仓快照格式错误")
+    parts = defaultdict(list)
+    for pos in positions:
+        parts[pos.get("buy_date"), pos.get("strategy_leg"), pos.get("ts_code")].append(pos)
+    # 券商证据按股票和日期归集。同日同票有其他退出、系统成交或不确定委托时不自动归属。
+    exits = Counter((t["exit_date"], t["ts_code"]) for t in trades if t["exit_date"])
+    blocked = {
+        (i["day"], i["code"]) for i in intents
+        if i["side"] == "SELL" and (i["qty"] or i["status"] not in TERMINAL)
+    }
+    buys = defaultdict(list)
+    for i in intents:
+        if i["side"] == "BUY":
+            buys[i["day"], i["leg"], i["code"]].append(i)
+    result = {}
+    for t in trades:
+        day, leg, code = t["exit_date"], t["strategy_leg"], t["ts_code"]
+        key = t["entry_date"], leg, code
+        if leg not in ACTIVE + ("E",) or exits[day, code] != 1 or (day, code) in blocked:
+            continue
+        if not parts.get(key) or not buys[key] or any(i["status"] not in TERMINAL for i in buys[key]):
+            continue
+        qty = shares(t["entry_filled_qty"])
+        if sum(i["qty"] for i in buys[key]) != qty:
+            continue
+        if abs(sum(i["amount"] for i in buys[key]) - number(t["entry_fill_amount"])) > 0.011:
+            continue
+        try:
+            verified = _matches_external_exit(parts[key], t, asof)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            # 可选补证缺项或无效时，沿用原始委托与成交差异告警，绝不冲减股数。
+            verified = False
+        if verified:
+            result[key] = dict(entry=t["entry_date"], day=day, leg=leg, code=code,
+                               qty=qty, amount=number(t["exit_fill_amount"]))
+    return result
+
+
+def close_values(account, trades, intents, price, external=()):
     """按收盘持有数量重建；三方自洽才写更正值。手工仓、部分退出等歧义全部保留原值。"""
     day = account["date"]
     record = dict(account)
@@ -80,6 +176,9 @@ def close_values(account, trades, intents, price):
         if i["status"] not in TERMINAL:
             problems.add("委托未终态")
         confirmed[i["leg"], i["code"]] += i["qty"] * (1 if i["side"] == "BUY" else -1)
+    for sale in external:
+        if sale["day"] <= day:
+            confirmed[sale["leg"], sale["code"]] -= sale["qty"]
     for j in trades:
         if j["entry_date"] > day or (j["exit_date"] and j["exit_date"] <= day):
             continue
@@ -127,7 +226,7 @@ def release(items):
     return next(iter(versions)) if len(versions) == 1 else ("跨版本" if versions else UNKNOWN)
 
 
-def trade_row(t, grouped, price, budget, asof):
+def trade_row(t, grouped, price, budget, asof, *, external=False):
     leg, code, day = t["strategy_leg"], t["ts_code"], t["entry_date"]
     exit_day = t["exit_date"]
     buys = grouped[day, leg, code, "BUY"]
@@ -144,7 +243,8 @@ def trade_row(t, grouped, price, budget, asof):
         qty=n,
         amount=value,
         buy_release=release(buys),
-        sell_release=release(sells),
+        sell_release="系统外卖出" if external else release(sells),
+        external_exit=external,
         issues=issues,
         closed=False,
         target=None,
@@ -160,6 +260,8 @@ def trade_row(t, grouped, price, budget, asof):
         ("买", buys, n, value),
         ("卖", sells, shares(t["exit_filled_qty"]), number(t["exit_fill_amount"])),
     ]:
+        if side == "卖" and external:
+            continue  # 该笔已与券商成交和逐片持仓独立核对，不要求程序卖单。
         if sum(i["qty"] for i in orders) != q or abs(sum(i["amount"] for i in orders) - gross) > 0.011:
             issues.append(side + "方委托与成交不一致")
         if any(i["status"] not in TERMINAL for i in orders):
@@ -217,11 +319,11 @@ def trade_row(t, grouped, price, budget, asof):
             close=out[1],
             sell_vwap=sell / n,
             gross=round(sell - value, 4),
-            sell_edge=round(sell - n * benchmark, 4),
+            sell_edge=None if external else round(sell - n * benchmark, 4),
             close_edge=round(sell - n * out[1], 4),
             date_match=(exit_day == t["planned_exit_date"]),
         )
-        if not issues:
+        if not issues and not external:
             row["price_edge"] = round(row["buy_edge"] + row["sell_edge"], 4)
     elif shares(t["exit_filled_qty"]):
         issues.append("部分退出待核对")
@@ -249,6 +351,7 @@ def by_version(records):
                 if planned
                 else None,
                 closed=len(settled),
+                external_closed=sum(bool(r.get("external_exit")) for r in usable),
                 same_release_closed=len(same),
                 same_release_edge=round(sum(r["price_edge"] for r in same), 4) if same else None,
                 buy_edge=round(sum(r["buy_edge"] for r in usable), 4) if usable else None,
@@ -283,8 +386,10 @@ def review(day, files, history, cash, raw, buffer):
     grouped = defaultdict(list)
     for i in intents:
         grouped[i["day"], i["leg"], i["code"], i["side"]].append(i)
+    verified = external_exits(files.get(POSITIONS), positions, intents, day)
     trades = [
-        trade_row(t, grouped, price, plans.get((t["trade_key"],)), day)
+        trade_row(t, grouped, price, plans.get((t["trade_key"],)), day,
+                  external=(t["entry_date"], t["strategy_leg"], t["ts_code"]) in verified)
         for t in positions
         if t["strategy_leg"] in ACTIVE
     ]
@@ -314,7 +419,7 @@ def review(day, files, history, cash, raw, buffer):
             missing.append(
                 dict(day=key[0], leg=key[1], code=key[2], reason="计划无意图记录", release=UNKNOWN)
             )
-    checks = [close_values(accounts[d], positions, intents, price) for d in sorted(accounts) if d[0] <= day]
+    checks = [close_values(accounts[d], positions, intents, price, verified.values()) for d in sorted(accounts)]
     return dict(
         asof=day,
         trades=trades,
@@ -323,6 +428,8 @@ def review(day, files, history, cash, raw, buffer):
         missing=missing,
         auction=auction_review(intents, cash, buffer),
         orders=[i for i in intents if i["leg"] in ACTIVE],
+        legacy_orders=[i for i in intents if i["leg"] == "E"],
+        external_exits=list(verified.values()),
     )
 
 

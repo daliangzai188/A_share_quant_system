@@ -356,13 +356,24 @@ class DailyCheckTests(unittest.TestCase):
         ack = active_acknowledgements(section["acknowledged"], "20261012")
         # 2026-12-03临时复核（L首选920092.BJ漏单，执行问题已修复）登记到年度复核2027-01-02
         self.assertEqual(list(ack), ["factor_health:A", "shadow_3m", "warn2:leg:A", "warn2:leg:M", "warn2:all",
-                                     "alignment:l_missing:20261203:920092.BJ"])
+                                     "m_early:window", "alignment:l_missing:20261203:920092.BJ"])
         # 2026-11-11临时复核登记的3个月线到2026-12-11复查日恢复提醒，A腿两项、M和全部策略的登记仍在
         self.assertEqual(list(active_acknowledgements(section["acknowledged"], "20261211")),
                          ["factor_health:A", "warn2:leg:A", "warn2:leg:M", "warn2:all",
-                          "alignment:l_missing:20261203:920092.BJ"])
+                          "m_early:window", "alignment:l_missing:20261203:920092.BJ"])
         # 2026-11-13策略复核（中级警告A腿）、2026-11-27策略复核（M、全部策略）维持现行，到年度复核2027-01-02恢复提醒
         self.assertEqual(list(active_acknowledgements(section["acknowledged"], "20270104")), [])
+
+    def test_m_window_review_is_specific_and_expires_at_annual_review(self):
+        config = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        entries = config["review_triggers"]["acknowledged"]
+        self.assertEqual([i["reviewed_on"] for i in entries if i["key"] == "m_early:window"], ["2026-12-21"])
+        for day in ("20261221", "20270101"):
+            active = active_acknowledgements(entries, day)
+            self.assertIn("m_early:window", active)
+            self.assertNotIn("m_early:streak", active)
+            self.assertNotIn("m_solo_early:window", active)
+        self.assertNotIn("m_early:window", active_acknowledgements(entries, "20270102"))
 
 
 class WeeklyReportAcknowledgementTests(unittest.TestCase):
