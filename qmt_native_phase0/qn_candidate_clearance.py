@@ -8,16 +8,22 @@ from pathlib import Path
 import re
 
 from qmt_native_phase0.qn_c_risk_evidence import AUDIT_OK, BJ, HISTORY_START, _date, _need
-from qmt_native_phase0.qn_candidate_rules import AUDIT, DISTRESS, FALSE, NON_ISSUER, ST, clean
+from qmt_native_phase0.qn_candidate_rules import AUDIT, CASE, DISTRESS, EXIT, FALSE, NON_ISSUER, ST, clean
 from qmt_native_phase0.qn_disclosures import available
 
-KINDS = {"correction": FALSE, "court": DISTRESS, "audit": AUDIT, "warning": ST}
-REASONS = frozenset(KINDS.values())
+KINDS = {"correction": FALSE, "court": DISTRESS, "audit": AUDIT, "warning": ST,
+         "investigation": CASE, "listing": EXIT}
+# 立案由原有 case_sources 按案号跟踪，其余事项按公告、风险类别分别跟踪。
+ALL_REASONS = frozenset(KINDS.values())
+REASONS = ALL_REASONS - {CASE}
+CLEARED = "原事项已核销，见逐项解除依据"
 DECISION = re.compile(
     r"(中国证券监督管理委员会(?:[\u4e00-\u9fa5]{2,6}监管局)?|[\u4e00-\u9fa5]{2,5}证监局|中国证监会)"
     r"(?:下发的|出具的|作出的|的)?《?行政处罚决定书》?\(?[〔【\[](20\d\d)[〕】\]](\d{1,6})号"
 )
 UNCERTAIN = re.compile("拟更正|未(?:能|完成|全部|完全)?更正|未完成|仍需|尚需|尚待|尚未|部分更正|无法更正|否认|另案|撤回|更正失败")
+REOPENED = re.compile(r"撤销(?:本次|上述)?行政处罚决定|撤回(?:前述|原|上述)?(?:会计差错)?更正|"
+                      r"决定继续调查|本案另行调查|恢复立案调查|本案尚未结案")
 CORRECTIONS = ("会计差错", "整改报告", "撤销")
 
 
@@ -37,19 +43,36 @@ def verified():
               and record["sources"] and record["proof"], "解除依据不完整")
         for doc in record["sources"] + record["proof"]:
             _date(doc["date"])
-            _need(re.fullmatch(r"AN\d{8,32}", doc["id"]) and doc["id"][2:10] <= doc["date"]
-                  and doc["title"], "解除文书身份不完整")
+            official = (reason == EXIT and doc in record["proof"]
+                        and re.fullmatch(r"CN\d{10}", doc["id"])
+                        and re.fullmatch("[a-f0-9]{64}", doc.get("pdf_sha256", "")))
+            indexed = re.fullmatch(r"AN\d{8,32}", doc["id"]) and doc["id"][2:10] <= doc["date"]
+            _need((indexed or official) and doc["title"], "解除文书身份不完整")
+            if "text_sha256" in doc:
+                _need(re.fullmatch("[a-f0-9]{64}", doc["text_sha256"]), "公告正文摘要无效")
         for doc in record["proof"]:
-            _need(re.fullmatch("[a-f0-9]{64}", doc["text_sha256"]), "未核验解除原文")
+            _need("text_sha256" in doc or doc["id"].startswith("CN"), "未核验解除原文")
+            if reason in (CASE, EXIT):
+                _need(all(a["date"] < doc["date"] for a in record["sources"]), "终局必须晚于原公告")
         if record["lift"]:
             _date(record["lift"])
         else:
-            _need(reason == FALSE, "缺少对应撤警生效日")
+            _need(reason in (FALSE, CASE, EXIT), "缺少对应撤警生效日")
         for doc in record["sources"]:
             key = (code, doc["id"], doc["date"], doc["title"]), reason
             _need(key not in index, "解除文书重复")
             index[key] = record
+    for record in index.values():
+        required = record.get("requires_correction")
+        if required:
+            _need(record["kind"] in ("investigation", "listing") and required == record["proof"][0]["id"]
+                  and (_doc_key(record["code"], record["proof"][0]), FALSE) in index,
+                  "缺少对应处罚的财报更正依据")
     return index
+
+
+def _doc_key(code, doc):
+    return code, doc["id"], doc["date"], doc["title"]
 
 
 def name_history(names, today):
@@ -79,17 +102,34 @@ def _decision(text):
     return None
 
 
+def _periods(text):
+    """区分半年报、季报和年度报告。保留未能完整解析的多期披露供人工核查。"""
+    periods = set()
+    for year, period in re.findall(r"((?:19|20)\d{2})年?(半年度报告|半年报|年度报告|年报|第?[一二三四]季度报告|[一二三四]季报)", text):
+        part = period.lstrip("第")
+        periods.add(year + ("H" if part.startswith("半") else part[0] if "季" in part else "Y"))
+    return sorted(periods)
+
+
 def record_decision(row, text):
     """新处罚只接受发行人确认收到的正式决定，匹配机关、年度和文号，不能仅用同一股票。"""
     title = row["title"].split(":", 1)[-1]
+    body = clean(text)
+    if not NON_ISSUER.search(title) and any(
+            REOPENED.search(line) and not NON_ISSUER.search(line)
+            and not re.search("如果|假设|可能|申请|请求|未撤|不会撤|不予|未决定|尚未决定|是否", line)
+            for line in re.split("[。;！？]", title + "。" + body)):
+        row["resolution_conflict"] = True
     if (row["actor"] != "公司" or FALSE not in row.get("facts", []) or NON_ISSUER.search(title)
             or "行政处罚决定书" not in title or re.search("事先|拟|更正|诉讼|复议|撤销", title)):
         return
-    body = clean(text)
     ref = _decision(body)
     if (ref and not NON_ISSUER.search(body[:450]) and "另案" not in body
             and re.search(r"(?:本公司|上市公司|公司)(?:于|近日|已|年|月|日|\d){0,22}收到.{0,65}行政处罚决定书", body)):
         row["penalty_id"] = list(ref)
+        row["affected_periods"] = _periods(body)
+        row["complex_periods"] = bool(re.search(
+            r"\d{4}年?(?:至|到|、|及|和|与|—|-|~)\d{4}年|(?:季度报告|半年报|半年度报告|年度报告)[、和及](?!\d{4})", body))
 
 
 def _matched(row, doc, text):
@@ -99,6 +139,13 @@ def _matched(row, doc, text):
             or re.search("申请|进展|事先告知|预告|董事会意见|独立意见|法律意见", title)
             or not re.search("会计差错更正|整改报告|撤销.*风险警示", title)
             or _decision(body) != tuple(row["penalty_id"])):
+        return False
+    affected = set(row.get("affected_periods", ()))
+    mentioned = set(_periods(title + "。" + body))
+    # 跨期、更正范围无法逐项核实或期间不符时，须走已核公告关系，不能由泛称“已更正”自动解禁。
+    explicit_years = set(re.findall(r"((?:19|20)\d{2})年", title))
+    if (row.get("complex_periods") or len(affected) != 1 or (mentioned and affected != mentioned)
+            or (explicit_years and explicit_years != {p[:4] for p in affected})):
         return False
     # 不跨段拼接文号、整改意向和不同年度的会计调整。
     for line in re.split("[。;！？]", body):
@@ -145,41 +192,86 @@ def _new_proofs(source, code, buy, observed, aliases, rows, issues):
 
 
 def _confirmed(record, info, today, by_id):
-    """已有人工逐份核验的原件仍按当时披露和生效日裁剪。索引冲突不能用旧记录覆盖。"""
-    for doc in record["proof"]:
+    """只核销已核到的原事项。复用原件时不能跨公告、跨案、跨有效期或覆盖冲突。"""
+    code = record["code"]
+    for doc in record["sources"] + record["proof"]:
         if doc["date"] >= today:
             return False
         for other in by_id.get(doc["id"], []):
-            if ((other["code"], other["date"], other["title"]) != (record["code"], doc["date"], doc["title"])
+            if (_key(other["code"], other) != _doc_key(code, doc)
                     or other["available_at"].replace("-", "")[:8] >= today):
                 return False
+            if (doc.get("text_sha256") and (other.get("body_checked") or other.get("text_sha256"))
+                    and doc["text_sha256"] != other["text_sha256"]):
+                return False
     lift = record["lift"]
-    return not lift or (lift <= today and lift in info["effective_lifts"])
+    if lift and not (lift <= today and lift in info["effective_lifts"]):
+        return False
+    if record.get("requires_correction"):
+        decision = record["proof"][0]
+        correction = verified()[_doc_key(code, decision), FALSE]
+        if (today < _anniversary(decision["date"]) or info["audit"]["disclosed"] <= decision["date"]
+                or not _confirmed(correction, info, today, by_id)):
+            return False
+    return True
+
+
+def _same_financial_decision(row, record, by_id):
+    """收到同案正式处罚终结调查。财报失实仍独立拦截，不凭结案核销财报风险。"""
+    if not row.get("case") or record.get("requires_correction") or record["lift"]:
+        return False
+    original = next(d for d in record["sources"] if d["id"] == row["art"])
+    decision = record["proof"][0]
+    return bool(row.get("text_sha256") and row["text_sha256"] == original.get("text_sha256") and any(
+        doc.get("actor") == "公司" and doc.get("case") == row["case"]
+        and doc.get("text_sha256") == decision["text_sha256"] and FALSE in doc.get("facts", ())
+        for doc in by_id.get(decision["id"], ())
+    ))
 
 
 def apply(source, code, buy, observed, info, events, issues):
     """每轮从原事实重算。每个风险独立核销，解除一项不修改任何其他原因。"""
     for row in events:
-        row.pop("clearance", None)
+        if row.pop("clearance", None) and row.get("history_reason") == CLEARED:
+            row.pop("history_reason")
+            if not row.get("closed_by"):
+                row["active"] = row["level"]
     today = observed.astimezone(BJ).strftime("%Y%m%d")
     audit = info.get("audit") or {}
     if (info.get("active_st") is not False or info.get("pending_st") != ""
-            or "effective_lifts" not in info or audit.get("opinion") != AUDIT_OK
+            or "effective_lifts" not in info
             or not audit.get("disclosed") or audit["disclosed"] >= today
             or info.get("identity_conflict")
             or any(s.startswith(("公告索引待核", "公告未核全", "年审资料不足", "当日非标准",
                                  "旧代码待核", "证券简称待核", "namechange ", "fina_audit ")) for s in issues)):
         return
+    standard = audit.get("opinion") == AUDIT_OK
     by_id = {}
     for row in events:
         by_id.setdefault(row["art"], []).append(row)
+    conflicts = [e for e in events if e["code"] == code and e.get("resolution_conflict")
+                 and e["date"] <= today and e["available_at"].replace("-", "")[:8] <= today]
     pending = []
     for row in events:
         if (row["code"] != code or row["date"] >= today
                 or row["available_at"].replace("-", "")[:8] >= today):
             continue
-        for reason in REASONS.intersection(row.get("facts", ())):
+        for reason in ALL_REASONS.intersection(row.get("facts", ())):
             record = verified().get((_key(code, row), reason))
+            if reason in (CASE, ST, EXIT, FALSE) and any(
+                    e["date"] >= row["date"] and not (
+                        e.get("case") and row.get("case") and e["case"] != row["case"])
+                    for e in conflicts):
+                if reason == CASE and row.get("closed_by"):
+                    row.pop("closed_by")
+                    row["active"] = row["level"]
+                continue
+            if record and any(d["id"] == row["art"] and d.get("text_sha256") for d in record["sources"]):
+                # 新增的原文配对必须尊重本次取证结果，不用旧资料覆盖读取失败或主体冲突。
+                if row.get("body_checked") is False or row.get("actor", "公司") != "公司":
+                    continue
+            if not standard and not (reason == CASE and record and _same_financial_decision(row, record, by_id)):
+                continue
             if reason == FALSE:
                 if _anniversary(row["date"]) > today or audit["disclosed"] <= row["date"]:
                     continue

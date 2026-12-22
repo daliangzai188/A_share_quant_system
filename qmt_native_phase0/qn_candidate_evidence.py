@@ -330,7 +330,8 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
             clearance.record_decision(result, text)
             if attachments:
                 result["attachments"] = attachments
-            if result["kind"] == "补充公告" and not result["facts"] and not attachments:
+            if (result["kind"] == "补充公告" and not result["facts"] and not attachments
+                    and not result.get("resolution_conflict")):
                 result = None
         update = annual_update(title)
         extra = list(observations(title))
@@ -455,7 +456,7 @@ def summarize(code, signal, buy, observed, info, notices, events, issues, source
     clearance.apply(source, code, buy, observed, info, events, issues)
     for item in events:
         if item.get("clearance") and set(item["facts"]) <= item["clearance"].keys():
-            item.update(active=0, history_reason="原事项已核销，见逐项解除依据")
+            item.update(active=0, history_reason=clearance.CLEARED)
         date = item["available_at"].replace("-", "")[:8]
         kind = item["kind"]
         # 历史停牌或风险警示留档。仅凭过往记录不能断定即将停牌或仍然处于 ST。

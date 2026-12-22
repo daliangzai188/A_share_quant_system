@@ -23,7 +23,8 @@ SUBJECT = re.compile("本公司|上市公司|(?<!子)公司(?:A股)?股票|本�
 WATCH = re.compile(
     "停复牌|停牌|现金选择权|收购请求权|配股发行公告|配股提示|吸收合并|风险提示|重大事项公告|"
     "风险警示|终止上市|(?:^|年度)审计报告|非标|否定意见|无法表示意见|持续经营|"
-    "重整|破产|财务造假|虚假记载|行政处罚|立案|结案|终止调查|无法按期披露|无法在法定"
+    "重整|破产|财务造假|虚假记载|行政处罚|立案|结案|终止调查|无法按期披露|无法在法定|"
+    "撤回(?:前述|原|上述)?(?:会计差错)?更正|继续调查|另行调查"
 )
 NON_ISSUER = re.compile(
     "控股股东|实际控制人|实控人|股东个人|子公司|参股公司|关联方|标的公司|交易对方|"
@@ -152,6 +153,27 @@ def _direct(line, title=False):
     return found
 
 
+def _direct_investigation(row, title, body):
+    """收件人全称和简称说明可能隔开“公司”和“收到”。只接受发行人的明确监管决定。"""
+    if ("立案告知书" not in title or NON_ISSUER.search(title)
+            or re.search("处罚|结案|撤销|终止|进展|传闻|澄清|非公司|不予|未收到|未被", title)):
+        return False
+    head = body[:1600]
+    if (not row.get("case") or not row.get("code")
+            or not re.search(r"(?:证券|股票|公司)代码:?" + re.escape(row["code"][:6]) + r"(?!\d)", head[:360])
+            or re.search(r"(?:子公司|股东|实控人|关联方)[^。;]{0,50}收到|未被立案|未对公司立案", head)):
+        return False
+    # 必须同时见到收件、案号和明确的“对公司立案”决定，疑问或条件句不作事实。
+    if not re.search(r"收到中国证券监督管理委员会[^。;]{0,45}立案告知书[^。;]{0,22}证监立案字", head):
+        return False
+    for sentence in re.split(r"[。;！？]", head):
+        if (re.search(r"(?:中国证券监督管理委员会|(?:中国)?证监会)决定对(?:本公司|上市公司|公司)(?:进行)?立案(?:调查)?(?:[,。]|$)", sentence)
+                and not DENIED.search(sentence)
+                and not re.search(r"若|如果|一旦|假如|可能|尚未|并未|担心|能否|是否|拟对|预计", sentence)):
+            return True
+    return False
+
+
 def findings(row, text, buy):
     """提取逐条事实，不保存正文。结案、复牌和更新审计的处理交给时序核验。"""
     title = clean(row["title"].split(":", 1)[-1])
@@ -171,6 +193,7 @@ def findings(row, text, buy):
         and row["actor"] == "公司"
         and (
             row["verified"]
+            or _direct_investigation(row, title, body)
             or ((named or issuer_body) and (AUTHORITY.search(title) or AUTHORITY.search(body[:1000])))
         )
     ):

@@ -121,7 +121,8 @@ def receipt(report, old):
             raise ValueError("候选风险分类异常")
         aliases = set(stock["data"].get("aliases", [])) | {code}
         events = stock.get("events", [])
-        resolved = {e["art"] for e in events if e.get("closed_by") and not e.get("active")}
+        resolved = {e["art"] for e in events if (e.get("closed_by") and not e.get("active"))
+                    or CASE in e.get("clearance", {})}
         unresolved = {e["art"] for e in events if CASE in e.get("red", [])}
         source = max((e for e in events if set(e.get("red", [])) & set(risk)),
                      key=lambda e: e.get("available_at", ""), default=None)
