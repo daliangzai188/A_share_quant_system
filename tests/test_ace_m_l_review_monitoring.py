@@ -105,7 +105,7 @@ def test_1215_m_warning_compares_the_same_ten_trades_at_full_precision():
 def test_no_e_m_warning_compares_current_extremes_without_rounding():
     frozen = load_warning_settings(_config()).m_early
     line = frozen["worst_window_return"]
-    assert line == -.07842926654584603
+    assert line == -.07842926654584548
     assert frozen["max_loss_streak"] == 5
     # 只用一个负收益构造边界，正负微小浮点误差不得改变历史最差值判定。
     rows = [("202604%02d" % day, 0.0) for day in range(8, 17)] + [("20260417", line)]
@@ -135,8 +135,8 @@ def test_historical_extremes_ignore_float_noise_but_fixed_limits_stay_strict():
 def test_l_positive_but_below_historical_percentile_can_trigger():
     settings = load_warning_settings(_config())
     metrics = _metrics()
-    # 删除 E 后组合 L 的历史第 5 百分位为 +31.37%，正收益也可能需要提醒。
-    assert settings.middle["L"] == .31372213677212746
+    # A 相对缩量限仓后组合 L 的历史第 5 百分位为 +31.38%，正收益也可能需要提醒。
+    assert settings.middle["L"] == .31376522547045665
     metrics["legs"]["L"]["value"] = .32
     assert not warning_triggers(metrics, settings)
     metrics["legs"]["L"]["value"] = .25

@@ -62,7 +62,7 @@ def test_production_config_has_frozen_lines():
     new = load_warning_settings(dict(config, portfolio_framework="ace_m_l")).m_early
     # 2026-12-18删除E后两套框架都按A/C重算（见docs/warning_baselines_20261218.md）。
     assert (old["window_trades"], old["max_loss_streak"], old["worst_window_return"]) == (10, 5, -0.259)
-    assert (new["window_trades"], new["max_loss_streak"], new["worst_window_return"]) == (10, 5, -0.07842926654584603)
+    assert (new["window_trades"], new["max_loss_streak"], new["worst_window_return"]) == (10, 5, -0.07842926654584548)
 
 
 def test_compute_metrics_adds_m_recent_only_when_configured():
