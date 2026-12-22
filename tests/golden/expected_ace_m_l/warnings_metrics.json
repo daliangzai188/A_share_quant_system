@@ -32,7 +32,7 @@
   "window_from": "20261013",
   "window_return": "-0.11323366431787729",
   "window_trades": 10,
-  "worst_window_return": "-0.58503505574293102"
+  "worst_window_return": "-0.58503505574293124"
  },
  "legs": {
   "A": {
@@ -66,7 +66,7 @@
   "window_from": "20260206",
   "window_return": "-0.074115092026597273",
   "window_trades": 10,
-  "worst_window_return": "-0.078429266545846033"
+  "worst_window_return": "-0.078429266545845477"
  },
  "m_solo_recent": {
   "as_of": "20261028",
