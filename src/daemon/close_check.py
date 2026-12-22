@@ -259,7 +259,7 @@ def _c_review_notice(config, day, now):
     if not config.get("c_risk_enabled") or not path.is_file():
         return
     req = json.loads(path.read_text(encoding="utf-8"))
-    if not req or req.get("signal_date") != day:
+    if not req or req.get("signal_date") != day or reports.has_open_local_position("ACE"):
         return
     action = req["planned_buy_date"]
     if now.strftime("%Y%m%d%H%M") >= action + "0850":
@@ -281,11 +281,7 @@ def _c_review_notice(config, day, now):
     plan = reports._log_decision_chain_summary(day)
     if not plan or plan.get("action_date") != action:
         return
-    checks = {}
-    title, body, sections = reports._render_open_plan_notice(dict(plan, _close_checks=checks), "收盘")
-    if not reports.deliver_open_plan_notice(reports._PLAN_PUSH_STATE, action, "收盘",
-                                            title, body, sections, _notify, force=True,
-                                            signal_date=day, checks=checks):
+    if not reports._send_close_plan(plan, force=True, notify=_notify):
         return
     entry["c_notice"] = req
     entry["c_level"] = level

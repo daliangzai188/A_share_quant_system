@@ -238,3 +238,74 @@ def test_opinion_short_name_or_document_number_alone_is_insufficient(monkeypatch
     body = OPINION.replace("示例股份有限公司2024年", "其他股份有限公司2024年")
     result = run_long(monkeypatch, body=body, text=body)
     assert not result["audit_sections"][ANNUAL["art"]]["opinion_matched"]
+
+
+def test_stuck_stock_does_not_block_next_stock_or_write_late(monkeypatch, tmp_path):
+    import time
+    release, returned = threading.Event(), threading.Event()
+    batch = DocumentBatch(S, B)
+    rows = {STOCK: dict(name="超时", legs=["A"]), OTHER: dict(name="正常", legs=["L"])}
+
+    def fetch(code, signal, buy, seen, deadline, token, documents, calendars, last):
+        if code == STOCK:
+            release.wait(5)
+            documents.rejected.add("迟到")
+            returned.set()
+        else:
+            documents.rejected.add("当轮")
+        return ev.summarize(code, signal, buy, seen, {}, [], [], []), last
+
+    monkeypatch.setattr(review, "STOCK_SECONDS", 1.2)
+    monkeypatch.setattr(review, "_public_token", lambda _: "test")
+    monkeypatch.setattr(review, "_fetch_one", fetch)
+    start = time.monotonic()
+    try:
+        result = review.collect(tmp_path, rows, S, B, "CLOSE", {}, clock, batch)
+        assert time.monotonic() - start < 4 and not returned.is_set()
+        receipt = gate.receipt(dict(signal=S, buy=B, stage="CLOSE", checked_at=clock().isoformat(),
+                                    stocks=result, picks=rows, missing=[]), {})
+        assert receipt["covered"] == {OTHER: ["L"]}
+        assert result[STOCK]["issues"] == ["取证异常 TimeoutError"]
+    finally:
+        release.set()
+    assert returned.wait(3)
+    assert batch.rejected == {"当轮"} and result[STOCK]["issues"]
+
+
+def test_stalled_index_does_not_force_unbounded_wait(monkeypatch):
+    import time
+    from concurrent.futures import Future
+    client = source()
+    indexes = ev.ReviewSource(None, "")
+    indexes.until = time.monotonic()
+    job = Future()
+    with pytest.raises(TimeoutError):
+        ev.filings(client, STOCK, S, B, NIGHT, [], index_job=(job, indexes))
+    assert not job.done()
+
+
+def test_late_l_reconciliation_updates_notice_only_and_preserves_stamp(tmp_path):
+    folder = (tmp_path / review.L_FILE).parent / "l_reconciliation"
+    folder.mkdir(parents=True)
+    path = folder / (S + ".json")
+    data = dict(version="candidate-risk-1", signal=S, buy=B, checked=S+"151802", red={}, covered={STOCK:["A"]})
+    report = dict(receipt=data, checked=clock().timestamp())
+    sent, cache = [], {}
+    audit = dict(signal_date=S, planned_buy_date=B, status="MATCHED", changed_candidates=False,
+                 reconciled_at=clock().isoformat(), tushare_first=STOCK)
+    def send(**kwargs):
+        path.write_text(json.dumps(dict(audit, **kwargs)))
+        review._send_receipt(tmp_path, report, cache, clock(), sent.append)
+
+    send(signal_date=B)
+    send(planned_buy_date=S)
+    send(reconciled_at=clock(B+"0832").isoformat())
+    send(status="APPLYING")
+    send(status="MISMATCH", changed_candidates=True, plan_replaced=False)
+    assert sent == [dict(data, notice_l_result=None)]
+    send()
+    send()
+    assert sent[-1] == dict(data, notice_l_result=STOCK) and len(sent) == 2
+    send(status="MISMATCH", changed_candidates=True, plan_replaced=True, tushare_first="")
+    assert len(sent) == 3 and sent[-1] == dict(data, notice_l_result="")
+    assert "notice_l_result" not in data

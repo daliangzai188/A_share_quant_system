@@ -481,3 +481,39 @@ def test_forwarder_late_cl_uses_same_process_slot_and_never_replaces_after_0910(
     runner.clear()
     run(dt.datetime(2026, 11, 27, 9, 10, tzinfo=BJ))
     assert len(launched) == 1
+
+
+def test_l_notification_delegation_requires_confirmed_matching_pair(monkeypatch):
+    sig, buy = "20261126", "20261127"
+    review = dict(signal=sig, action=buy, wait_data=True)
+    data = dict(initial_plan=buy, close_review=review, initial_l_codes=["300100.SZ"])
+    def read(_, paths):
+        return "", {paths[0]: json.dumps(data).encode()}
+    monkeypatch.setattr(F.qn_state_sink, "read_committed_snapshot", read)
+    assert F._paired_close_notice(sig, buy, "300100.SZ")
+    assert not F._paired_close_notice("20261125", buy, "300100.SZ")
+    assert not F._paired_close_notice(sig, "20261130", "300100.SZ")
+    assert not F._paired_close_notice(sig, buy, "300200.SZ")
+    data.clear()
+    assert not F._paired_close_notice(sig, buy, "300100.SZ")
+    monkeypatch.setattr(F.qn_state_sink, "read_committed_snapshot", Mock(side_effect=ValueError))
+    assert not F._paired_close_notice(sig, buy, "300100.SZ")
+
+
+@pytest.mark.parametrize("held,already_seen,expected", [(True, False, 0), (False, True, 0), (False, False, 1)])
+def test_l_held_skips_followup_but_late_entry_gets_initial(l_task_paths, monkeypatch, held, already_seen, expected):
+    checks, signals, _ = l_task_paths
+    _write_plan(signals)
+    monkeypatch.setattr(F, "l_plan_message", lambda *a, **kw: ("📋 明日L计划：示例", "正文"))
+    sig, buy = "20261126", "20261127"
+    data = dict(initial_plan=buy, initial_l_held=held, initial_l_codes=["300100.SZ"] if already_seen else [],
+                close_review=dict(signal=sig, action=buy, wait_data=not held))
+    monkeypatch.setattr(F.qn_state_sink, "read_committed_snapshot",
+                        lambda _, paths: ("", {paths[0]: json.dumps(data).encode()}))
+    runner = {"l_proc": _Proc(0), "l_proc_date": sig}
+    push = Mock(return_value=True)
+    now = dt.datetime(2026, 11, 26, 17, 15, tzinfo=BJ)
+    F.maybe_run_l_signal("live", runner, now, DAYS, popen=Mock(return_value=_Proc(None)), push=push)
+    assert push.call_count == expected
+    if expected:
+        assert push.call_args.args[:2] == ("📋 明日L计划：示例（初选待审核）", "正文")

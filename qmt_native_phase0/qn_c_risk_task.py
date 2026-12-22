@@ -18,9 +18,10 @@ FINAL_RETRY = 90
 TIMEOUT = 120
 
 
-def request_from_snapshot(folder, read_snapshot, signal, buy):
+def request_from_snapshot(folder, read_snapshot, signal, buy, stamp=None):
     from src.c_risk import VERSION
-    _, files = read_snapshot(str(folder), (REQUEST,))
+    from qmt_native_phase0.qn_candidate_gate import held_at_close, read_with_positions
+    saved, files = read_with_positions(read_snapshot, folder, REQUEST)
     req = json.loads(files.get(REQUEST, b"{}"))
     if not req or req.get("signal_date") != signal:
         return {}
@@ -28,6 +29,8 @@ def request_from_snapshot(folder, read_snapshot, signal, buy):
     if (not re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", code) or signal >= buy or
             req != dict(version=VERSION, signal_date=signal, planned_buy_date=buy, code=code)):
         raise ValueError("C candidate does not match the trading calendar")
+    if "ACE" in held_at_close(saved, files, signal, stamp or _now()):
+        return {}
     return req
 
 
@@ -154,7 +157,7 @@ def tick(root, state_dir, runner, signal, buy, read_snapshot, push, popen=subpro
     config = read_object(root / "config/config.json")
     if config.get("c_risk_enabled") is not True:
         return
-    req = request_from_snapshot(folder, read_snapshot, signal, buy)
+    req = request_from_snapshot(folder, read_snapshot, signal, buy, dt.datetime.fromtimestamp(t, BJ))
     if not req:
         return
     stage = _stage(req, dt.datetime.fromtimestamp(t, BJ))

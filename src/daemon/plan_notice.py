@@ -29,6 +29,8 @@ def close_review_reason(plan, leg, candidate, reason):
         return ""
     code = candidate["ts_code"]
     checks[leg + "|" + code] = reason
+    if reason == PENDING:
+        return "初选待审核。"
     if reason.startswith(RED + "，"):
         return "收盘公告核验未通过，" + reason[len(RED) + 1:] + "。本轮不纳入开仓预案，盘前复核。"
     return ""
@@ -60,7 +62,8 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         signal = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date))
         streak = loss_streak_multiplier_for(str(action_date), config)
         reason = ""
-        if signal and signal.get("ts_code"):
+        held_l = has_open_local_position(L_LEG)
+        if not held_l and signal and signal.get("ts_code"):
             from src.candidate_risk import candidate_reason
             reason = candidate_reason("L", signal["ts_code"], signal.get("signal_date"), action_date,
                                       preview=occasion == "收盘")
@@ -94,7 +97,7 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
                         {"framework": FRAMEWORK_ACE_M_L, "cl_preference": None})
         text, first, reserve, joint = l_plan_details(
             signal, occasion=occasion, action_date=action_date, gate_mode=gate_mode,
-            has_l_position=has_open_local_position(L_LEG), streak_mult=streak, ace_codes=ace_codes,
+            has_l_position=held_l, streak_mult=streak, ace_codes=ace_codes,
             l_version=L_VERSION, plan=plan, positions=positions, config=config, al_eligible=eligible,
             window_closed=window_closed, cl_preference=cl_preference)
         detail = close_review_reason(plan, "L", signal, reason) if first else ""
@@ -244,10 +247,116 @@ def _save_notice_state(path, state):
     _replace_runtime_file_with_retry(temporary, path)
 
 
+def _first_plan(title, body, checks, pending, initial_pending):
+    """保留开平仓模板。初选未核完不能写成无计划或已获准下单。"""
+    if PENDING in checks.values():
+        heading = "明日开仓计划"
+        if pending:
+            heading += " " + pending["strategy"] + " " + str(pending.get("name") or pending["ts_code"])
+        title = title.replace("明日无新开仓计划", heading)
+        body = body.replace("ACE不开新仓：有候选但未形成正式开仓计划。只读候选：", "ACE初选：")
+        body = body.replace("本轮未通过开仓核验", "初选待审核")
+        body = body.replace("M：本轮没有通过核验的可执行候选。", "")
+    if "待龙虎榜数据" in body:
+        title = title.replace("明日无新开仓计划", "明日开仓计划待龙虎榜确认")
+    return title + ("（初选待审核）" if initial_pending or checks else ""), body
+
+
+def _round_labels(checks, rounds):
+    if rounds.get("incomplete"):
+        return "（安全审核资料待核）"
+    rejected = rounds.get("c_blocked") or any(reason.startswith(RED) for reason in checks.values())
+    if rejected:
+        return "（部分未通过安全审核）" if "" in checks.values() else "（未通过安全审核）"
+    if not checks:
+        return "（无待审开仓标的）"
+    return "（已通过安全审核）"
+
+
+def review_quality(signal, action, checks):
+    """只核对本次计划真正用到的股票。凭据允许预估不等于长附件等资料已核全。"""
+    import src.candidate_risk as risk
+    if not checks:
+        return "complete"
+    try:
+        receipt = risk.decode(risk._read())
+        stamp = risk._stamp()
+        if (receipt["signal"], receipt["buy"]) != (signal, action) or receipt["checked"] > stamp:
+            return "waiting"
+        issues = receipt.get("notice_issues")
+        if not isinstance(issues, list):
+            return "waiting"
+        incomplete = False
+        c_pending = False
+        for key, before in checks.items():
+            leg, code = key.split("|", 1)
+            if leg == "C专项":
+                c_pending = True
+                continue
+            current = risk.check(receipt, leg, code, signal, action, stamp, preview=True)
+            if current != before or (current == PENDING and code not in issues):
+                return "waiting"
+            if code in issues and not current.startswith(RED):
+                incomplete = True
+        if incomplete:
+            return "partial" if receipt.get("notice_exhausted") is True else "waiting"
+        return "partial" if c_pending else "complete"
+    except (ValueError, TypeError, KeyError, AttributeError, OSError, OverflowError, RecursionError):
+        return "waiting"  # 凭据不完整时，通知不能宣称审核通过。
+
+
+def _send_close_round(path, state, review, rounds, notify, title, body):
+    """锁内按执行日分别记四条回执。初选绝不占用正式计划或早盘的发送标记。"""
+    action, signal, checks = review["action"], review["signal"], review["checks"]
+
+    def wait_for(**fields):
+        waiting = dict(review, waiting=True, **fields)
+        if state.get("close_review") != waiting:
+            state["close_review"] = waiting
+            _save_notice_state(path, state)
+        return ""
+
+    if not rounds["first_sent"]:
+        return wait_for(retry=True)
+    if state.get("initial_plan") != action:
+        first, text = _first_plan(title, body, checks, rounds["pending"], rounds["initial_pending"])
+        if not notify("buy_result", first, text, level="timeSensitive"):
+            return wait_for(retry=True)
+        state["initial_plan"] = action
+        state["initial_l_held"] = rounds["l_held"]
+        state["initial_l_codes"] = [key[2:] for key in checks if key.startswith("L|")]
+        state["close_review"] = dict(review, retry=True)
+        _save_notice_state(path, state)
+        logger().info("[开仓计划推送] 已推送初选 %s %s", signal, action)
+    if not rounds["ready"]:
+        return wait_for(wait_data=True)
+    if not checks and not rounds.get("c_blocked") and (state.get("close_plan") or {}).get("action_date") != action:
+        # 没有待开仓标的，初选和原持仓退出安排已经发过，不发第二轮“免审”。
+        if state.get("close_review") != review:
+            state["close_review"] = review
+            _save_notice_state(path, state)
+        return None
+    quality = review_quality(signal, action, checks)
+    if quality == "waiting":
+        return wait_for(quality=quality)
+    review["quality"] = quality
+    rounds["incomplete"] = quality == "partial"
+    if not rounds["summary"]:
+        return wait_for(retry=True)
+    label = _round_labels(checks, rounds)
+    if state.get("reviewed_summary") != [action, label]:
+        if not notify("daily_summary", f"📋 收盘候选统计 {signal}" + label, rounds["summary"]):
+            return wait_for(retry=True)
+        state["reviewed_summary"] = [action, label]
+        state["close_review"] = dict(review, retry=True)
+        _save_notice_state(path, state)
+    return label
+
+
 def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str, body: str,
                              sections: dict[str, str], notify, *, force: bool = False,
                              recovery: tuple[str, str, str] | None = None, exclusions_only: bool = False,
-                             signal_date: str = "", checks=None, expected_review=None) -> bool:
+                             signal_date: str = "", checks=None, expected_review=None, rounds=None) -> bool:
     """只在推送渠道接受后落标，兼容仅有 last_pushed 的旧记录。"""
     key = f"{action}-{occasion}"
     with _PLAN_NOTICE_LOCK:
@@ -258,12 +367,24 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
             previous = {}
         if occasion == "收盘":
             prior = state.get("close_review")
-            if expected_review is not None and prior != expected_review:
+            if expected_review == {} and (not previous or state.get("last_pushed") != key):
+                return True  # 旧版补发必须仍有同日已发记录，不能在记录已撤回时补发。
+            if expected_review is not None and (prior or {}) != expected_review:
                 return True  # 等待期间已有较新的计划，不能让旧回调覆盖它。
             if state.get("last_pushed") == f"{action}-早盘":
                 return True
             review = dict(signal=signal_date, action=action, checks=checks or {})
-            if PENDING in review["checks"].values():
+            if rounds:
+                suffix = _send_close_round(path, state, review, rounds, notify, title, body)
+                if suffix is None:
+                    return True
+                if not suffix:
+                    return False
+                title += suffix
+                if rounds["incomplete"] and PENDING in review["checks"].values():
+                    body = body.replace("初选待审核", "安全审核未完成，本轮不纳入开仓计划")
+                sections = dict(sections, 审核状态=suffix)
+            elif PENDING in review["checks"].values():
                 waiting = dict(review, waiting=True)
                 if prior != waiting:
                     state["close_review"] = waiting
@@ -278,12 +399,17 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
                 if prior != review or recovery:
                     _save_notice_state(path, state)
                 return True
-            if recovery is not None:
+            if recovery is not None and not rounds:
                 signal_date, generation, summary = recovery
                 title, body, level = _close_recovery_message(action, signal_date, summary, sections, previous)
                 event = "system_error"
             elif previous and isinstance(previous.get("sections"), dict):
-                if title.startswith("📋 "):
+                if ("无新开仓计划" in previous["sections"].get("开仓计划", "")
+                        and sections.get("开仓计划", "").startswith("📋 明日开仓计划")):
+                    body = f"更正 {previous['sent_at']} 的“无新开仓计划”，以本条为准。\n" + body
+                if title.startswith("📋 明日开仓计划"):
+                    title = title.replace("明日开仓计划", "明日开仓计划更新", 1)
+                elif title.startswith("📋 "):
                     title = "📋 明日开仓计划更新｜" + title[2:]
             elif state.get("last_pushed") == key and not force:
                 return True  # 旧版只留下发送标记，不能凭空断言计划已变化。
@@ -304,6 +430,9 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
         if exclusions_only and not fresh:
             return True
         if not notify(event, title, body, level=level):
+            if rounds:
+                state["close_review"] = dict(review, retry=True)
+                _save_notice_state(path, state)
             logger().error("[开仓计划推送] %s通知未获渠道确认，保留重试资格：%s", occasion, title)
             return False
         if fresh:

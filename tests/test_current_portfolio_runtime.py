@@ -309,7 +309,7 @@ class CurrentPortfolioRuntimeTests(unittest.TestCase):
 
         self.assertEqual(len(sent), 2)
         title, body = sent[-1]
-        self.assertEqual(title, "📋 收盘候选统计 20261030")
+        self.assertEqual(title, "📋 收盘候选统计 20261030（初选待审核）")
         self.assertIn("① A主策略：已计算｜候选2只｜第一名 301132.SZ 满坤科技", body)
         self.assertIn("② C强势龙头：已计算｜候选0只", body)
         self.assertNotIn("E策略", body)

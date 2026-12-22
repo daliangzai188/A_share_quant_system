@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import zlib
 
 from qmt_native_phase0.qn_candidate_clearance import REASONS
 from qmt_native_phase0.qn_candidate_rules import AUDIT, CASE, EXCLUDE, ST
@@ -10,7 +12,44 @@ from qmt_native_phase0.qn_c_risk_evidence import AUDIT_BLOCK
 from qmt_native_phase0.qn_c_risk_evidence import BJ
 from src.candidate_risk import CODE, VALUE, VERSION, encode
 from src.c_risk import FINAL_AT, NIGHT_AT
-from src.portfolio_ace_m import ALL_LEGS, M_LEG
+from src.portfolio_ace_m import ALL_LEGS, EXIT_ONLY_LEGS, M_LEG, fund_family
+
+
+POSITIONS = "data/processed/positions.json"
+
+
+def read_with_positions(read_snapshot, folder, required):
+    try:
+        return read_snapshot(str(folder), (required, POSITIONS))
+    except (OSError, ValueError, KeyError, TypeError, zlib.error):
+        # 持仓文件损坏不能拖累独立的信号。只读原文件，保持原核验范围。
+        return read_snapshot(str(folder), (required,))
+
+
+def held_at_close(saved, files, signal, stamp):
+    """仅用已校验的收盘后持仓。快照无效时继续取证，绝不用“跳过”签发许可。"""
+    try:
+        when = dt.datetime.fromisoformat(saved)
+        when = when.astimezone(BJ) if when.tzinfo else when.replace(tzinfo=BJ)
+        if when.strftime("%Y%m%d%H%M") < signal + "1505" or when > stamp:
+            return {}
+        rows = json.loads(files[POSITIONS])
+        if not isinstance(rows, list):
+            return {}
+        held = {}
+        for row in rows:
+            if row["status"] not in ("open", "sell_pending"):
+                continue
+            leg, code = row["strategy_leg"], row["ts_code"]
+            entered = str(row["buy_date"]).replace("-", "")
+            if (leg not in ALL_LEGS + EXIT_ONLY_LEGS or not CODE.fullmatch(code)
+                    or dt.datetime.strptime(entered, "%Y%m%d").strftime("%Y%m%d") != entered):
+                return {}
+            if entered <= signal:
+                held.setdefault(fund_family(leg), set()).add(code)
+        return held
+    except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
+        return {}  # 日期或持仓记录不可靠时，按原名单核验。
 
 
 def _prior_cases(old, prior, code):

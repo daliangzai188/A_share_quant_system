@@ -8,23 +8,24 @@ from pathlib import Path
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future
+from copy import deepcopy
 
 from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candidate, summarize
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
-from qmt_native_phase0.qn_candidate_gate import publish, receipt
+from qmt_native_phase0.qn_candidate_gate import held_at_close, publish, read_with_positions, receipt
 from qmt_native_phase0.qn_candidate_documents import DocumentBatch
 from qmt_native_phase0.qn_candidate_rules import need_text
 from qmt_native_phase0.qn_disclosures import available, classify
 from src.c_risk import NIGHT_AT, review_stage
-from src.portfolio_ace_m import AC_LEGS, ALL_LEGS, M_LEG
+from src.portfolio_ace_m import AC_LEGS, ALL_LEGS, FRAMEWORK_ACE_M_L, L_LEG, M_LEG
 
 M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 5
+REVIEW_RULES = 7
 WARM_START = "081500"
 WARM_STOP = "082700"
 WARM_SECONDS = 90
@@ -78,7 +79,8 @@ def ac_rows(paths, signal, buy):
                     if not text.startswith(prefix):
                         continue
                     part = text[len(prefix):]
-                    if part.startswith(("已计算｜候选0只", "不触发｜无候选")):
+                    if part.startswith(("已计算｜候选0只", "不触发｜无候选", "不触发（上游策略占用）",
+                                        "不触发（未生成正式计划）")):
                         found[leg] = []
                         continue
                     item = re.search(r"｜(?:候选|第一名) (\d{6}\.(?:SH|SZ|BJ))(?:\s+([^｜\s]+))?(?:$|[｜\s])", part)
@@ -123,12 +125,14 @@ def roster(root, base, signal, buy, stamp, cache, read=read_committed_snapshot):
         rows = cache["ac"].copy()
     except OSError:
         rows = {}
+    held = {}
     for leg in ALL_LEGS:
         if leg in AC_LEGS:
             continue
         try:
             if leg == M_LEG:
-                saved, files = read(str(base / "state/live"), (M_FILE,))
+                saved, files = read_with_positions(read, base / "state/live", M_FILE)
+                held = held_at_close(saved, files, signal, stamp)
                 when = dt.datetime.fromisoformat(saved)
                 if when.tzinfo:
                     when = when.astimezone(BJ)
@@ -140,9 +144,28 @@ def roster(root, base, signal, buy, stamp, cache, read=read_committed_snapshot):
             rows[leg] = rolling(raw, leg, signal, buy)
         except Exception:  # 单个来源损坏，按缺资料留档，其他策略继续检查。
             rows.pop(leg, None)
+    # 持仓只缩小此次取证范围，不改候选或计划。持仓变化时 run 会重读、作废旧批次。
+    try:
+        config = json.loads((root / "config/config.json").read_text(encoding="utf-8-sig"))
+        if not isinstance(config, dict):
+            config = {}
+    except (OSError, ValueError):
+        config = {}  # 框架不明时不据此跳过可能开仓的标的。
+    paired = config.get("portfolio_framework") == FRAMEWORK_ACE_M_L
+    occupied = set().union(*held.values())
     picks = {}
     for leg in ALL_LEGS:
+        if (leg in AC_LEGS and "ACE" in held) or leg in held:
+            continue
+        if leg == M_LEG and paired and "ACE" in held:
+            continue
+        if leg not in AC_LEGS:
+            settings = config.get("strategy_" + leg.lower())
+            if isinstance(settings, dict) and settings.get("enabled") is False:
+                continue
         for rank, (code, name) in enumerate(rows.get(leg, []), 1):
+            if (leg == L_LEG or (leg == M_LEG and paired)) and code in occupied:
+                continue
             item = picks.setdefault(code, dict(name=name, legs=[]))
             item["legs"].append(leg if rank == 1 else "M递补%d" % rank)
     return picks, [leg for leg in ALL_LEGS if leg not in rows]
@@ -238,50 +261,116 @@ def prefetch(root, picks, batch, clock):
                 batch.failures[code] = type(exc).__name__
 
 
-def collect(root, names, signal, buy, stage, prior, clock, batch=None):
-    """同股只查一次。失败重试时先处理上轮未覆盖的标的，不重复抓取已完成的股票。"""
+# 每次仍只核一只，两个独立来源并行。限制底层网络超时后尚未退出的工作线程数。
+STOCK_SECONDS = 75
+_SLOTS = threading.BoundedSemaphore(4)
+
+
+def _bounded_job(fn, *args):
+    if not _SLOTS.acquire(blocking=False):
+        raise TimeoutError("核验资源仍被占用")
+    job = Future()
+
+    def work():
+        try:
+            job.set_result(fn(*args))
+        except Exception as exc:  # 取证层统一把失败转为本票待核，绝不签发成功凭据。
+            job.set_exception(exc)
+        finally:
+            _SLOTS.release()
+
+    try:
+        threading.Thread(target=work, name="candidate-evidence", daemon=True).start()
+    except Exception:
+        _SLOTS.release()
+        raise
+    return job
+
+
+def _fetch_one(code, signal, buy, seen, deadline, token, batch, calendars, last):
     import requests
+
+    def index():
+        with requests.Session() as public:
+            public.trust_env = False
+            indexes.session = public
+            return indexes.announcement_file(code, signal, through=buy)
+
+    with requests.Session() as session:
+        session.trust_env = False
+        source, indexes = ReviewSource(session, token), ReviewSource(None, "")
+        source.until = indexes.until = deadline
+        source.last = indexes.last = last
+        source.calendars = calendars
+        source.bind(batch, signal, buy)
+        job = _bounded_job(index)
+        result = inspect_candidate(source, code, signal, buy, seen, index_job=(job, indexes))
+        return result, max(indexes.last, source.last)
+
+
+def collect(root, names, signal, buy, stage, prior, clock, batch=None):
+    """一票超时不阻塞后票。盘后同批顺序复用已核原件，迟到的回复不能写入当前缓存。"""
     token = _public_token(root)
-    stocks, done = {}, {}
+    stocks, done, calendars, last = {}, {}, {}, 0.0
     until = time.monotonic() + LIMIT
     if prior.get("stage") == stage:
         done = {k: v for k, v in prior.get("stocks", {}).items() if not v["issues"]}
-    with requests.Session() as session, requests.Session() as public, ThreadPoolExecutor(max_workers=1) as executor:
-        session.trust_env = False
-        public.trust_env = False
-        source = ReviewSource(session, token)
-        indexes = ReviewSource(public, "")
-        source.calendars = {}
-        for code in sorted(names, key=lambda k: k in prior.get("stocks", {}) and
-                           prior["stocks"][k]["issues"] != ["本轮取证时间不足"]):
-            if code in done:
-                stocks[code] = dict(done[code], **names[code])
+    for code in sorted(names, key=lambda k: k in prior.get("stocks", {}) and
+                       prior["stocks"][k]["issues"] != ["本轮取证时间不足"]):
+        if code in done:
+            stocks[code] = dict(done[code], **names[code])
+            continue
+        seen = clock()
+        deadline = min(until, time.monotonic() + STOCK_SECONDS)
+        if deadline - time.monotonic() <= 1:
+            reason = "本轮取证时间不足"
+        else:
+            try:
+                local, days = deepcopy(batch), deepcopy(calendars)
+                job = _bounded_job(_fetch_one, code, signal, buy, seen, deadline, token, local, days, last)
+                result, last = job.result(timeout=max(0, deadline - time.monotonic()))
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("本票取证超时")
+                if batch is not None:
+                    batch.__dict__.update(vars(local))
+                calendars = days
+                stocks[code] = dict(result, **names[code])
+                if not token:
+                    stocks[code]["issues"].insert(0, "缺少核验资料凭据")
                 continue
-            seen = clock()
-            source.until = min(until, time.monotonic() + 75)
-            if source.until - time.monotonic() <= 1:
-                reason = "本轮取证时间不足"
-            else:
-                try:
-                    source.bind(batch, signal, buy)
-                    # 同一只票的两个独立来源可同时取，逐票仍串行。当前轮未收齐前绝不发布凭据。
-                    indexes.until = source.until
-                    indexes.last = max(indexes.last, source.last)
-                    job = executor.submit(indexes.announcement_file, code, signal, through=buy)
-                    try:
-                        result = inspect_candidate(source, code, signal, buy, seen, index_job=(job, indexes))
-                    finally:
-                        # 即便基本面查询异常，也等本票索引结束再处理下一只，不能串批。
-                        wait([job])
-                        source.last = max(indexes.last, source.last)
-                    stocks[code] = dict(result, **names[code])
-                    if not token:
-                        stocks[code]["issues"].insert(0, "缺少核验资料凭据")
-                    continue
-                except Exception as exc:  # 不记录响应内容或令牌。
-                    reason = "取证异常 " + type(exc).__name__
-            stocks[code] = dict(summarize(code, signal, buy, seen, {}, [], [], [reason]), **names[code])
+            except Exception as exc:  # 不记录响应内容或令牌。隔离超时任务，后票沿用原请求间隔。
+                last = time.monotonic()
+                reason = "取证异常 " + type(exc).__name__
+        stocks[code] = dict(summarize(code, signal, buy, seen, {}, [], [], [reason]), **names[code])
     return stocks
+
+
+def _notice_l_result(root, signal, buy, stamp):
+    """只供第二轮通知。只承接当日已完成对账的正式首选，空字符串表示明确无候选。"""
+    try:
+        path = (root / L_FILE).parent / "l_reconciliation" / (signal + ".json")
+        audit = json.loads(path.read_bytes())
+        when = dt.datetime.fromisoformat(audit["reconciled_at"])
+        code = audit["tushare_first"]
+        if (audit["signal_date"] == signal and audit["planned_buy_date"] == buy
+                and audit["status"] in ("MATCHED", "MISMATCH")
+                and when.tzinfo and when <= stamp and when.astimezone(BJ).strftime("%Y%m%d") >= signal
+                and (audit["changed_candidates"] is False or audit["plan_replaced"] is True)
+                and (code == "" or CODE.fullmatch(code))):
+            return code
+    except (KeyError, OSError, TypeError, ValueError):
+        return None  # 缺失、损坏或仍在更正时不宣称双源已核完。
+    return None
+
+
+def _send_receipt(root, report, cache, stamp, writer):
+    data = report["receipt"]
+    result = _notice_l_result(root, data["signal"], data["buy"], stamp)
+    key = report["checked"], result
+    if cache.get("sent") != key:
+        # 龙虎榜晚于风险核验时只补传对账状态，不能把原有核验时刻改成现在。
+        writer(dict(data, notice_l_result=result))
+        cache["sent"] = key
 
 
 def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, writer=None):
@@ -303,9 +392,8 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
         if stamp.timestamp() - cache.get("retry", 0) >= 60:
             cache["retry"] = stamp.timestamp()
-            if writer and cache.get("sent") != old["checked"]:
-                writer(old["receipt"])
-                cache["sent"] = old["checked"]
+            if writer:
+                _send_receipt(root, old, cache, stamp, writer)
         if stage == "NIGHT" and writer and picks:
             prefetch(root, picks, batch, clock)
         return
@@ -323,11 +411,13 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
     if stage == "PREOPEN" and batch.warmed:
         report["overnight"] = dict(attempted=sorted(batch.warmed), added=batch.added, failures=batch.failures)
     report["receipt"] = receipt(report, old)
+    # 仅供通知区分“允许列入预案”和“证据完整”。不参与红线、解除判断或交易授权。
+    report["receipt"]["notice_issues"] = sorted(k for k, v in stocks.items() if v["issues"])
+    report["receipt"]["notice_exhausted"] = attempts + 1 >= MAX_TRIES
     save(folder / (stage + "_" + end.strftime("%Y%m%d%H%M%S%f") + ".json"), report)
     save(path, report)
     if writer:
-        writer(report["receipt"])
-        cache["sent"] = report["checked"]
+        _send_receipt(root, report, cache, end, writer)
     cache["retry"] = end.timestamp()
 
 

@@ -616,6 +616,8 @@ def maybe_push_l_correction(signal_date: str, buy_date: str, today: str, result:
     marker = CHECKS_DIR / ('l_reconciliation_notice_%s.json' % signal_date)
     if marker.is_file():
         return
+    if today < buy_date and _paired_close_notice(signal_date, buy_date, ""):
+        return  # 已明确有L仓，本次仅校正龙虎榜数据，不重复发不开仓通知。
     tried = runner.setdefault('l_reconciliation_alert_tried', {})
     now = time.time()
     if now - tried.get(signal_date, 0) < L_PUSH_RETRY_SECONDS:
@@ -686,6 +688,23 @@ def start_l_task(runner: dict, signal_date: str, popen, *, reconcile: bool, writ
     log('L %s started for %s' % (mode, signal_date))
 
 
+def _paired_close_notice(signal_date, buy_date, code):
+    """只合并同一次初选已告知的L。晚到首选仍按原样预报，已持有L则不用再报。"""
+    path = "data/state/open_plan_push.json"
+    try:
+        _, files = qn_state_sink.read_committed_snapshot(str(STATE_DIR / "live"), (path,))
+        state = json.loads(files[path])
+        review = state.get("close_review") or {}
+        if (not buy_date or state.get("initial_plan") != buy_date or review.get("action") != buy_date
+                or review.get("signal") != signal_date):
+            return False
+        if state.get("initial_l_held") is True:
+            return True
+        return bool(code and code in state.get("initial_l_codes", []))
+    except (OSError, KeyError, ValueError, TypeError, AttributeError, zlib.error):
+        return False  # 无法确认由双轮通知接手，保留原来的独立L通知，不能漏报。
+
+
 def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
                        popen=subprocess.Popen, push=None) -> None:
     """计划生成与发布后的对账共用一个进程槽。已过执行截止的对账始终以只读模式启动。"""
@@ -702,10 +721,21 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
             (CHECKS_DIR / ('l_done_%s.json' % sig)).write_text(json.dumps({'signal_date': sig, 'at': time.time()}),
                                                                  encoding='utf-8')
             title, body = l_plan_message(sig, morning=now.hour < 12)
-            if not (push or l_push)(title, body, False):
-                log('L plan push failed for %s (the 08:50 morning plan push repeats it)' % sig)
-            else:
+            plans = l_published_plans(days if days is not None else open_dates(), now.strftime("%Y%m%d"))
+            item = plans.get(sig) or {}
+            buy = item.get("planned_buy_date")
+            if (now.hour >= 12 and title.startswith("📋") and buy
+                    and _paired_close_notice(sig, buy, item.get("ts_code") or "")):
+                log("L plan for %s included in initial close notice" % sig)
                 remember_cl_notice(sig, title, body)
+            else:
+                if (now.hour >= 12 and item.get("ts_code") and title.startswith("📋 明日L计划：")
+                        and not title.startswith(("📋 明日L计划：不开新L", "📋 明日L计划：暂无可执行首选"))):
+                    title += "（初选待审核）"
+                if not (push or l_push)(title, body, False):
+                    log('L plan push failed for %s (the 08:50 morning plan push repeats it)' % sig)
+                else:
+                    remember_cl_notice(sig, title, body)
         runner['l_proc'] = None
     if mode != 'live' or not L_SIGNAL.is_file() or not l_framework_on():
         return

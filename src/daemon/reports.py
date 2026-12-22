@@ -9,6 +9,7 @@ import datetime
 import glob
 import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -26,6 +27,8 @@ from src.portfolio_ace_m import (
     GATE_FULL as ACE_GATE_FULL,
     GATE_REDUCED as ACE_GATE_REDUCED,
     M_LEG,
+    FRAMEWORK_ACE_M_L,
+    portfolio_framework,
     ace_base_target_pct,
     ace_limits,
     position_in_family,
@@ -83,10 +86,10 @@ from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import (
     _ace_no_open_plan_reason, _format_candidate_stock, _format_strategy_candidate,
     close_review_reason, closing_budget_inputs, deliver_open_plan_notice, l_plan_line, plan_holding_line,
-    read_open_plan_push, record_exclusion,
+    read_open_plan_push, record_exclusion, review_quality,
 )
 from src.candidate_risk import PENDING as ANNOUNCEMENT_PENDING
-from src.close_data_check import is_close_data_reason, plan_notice, stop_label
+from src.close_data_check import close_data_gate, is_close_data_reason, plan_notice, stop_label
 from src.open_plan_notification import ace_notice_executable, ace_notice_has_plan, combined_plan_title, m_close_execution_note, m_plan_notice
 
 
@@ -442,26 +445,21 @@ def _read_close_candidate_artifact(strategy: str, signal_date: str) -> dict[str,
 _CLOSE_CANDIDATE_PUSHED_FILE = "close_candidate_summary_pushed.json"
 
 
-def _push_close_candidate_summary_once(signal_date: str, body: str) -> None:
-    """每个信号日把候选统计推送一次（用户 2026-10-30 要求）。
-
-    已推送的信号日记在 data/state/ 下；推送成功才记下，失败的下次收盘流水线
-    再推。QMT 重启后补跑同一信号日不会重复推送。只推送，不影响任何交易。
-    """
+def _push_close_candidate_summary_once(signal_date: str, body: str, *, pending=True) -> None:
+    """初选统计沿用原去重日期。保留同日通知内容，冷启动和渠道失败时也能接着发。"""
     path = PROJECT_ROOT / "data" / "state" / _CLOSE_CANDIDATE_PUSHED_FILE
-    try:
-        pushed = list(json.loads(path.read_text(encoding="utf-8")).get("signal_dates", []))
-    except (OSError, ValueError, AttributeError):
-        pushed = []
+    record = read_open_plan_push(path)
+    pushed = list(record.get("signal_dates", []))
     if signal_date in pushed:
         return
-    if not _notify("daily_summary", f"📋 收盘候选统计 {signal_date}", body):
-        return
-    pushed = (pushed + [signal_date])[-60:]
+    suffix = "（初选待审核）" if pending else ""
+    if _notify("daily_summary", f"📋 收盘候选统计 {signal_date}" + suffix, body):
+        pushed = (pushed + [signal_date])[-60:]
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(path.name + ".tmp")
-        tmp.write_text(json.dumps({"signal_dates": pushed}, ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps({"signal_dates": pushed, "initial": signal_date, "body": body, "pending": pending},
+                                  ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
     except OSError as exc:
         logger().warning("候选统计推送记录写入失败（下次可能重复推送）：%s", exc)
@@ -530,7 +528,7 @@ def _c_close_candidate_status(signal_date, first_candidate):
     return ""
 
 
-def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
+def _log_close_pipeline_candidate_summary(signal_date: str, *, render_only=False):
     """汇总已有候选产物和组合口径，只用于终端和推送展示。"""
 
     try:
@@ -547,6 +545,14 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
             f"┃ 信号日：{signal_date}",
             "┃ 口径：只读取当日产物；不重算、不参与下单；执行层按A>C真实开仓日互斥",
         ]
+        try:
+            held = {family for position in load_positions() if position.get("status") in ("open", "sell_pending")
+                    for family in ("ACE", "M", "L") if position_in_family(position, family)}
+        except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
+            # 统计本身不依赖持仓。读不到时只展示原始候选，不能推断“持仓阻断”。
+            logger().warning("收盘持仓暂无法确认，继续显示候选统计：%s", type(exc).__name__)
+            held = set()
+        pending = False
         for leg in ACE_LEG_PRIORITY:
             item = summaries[leg]
             count = item["candidate_count"]
@@ -562,25 +568,53 @@ def _log_close_pipeline_candidate_summary(signal_date: str) -> None:
                 )
                 if item["detail"]:
                     content += f"｜{item['detail']}"
-            if leg == "C" and count:
+            if count and "ACE" in held:
+                content += "｜已有ACE持仓，不开新仓"
+            elif count:
+                pending = True
+            if leg == "C" and count and "ACE" not in held:
                 risk = _c_close_candidate_status(signal_date, item["first_candidate"])
                 if risk:
                     content += "｜" + risk
-            lines.append(f"┃ {labels[leg]}：{content}")
-        lines.append(f"┃ ③ M 20cm强势接力：{_m_close_summary(signal_date)}")
+            if not (render_only and "ACE" in held):
+                lines.append(f"┃ {labels[leg]}：{content}")
+        m_summary = _m_close_summary(signal_date)
         try:
             config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         except (OSError, ValueError) as exc:
             logger().warning("收盘候选统计无法读取组合配置：%s", exc)
             config = None
+        combined = portfolio_framework(config) == FRAMEWORK_ACE_M_L
+        if re.search(r"候选[1-9]\d*只", m_summary):
+            if "M" in held or (combined and "ACE" in held):
+                m_summary += "｜已有持仓，不开新M"
+            else:
+                pending = True
+        if not (render_only and ("M" in held or (combined and "ACE" in held))):
+            lines.append(f"┃ ③ M 20cm强势接力：{m_summary}")
+        if combined and (config.get("strategy_l") or {}).get("enabled", True):
+            from src.rolling_signal_store import signal_by_signal_date
+            from src.strategy_l import L_VERSION
+            entry = signal_by_signal_date(L_SIGNAL_RECENT_PATH, signal_date) or {}
+            content = "等待龙虎榜数据"
+            if entry.get("l_version") == L_VERSION:
+                if entry.get("status") == "NO_CANDIDATE":
+                    content = "已计算｜候选0只"
+                elif entry.get("status") == "SIGNAL_READY" and entry.get("ts_code"):
+                    content = "已计算｜第一名 " + _format_candidate_stock(entry)
+            if "L" in held:
+                content = ("" if content == "等待龙虎榜数据" else content + "｜") + "已有L持仓，不开新L"
+            elif entry.get("status") == "SIGNAL_READY" and entry.get("ts_code"):
+                pending = True
+            if not (render_only and "L" in held):
+                lines.append(f"┃ ④ L龙虎榜：{content}")
         lines.append(f"┃ {m_close_execution_note(config)}")
         lines.append("┃━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+        body = "\n".join(line[2:] for line in lines[3:-1]) + "\n只读统计，不参与下单。ACE按A>C互斥。"
+        if render_only:
+            return body
         logger().info("\n".join(lines))
-        _push_close_candidate_summary_once(
-            signal_date,
-            "\n".join(line[2:] for line in lines[3:-1])
-            + "\n只读统计，不参与下单。ACE按A>C互斥。",
-        )
+        _push_close_candidate_summary_once(signal_date, body, pending=pending)
     except Exception as exc:
         logger().warning("收盘流水线候选产物统计失败（不影响信号和下单）：%s", exc)
 
@@ -1685,13 +1719,13 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
             if str(position.get("status", "")).lower() in {"open", "sell_pending"}
         ]
         blocked = _local_position_blocks_open_plan_broadcast(positions, action_date)
-        level, risk = _c_candidate_status(selected, signal_date, action_date)
+        level, risk = ("", "") if blocked else _c_candidate_status(selected, signal_date, action_date)
         c_blocked = level in {"BLOCK", "UNKNOWN"}
         if c_blocked:
             readonly_reasons["C"] = risk
         elif level == "LIMIT":
             selected.update(c_risk=level, c_risk_note=risk)
-        notice = _candidate_notice(selected, signal_date, action_date)
+        notice = "" if blocked else _candidate_notice(selected, signal_date, action_date)
         if notice and not (blocked or c_blocked):
             readonly_reasons[selected["strategy"]] = "本轮未通过开仓核验"
         final_buy = None if blocked or c_blocked or notice else selected
@@ -1872,7 +1906,13 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
         signal = latest_signal_for_buy_date(M_SIGNAL_RECENT_PATH, str(action_date))
         if not signal:
             return "", ""
-        if _close_data_block_reason(load_json_config(PROJECT_ROOT / "config" / "config.json"), str(action_date)):
+        if has_open_local_position(M_LEG):
+            return "M：仍有M持仓（当天收盘卖出），M同一时间最多1只，不开新M。", ""
+        config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+        if (signal.get("candidates") and portfolio_framework(config) == FRAMEWORK_ACE_M_L
+                and (has_open_local_position("ACE") or ace_active)):
+            return "M：ACE+M+L下ACE今天有开仓计划或持仓，M不开仓。", ""
+        if _close_data_block_reason(config, str(action_date)):
             return "M不开新仓（收盘数据核对未通过）。", ""
         from src.candidate_risk import filter_m
         filtered, skipped = filter_m(signal, action_date, preview=action_date > now_beijing().strftime("%Y%m%d"))
@@ -1890,8 +1930,8 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
         options = dict(
             action_date=action_date, ace_active=ace_active or has_open_local_position("ACE"),
             plan=plan or {}, positions=load_positions(),
-            config=load_json_config(PROJECT_ROOT / "config" / "config.json"),
-            gate_mode=_ace_gate_mode_for(action_date), has_m_position=has_open_local_position(M_LEG),
+            config=config,
+            gate_mode=_ace_gate_mode_for(action_date), has_m_position=False,
             window_closed=(str(action_date) < now.strftime("%Y%m%d")
                            or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= M_POV_END_TIME)),
             **(framework_kwargs or {}),
@@ -2111,14 +2151,83 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     ), sections
 
 
-def _send_close_plan(plan, *, force=False, recovery=None, expected_review=None):
+def _close_sources_ready(signal, action):
+    """只读既有核对结果。龙虎榜尚未到齐与已明确无L候选是两个状态。"""
+    from src.rolling_signal_store import latest_signal_for_buy_date, NO_CANDIDATE, SIGNAL_READY
+    from src.strategy_l import L_VERSION
+
+    config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+    gate = close_data_gate(config, PROJECT_ROOT, action)
+    if not gate["allowed"]:
+        return False
+    if (portfolio_framework(config) != FRAMEWORK_ACE_M_L or not (config.get("strategy_l") or {}).get("enabled", True)
+            or has_open_local_position("L")):
+        return True
+    item = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, action) or {}
+    if item.get("lhb_source") == "eastmoney":
+        import src.candidate_risk as candidate_risk
+        try:
+            proof = candidate_risk.decode(candidate_risk._read())
+            if (proof["signal"] != signal or proof["buy"] != action
+                    or proof["checked"] > candidate_risk._stamp()
+                    or proof.get("notice_l_result") != (item.get("ts_code") or "")):
+                return False
+        except (ValueError, KeyError, TypeError, AttributeError, OSError):
+            return False  # 公开源预案不能代替已确认的龙虎榜对账结果。
+    return (item.get("signal_date") == signal and item.get("planned_buy_date") == action
+            and item.get("l_version") == L_VERSION
+            and ((item.get("status") == NO_CANDIDATE and not item.get("ts_code")) or
+                 (item.get("status") == SIGNAL_READY and bool(item.get("ts_code")))))
+
+
+def _close_round(plan):
+    """只有已启动初选统计的收盘流水线进入双轮推送。旧记录仍走原有更正逻辑。"""
+    signal, action = plan.get("signal_date"), plan["action_date"]
+    path = PROJECT_ROOT / "data" / "state" / _CLOSE_CANDIDATE_PUSHED_FILE
+    record = read_open_plan_push(path)
+    if not signal or record.get("initial") != signal:
+        return None
+    if signal not in record.get("signal_dates", []):
+        _push_close_candidate_summary_once(signal, record["body"], pending=record.get("pending", True))
+        record = read_open_plan_push(path)
+    ready = _close_sources_ready(signal, action)
+    return dict(first_sent=signal in record.get("signal_dates", []), ready=ready,
+                summary=_log_close_pipeline_candidate_summary(signal, render_only=True) if ready else "",
+                pending=plan.get("pending_candidate"), initial_pending=record.get("pending", True),
+                l_held=has_open_local_position("L"),
+                c_blocked=bool(plan.get("c_blocked_code") and not plan.get("ace_blocked_by_holdings")))
+
+
+def _send_close_plan(plan, *, force=False, recovery=None, expected_review=None, notify=None):
     """只收集本轮实际影响开仓的首选。未出榜的策略、被持仓挡住的票不拖延其他计划。"""
     checks = {}
-    title, body, sections = _render_open_plan_notice(dict(plan, _close_checks=checks), "收盘",
-                                                     recovered=recovery is not None)
+    rounds = _close_round(plan)
+    options = {"recovered": True} if recovery is not None else {}
+    title, body, sections = _render_open_plan_notice(dict(plan, _close_checks=checks), "收盘", **options)
+    if rounds:
+        body = body.replace("等晚上龙虎榜数据出全后算好单独推送", "待龙虎榜数据出全后核定")
     return deliver_open_plan_notice(_PLAN_PUSH_STATE, plan["action_date"], "收盘", title, body, sections,
-                                    _notify, force=force, signal_date=plan.get("signal_date", ""),
-                                    checks=checks, recovery=recovery, expected_review=expected_review)
+                                    notify or _notify, force=force, signal_date=plan.get("signal_date", ""),
+                                    checks=checks, recovery=recovery, expected_review=expected_review, rounds=rounds)
+
+
+def _legacy_close_check(state, today):
+    """旧版待核就发了空计划。仅从已发记录找回待查标的，结论仍由当期凭据和正式计划给出。"""
+    previous = state.get("close_plan") or {}
+    sections = previous.get("sections") or {}
+    action = previous.get("action_date") or ""
+    if (not previous.get("sent_at") or state.get("last_pushed") != f"{action}-收盘"
+            or action <= today or "无新开仓计划" not in sections.get("开仓计划", "")):
+        return None
+    match = re.search(r"([AC])策略 (\d{6}\.(?:SH|SZ|BJ)) [^；。]*（本轮未通过开仓核验）",
+                      sections.get("ACE", ""))
+    if not match:
+        return None
+    signal = _latest_planned_orders_signal_date()
+    if not signal or not signal <= today < action:
+        return None
+    leg, code = match.groups()
+    return signal, action, {leg + "|" + code: ANNOUNCEMENT_PENDING}
 
 
 def retry_close_plan_notice(now: datetime.datetime) -> None:
@@ -2128,9 +2237,18 @@ def retry_close_plan_notice(now: datetime.datetime) -> None:
     checks = review.get("checks")
     signal, action = review.get("signal"), review.get("action")
     today = now.strftime("%Y%m%d")
-    if not checks or not signal or not action or not signal <= today < action:
+    if not review:
+        legacy = _legacy_close_check(state, today)
+        if not legacy:
+            return
+        signal, action, checks = legacy
+    if not signal or not action or not signal <= today < action:
         return
     if state.get("last_pushed") == f"{action}-早盘":
+        return
+    if review.get("wait_data") and not review.get("retry") and not _close_sources_ready(signal, action):
+        return
+    if not checks and not (review.get("wait_data") or review.get("retry")):
         return
     for key, before in checks.items():
         leg, code = key.split("|", 1)
@@ -2143,10 +2261,17 @@ def retry_close_plan_notice(now: datetime.datetime) -> None:
         if reason != before and reason != ANNOUNCEMENT_PENDING:
             break
     else:
-        return
+        changed = (review.get("quality") in ("waiting", "partial", "complete")
+                   and review_quality(signal, action, checks) not in ("waiting", review["quality"]))
+        if not (changed or review.get("wait_data") or review.get("retry")):
+            return
     plan = _log_decision_chain_summary(signal)
     if not plan or plan.get("signal_date") != signal or plan.get("action_date") != action:
         return
+    if not review:
+        candidate = plan.get("final_buy") or plan.get("pending_candidate") or {}
+        if candidate.get("strategy", "") + "|" + candidate.get("ts_code", "") not in checks:
+            return
     # 重启恢复、重算时，通知优先等到真正的计划文件，不能把文件尚未恢复当成无候选。
     if any(k.split("|", 1)[0] in (*AC_LEGS, "C专项") for k in checks) and not (
             plan.get("final_buy") or plan.get("pending_candidate") or plan.get("ace_blocked_by_holdings")

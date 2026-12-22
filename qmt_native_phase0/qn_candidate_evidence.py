@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
+import time
 import unicodedata
 
 from qmt_native_phase0.qn_c_risk_evidence import (
@@ -255,7 +256,7 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
             if alias == code and index_job is not None:
                 job, indexes = index_job
                 try:
-                    rows.extend(job.result())
+                    rows.extend(job.result(timeout=max(0, indexes.until - time.monotonic())))
                 finally:
                     # 后续旧代码、正文和附件沿用原限速，不能紧接上一笔索引请求。
                     source.last = max(source.last, indexes.last)
