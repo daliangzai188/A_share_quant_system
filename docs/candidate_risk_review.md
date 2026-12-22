@@ -1,5 +1,27 @@
 # 候选公告风险复核
 
+## 单轮取证提速与长年审报告补查
+
+沿用收盘、夜间和盘前复核。候选、风险排除与解除、交易规则和重试安排不变。没有新增常驻线程或定时任务。旧版的完成标记不能跳过本版核验。
+
+| 文件和方法 | 改动与限制 |
+|---|---|
+| `qn_candidate_review.collect`、`qn_candidate_evidence.inspect_candidate` 和 `filings` | 同一只股票的公告索引与基础数据同步取证。公开源用单独的无凭据会话。逐股处理，两路都结束后才汇总。保留每个来源的请求间隔、原时限和异常记录。 |
+| `qn_candidate_evidence.ReviewSource.tushare` | 同一轮中，只有交易所、日期范围和请求字段等参数完全相同、逐日完整且信号日开市的日历可复用。缺日、重复、失败和跨轮重新查。 |
+| `qn_candidate_documents.DocumentBatch.remember/reject/parsed_pdf`、`qn_candidate_pdf.read_pdf` | 成功重新下载后校验原件身份、时点、地址和文件摘要。仅在同批完整单份 PDF 与上次逐字节相同且解析记录校验通过时省掉重复解析。正文拼接、节选和多附件均不适用。每次重新计算风险。原有临时中断的处理规则不变。 |
+| `ReviewSource._identify_audit`、`_audit_match`、`qn_candidate_pdf.extract/worker` | 正常全文处理仍限 60 页。仅对原来超限、身份核实且有同期标准无保留意见的独立年审报告补查。网页超过 8 页，单一附件 61 至 400 页，剩余至少 12 秒时，最多读前 12 页，仍限 6 MB 和 8 秒隔离解析。比较文号、主体、期间、意见段和签署年份。 |
+
+补查摘要写在个股报告的 `audit_sections`。即便意见段一致，`complete` 仍为 `false`，保留全部原始待核原因。节选不进入完整原件缓存，也不能用来解除风险或证明全文安全。签署年份异常需要再查原件。
+
+在隔离副本运行以下检查。新增的 `tests/test_candidate_review_speed.py` 覆盖两路同时取证、失败和超时、日历完整性、附件冲突及长年审节选边界。历史复核应固定输入资料，分别比对原始归档和补齐正文的归档。断网或超时模拟不能代替真实来源的可靠性验证。
+
+```sh
+python -m pytest -q -p no:cacheprovider tests/test_candidate_review_speed.py
+python research/certify_plan_jia_release.py
+python -m pytest -q -p no:cacheprovider tests
+python tests/golden/golden_master.py check
+```
+
 ## 同批原件复核与夜间新增公告
 
 原来的收盘、夜间、08:32 盘前核验及重试照常执行。改动只在外部转发程序，沿用既有轮询。北京时间 08:15 开始，计划买入日的空闲夜间轮询按候选去重，补查信号日 21:00 后至查阅时已经公开的相关公告。覆盖跨周末披露及已验证的北交所旧代码。每只候选最多补查一次，每轮网络预算 90 秒、单股 30 秒，08:27 起不再启动补取。取证失败仍由盘前核验按当时的索引处理。没有额外推送、定时器、开仓凭据或独立的交易线程。

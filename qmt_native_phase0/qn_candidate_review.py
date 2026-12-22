@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, wait
 
 from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candidate, summarize
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
@@ -23,7 +24,7 @@ M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 4
+REVIEW_RULES = 5
 WARM_START = "081500"
 WARM_STOP = "082700"
 WARM_SECONDS = 90
@@ -245,9 +246,12 @@ def collect(root, names, signal, buy, stage, prior, clock, batch=None):
     until = time.monotonic() + LIMIT
     if prior.get("stage") == stage:
         done = {k: v for k, v in prior.get("stocks", {}).items() if not v["issues"]}
-    with requests.Session() as session:
+    with requests.Session() as session, requests.Session() as public, ThreadPoolExecutor(max_workers=1) as executor:
         session.trust_env = False
+        public.trust_env = False
         source = ReviewSource(session, token)
+        indexes = ReviewSource(public, "")
+        source.calendars = {}
         for code in sorted(names, key=lambda k: k in prior.get("stocks", {}) and
                            prior["stocks"][k]["issues"] != ["本轮取证时间不足"]):
             if code in done:
@@ -260,7 +264,17 @@ def collect(root, names, signal, buy, stage, prior, clock, batch=None):
             else:
                 try:
                     source.bind(batch, signal, buy)
-                    stocks[code] = dict(inspect_candidate(source, code, signal, buy, seen), **names[code])
+                    # 同一只票的两个独立来源可同时取，逐票仍串行。当前轮未收齐前绝不发布凭据。
+                    indexes.until = source.until
+                    indexes.last = max(indexes.last, source.last)
+                    job = executor.submit(indexes.announcement_file, code, signal, through=buy)
+                    try:
+                        result = inspect_candidate(source, code, signal, buy, seen, index_job=(job, indexes))
+                    finally:
+                        # 即便基本面查询异常，也等本票索引结束再处理下一只，不能串批。
+                        wait([job])
+                        source.last = max(indexes.last, source.last)
+                    stocks[code] = dict(result, **names[code])
                     if not token:
                         stocks[code]["issues"].insert(0, "缺少核验资料凭据")
                     continue

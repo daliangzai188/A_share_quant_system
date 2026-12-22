@@ -4,6 +4,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import re
+import unicodedata
 
 from qmt_native_phase0.qn_c_risk_evidence import (
     AUDIT_BLOCK, AUDIT_OK, BJ, HISTORY_START, HISTORY_TITLES, MIN_HALT_DAYS, EvidenceError, Source, TemporaryFetchError, interrupted,
@@ -15,7 +16,7 @@ from qmt_native_phase0.qn_disclosures import (
 
 from qmt_native_phase0 import qn_candidate_clearance as clearance
 from qmt_native_phase0.qn_candidate_documents import issuer
-from qmt_native_phase0.qn_candidate_pdf import documents, read_pdf
+from qmt_native_phase0.qn_candidate_pdf import AuditExcerpt, documents, read_pdf
 from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date
 
 from qmt_native_phase0.qn_candidate_finance import (
@@ -25,18 +26,89 @@ from qmt_native_phase0.qn_candidate_finance import (
 CONTENT = "https://np-cnotice-stock.eastmoney.com/api/content/ann"
 
 
+def _audit_match(row, web, excerpt, audit, aliases):
+    """只比对应的年审意见段。哪怕三处相符也不认定全文完整，不给交易侧生成解除凭据。"""
+    name, year = row["title"].split(":", 1)[0], audit["period"][:4]
+    pages = excerpt.excerpt["prefix"]
+    note = dict(pdf_pages=excerpt.excerpt["pages"], read_pages=len(pages), web_pages=web["count"],
+                pdf_sha256=excerpt.sha256, period=audit["period"], complete=False,
+                opinion_matched=False, detail="审计意见、主体或签字信息待复核")
+    if not pages or issuer("".join(pages), aliases) is False:
+        return note
+
+    def compact(text):
+        return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+
+    pdf, body = compact("".join(pages)), compact(web["text"])
+    # 不以证券简称或单个关键词认定同一份年审。必须有同文号、股东抬头、期间和完整意见段。
+    pattern = (r"审计报告([\u4e00-\u9fffA-Za-z0-9()〔〕\[\]]{1,30}审字第?\d{5,24}号)"
+               r"([\u4e00-\u9fffA-Za-z0-9()]{2,64}股份有限公司)全体股东:")
+    sections = []
+    for text in (body, pdf):
+        headers = re.findall(pattern, text)
+        opinions = re.findall(r"一、审计意见(.{40,2400}?)二、形成审计意见的基础", text)
+        if len(headers) != 1 or len(opinions) != 1 or compact(name) not in headers[0][1]:
+            return note
+        sections.append((headers[0], opinions[0]))
+    if sections[0] != sections[1]:
+        return note
+    number = re.search(r"审字第?(\d{5,24})号", pdf)
+    if not number or set(re.findall(r"审字第?(\d{5,24})号", body + pdf)) != {number[1]}:
+        return note
+    opinion = sections[0][1]
+    if (year + "年12月31日" not in opinion or year + "年度" not in opinion
+            or sections[0][0][1] not in opinion
+            or not all(s in opinion for s in ("我们认为", "所有重大方面", "公允反映"))
+            or re.search(r"否定意见|无法表示意见|保留意见|不能|未能|无法|不公允|未公允|不符合|除.{0,200}外", opinion)
+            or re.search(r"与持续经营相关的重大不确定性|强调事项|形成(?:保留|否定|无法表示)意见", pdf + body)):
+        return note
+    note.update(opinion_matched=True, detail="意见段与结构化年审相符，长附件未全核")
+    years = re.findall(r"([〇零○一二三四五六七八九0-9]{4})年(?=[一二三四五六七八九十0-9]{1,2}月)",
+                       pdf.rsplit("中国注册会计师", 1)[-1]) if "中国注册会计师" in pdf else []
+    if not years:
+        note["detail"] = "意见段相符，签署年份待核"
+    else:
+        signed = years[-1].translate(str.maketrans("〇零○一二三四五六七八九", "000123456789"))
+        note["signature_year"] = signed
+        if signed <= year or signed > audit["disclosed"][:4]:
+            note["detail"] = "意见段相符，签署年份与报告期或披露时间不符"
+    return note
+
+
 class ReviewSource(Source):
     """只复用既有只读接口。正文不可得或不能核对时，保留标题和待核原因。"""
 
     batch = None
+    calendars = None
+    signal_day = None
+    _audit_info = None
+    _pdf_context = None
+    _audit_url = None
 
     def bind(self, batch, signal, buy):
+        self.signal_day = signal
         self.batch = batch if batch is not None and batch.period == (signal, buy) else None
         self.reused = {}
+        self._audit_info = None
+        self.audit_sections = {}
 
     def tushare(self, name, columns, **params):
         _need(bool(self.token), "缺少数据凭据")
-        return super().tushare(name, columns, **params)
+        if name != "trade_cal" or self.calendars is None or params.get("end_date") != self.signal_day:
+            return super().tushare(name, columns, **params)
+        # 同轮、同交易所、同区间共用完整日历。错误、缺日、重复和跨轮结果均不缓存。
+        key = (tuple(columns), tuple(sorted(params.items())))
+        if key in self.calendars:
+            return [r.copy() for r in self.calendars[key]]
+        rows = super().tushare(name, columns, **params)
+        first, last = _date(params["start_date"]), _date(params["end_date"])
+        if (len(rows) == (last - first).days + 1
+                and len({r["cal_date"] for r in rows}) == len(rows)
+                and all(r["exchange"] == params["exchange"] and str(r["is_open"]) in ("0", "1")
+                        and first <= _date(r["cal_date"]) <= last for r in rows)
+                and any(str(r["is_open"]) == "1" and r["cal_date"] == self.signal_day for r in rows)):
+            self.calendars[key] = [r.copy() for r in rows]
+        return rows
 
     def body(self, record, observed):
         pages, total = [], None
@@ -61,6 +133,8 @@ class ReviewSource(Source):
                 self._attachments = documents(data, record["art"])
             count = int(data.get("page_size_ch") or data.get("page_size") or 0)
             body = data.get("notice_content")
+            if index == 1 and count > 8 and self._audit_info:
+                self._identify_audit(record, data, count, body, observed)
             _need(0 < count <= 8 and total in (None, count) and isinstance(body, str)
                   and 0 < len(body) <= 200000 and body not in pages, "正文缺页或重复")
             total = count
@@ -69,9 +143,32 @@ class ReviewSource(Source):
                 return "".join(pages)
         raise EvidenceError("正文过长")
 
+    def _identify_audit(self, row, data, count, body, observed):
+        """只在原本不支持的超长独立年审上加做核对。正文正常或多附件仍走原流程。"""
+        audit = self._audit_info.get("audit") or {}
+        match = re.fullmatch(r"([^:]+):(\d{4})年?年度审计报告", row["title"])
+        primary = "https://pdf.dfcfw.com/pdf/H2_" + row["art"] + "_1.pdf"
+        if (not match or self._attachments != [primary] or not self._consistent
+                or not isinstance(body, str) or not 0 < len(body) <= 200000
+                or audit.get("opinion") != AUDIT_OK or audit.get("period") != match[2] + "1231"
+                or audit.get("disclosed") != row["date"] or self._audit_info.get("identity_conflict")
+                or not row.get("indexed") or not data.get("eitime") or not row.get("displayed")
+                or not available(row, observed) or str(data.get("notice_date"))[:10].replace("-", "") != row["date"]):
+            return
+        security = data.get("security")
+        if not isinstance(security, list) or len(security) != 1 or not isinstance(security[0], dict):
+            return
+        aliases = self._audit_info["aliases"]
+        if (security[0].get("stock") not in {s[:6] for s in aliases}
+                or security[0].get("short_name") != match[1] or issuer(body, aliases) is False):
+            return
+        self._audit_url = primary
+        self._audit_web = dict(count=count, text=body)
+
     def evidence_text(self, row, observed, aliases, issues):
         """正文不可用时回退同公告 PDF，有附加文档时逐件核验。"""
         self._attachments = None
+        self._audit_url = self._audit_web = None
         self._page, self._consistent = 1, True
         batch, art = self.batch, row["art"]
         parts, files, missing = [], [], []
@@ -106,6 +203,7 @@ class ReviewSource(Source):
                              and not halt_date(parts[0], observed.strftime("%Y%m%d")))):
                 continue
             try:
+                self._pdf_context = (row, observed)
                 content, entry = read_pdf(self, url, aliases)
                 files.append(entry)
                 parts.append(content)
@@ -113,6 +211,10 @@ class ReviewSource(Source):
                 pdf_error = type(exc).__name__
                 transient = transient and interrupted(exc)
                 missing.append("公告附件待核 " + art)
+                if isinstance(exc, AuditExcerpt) and self._audit_url == url:
+                    self.audit_sections[art] = _audit_match(row, self._audit_web, exc, self._audit_info["audit"], aliases)
+            finally:
+                self._pdf_context = None
         text = "。".join(parts)
         if batch:
             if not parts and transient and missing:
@@ -124,7 +226,7 @@ class ReviewSource(Source):
             elif missing or not self._consistent:
                 batch.reject(art)
             else:
-                batch.remember(row, aliases, observed, text, files)
+                batch.remember(row, aliases, observed, text, files, pdf_only=len(parts) == len(files) == 1)
         if not parts:
             missing.append("公告正文待核 " + art)
         issues.extend(missing)
@@ -146,11 +248,18 @@ class ReviewSource(Source):
         return [code, self._mapping[code]] if code in self._mapping else [code]
 
 
-def filings(source, code, signal, buy, observed, issues, aliases=(), releases=None):
+def filings(source, code, signal, buy, observed, issues, aliases=(), releases=None, index_job=None):
     rows = []
     for alias in aliases or [code]:
         try:
-            if alias == code:
+            if alias == code and index_job is not None:
+                job, indexes = index_job
+                try:
+                    rows.extend(job.result())
+                finally:
+                    # 后续旧代码、正文和附件沿用原限速，不能紧接上一笔索引请求。
+                    source.last = max(source.last, indexes.last)
+            elif alias == code:
                 rows.extend(source.announcement_file(alias, signal, through=buy))
             else:
                 # 历史代码可能已停止更新，允许旧索引为空，但不能代替当前代码主索引。
@@ -375,11 +484,12 @@ def summarize(code, signal, buy, observed, info, notices, events, issues, source
                 reasons=[s for _, s in ordered], issues=sorted(set(issues)), events=events)
 
 
-def inspect_candidate(source, code, signal, buy, observed):
+def inspect_candidate(source, code, signal, buy, observed, *, index_job=None):
     issues, audits, releases = [], [], []
     info, notices = fundamentals(source, code, signal, observed, issues, audits)
+    source._audit_info, source.audit_sections = info, {}
     try:
-        events = filings(source, code, signal, buy, observed, issues, info["aliases"], releases)
+        events = filings(source, code, signal, buy, observed, issues, info["aliases"], releases, index_job)
     except (EvidenceError, ValueError, TypeError, KeyError) as exc:
         issues.append("公告未核全" + ("，" + str(exc) if isinstance(exc, EvidenceError) else ""))
         events = []
@@ -389,6 +499,8 @@ def inspect_candidate(source, code, signal, buy, observed):
     except (EvidenceError, ValueError, KeyError, TypeError, OverflowError):
         issues.append("补充财务证据待核")
     result = summarize(code, signal, buy, observed, info, notices, events, issues, source)
+    if source.audit_sections:
+        result["audit_sections"] = source.audit_sections.copy()
     if getattr(source, "reused", None):
         result["reused_documents"] = source.reused.copy()
         result["issues"].append("原件临时不可用，已复核同批原件，仍按原时点重试")

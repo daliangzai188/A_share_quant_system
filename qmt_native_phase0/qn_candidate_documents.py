@@ -40,6 +40,7 @@ class DocumentBatch:
     def __init__(self, signal, buy):
         self.period = (signal, buy)
         self.items = {}
+        self.pdf_only = set()
         self.rejected = set()
         self.chars = 0
         self.warmed = set()
@@ -47,6 +48,7 @@ class DocumentBatch:
         self.added = {}
 
     def reject(self, art):
+        self.pdf_only.discard(art)
         old = self.items.pop(art, None)
         if old:
             self.chars -= len(old.text)
@@ -77,7 +79,7 @@ class DocumentBatch:
             self.reject(art)
         return None if art in self.rejected else key
 
-    def remember(self, row, aliases, observed, text, files):
+    def remember(self, row, aliases, observed, text, files, *, pdf_only=False):
         key = self.check(row, aliases, observed)
         art = row["art"]
         if not key or not text or not issuer(text, aliases):
@@ -97,7 +99,17 @@ class DocumentBatch:
         if len(self.items) < self.MAX_ITEMS and self.chars + len(text) <= self.MAX_CHARS:
             fields = key, observed.astimezone(BJ).isoformat(), text, refs
             self.items[art] = Original(*fields, _digest(*fields))
+            if pdf_only and len(refs) == 1:
+                self.pdf_only.add(art)
             self.chars += len(text)
+
+    def parsed_pdf(self, row, aliases, observed, url, sha256):
+        """本轮重新下载的字节完全相同，才可省掉一次完整解析。不能拿混合正文代替 PDF。"""
+        if row["art"] in self.pdf_only:
+            old = self.restore(row, aliases, observed)
+            if old and old.files == ((url, sha256),):
+                return old.text
+        return None
 
     def restore(self, row, aliases, observed):
         if self.check(row, aliases, observed):
