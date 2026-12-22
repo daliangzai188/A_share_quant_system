@@ -8,6 +8,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from src.candidate_risk import PENDING, RED
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing
 from src.open_plan_notification import ace_notice_has_plan, l_plan_details
@@ -19,6 +20,18 @@ from src.daemon.plans import (
     has_open_local_position, loss_streak_multiplier_for, st_open_forbidden,
 )
 from src.daemon.buy_l import L_POV_END_TIME
+
+
+def close_review_reason(plan, leg, candidate, reason):
+    """只记录当前预案真正用到的票，凭据时刻、文章编号及资料提示不参与计划比较。"""
+    checks = plan.get("_close_checks")
+    if checks is None:
+        return ""
+    code = candidate["ts_code"]
+    checks[leg + "|" + code] = reason
+    if reason.startswith(RED + "，"):
+        return "收盘公告核验未通过，" + reason[len(RED) + 1:] + "。本轮不纳入开仓预案，盘前复核。"
+    return ""
 
 
 def record_exclusion(plan, leg, candidate, reason):
@@ -84,10 +97,12 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
             has_l_position=has_open_local_position(L_LEG), streak_mult=streak, ace_codes=ace_codes,
             l_version=L_VERSION, plan=plan, positions=positions, config=config, al_eligible=eligible,
             window_closed=window_closed, cl_preference=cl_preference)
+        detail = close_review_reason(plan, "L", signal, reason) if first else ""
         if reason:
             if first:
                 record_exclusion(plan, "L", signal, reason)
-                text = "L：首选未通过开仓核验，不开仓、不递补。"
+                text = ("L：" + _format_candidate_stock(signal) + " " + detail + "不递补。"
+                        if detail else "L：首选未通过开仓核验，不开仓、不递补。")
             return text, "", {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak}
         return text, first, {"framework": FRAMEWORK_ACE_M_L, "l_reserve_pct": reserve, "streak_mult": streak,
                              "al_joint": joint, "cl_preference": cl_preference,
@@ -213,9 +228,7 @@ def _close_recovery_message(action: str, signal_date: str, data_summary: str,
     level = "active"
     if isinstance(old_sections, dict):
         changed = [key for key, value in sections.items() if value != old_sections.get(key, "")]
-        if not changed:
-            lines.append(f"本次计划与 {previous['sent_at']} 已推送的计划一致。")
-        else:
+        if changed:
             title = f"📋 {action_label} 开仓计划更新"
             level = "timeSensitive"
             lines.append(f"与 {previous['sent_at']} 已推送的计划相比：")
@@ -224,9 +237,17 @@ def _close_recovery_message(action: str, signal_date: str, data_summary: str,
     return title, "\n".join(lines), level
 
 
+def _save_notice_state(path, state):
+    mkdir_p(path.parent)
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    _replace_runtime_file_with_retry(temporary, path)
+
+
 def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str, body: str,
                              sections: dict[str, str], notify, *, force: bool = False,
-                             recovery: tuple[str, str, str] | None = None, exclusions_only: bool = False) -> bool:
+                             recovery: tuple[str, str, str] | None = None, exclusions_only: bool = False,
+                             signal_date: str = "", checks=None, expected_review=None) -> bool:
     """只在推送渠道接受后落标，兼容仅有 last_pushed 的旧记录。"""
     key = f"{action}-{occasion}"
     with _PLAN_NOTICE_LOCK:
@@ -235,15 +256,37 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
         previous = state.get("close_plan")
         if not isinstance(previous, dict) or previous.get("action_date") != action or not previous.get("sent_at"):
             previous = {}
-        if recovery is not None:
-            signal_date, generation, summary = recovery
-            if state.get("recovered_plan") == [action, generation] or state.get("last_pushed") == f"{action}-早盘":
+        if occasion == "收盘":
+            prior = state.get("close_review")
+            if expected_review is not None and prior != expected_review:
+                return True  # 等待期间已有较新的计划，不能让旧回调覆盖它。
+            if state.get("last_pushed") == f"{action}-早盘":
                 return True
-            recovered = state.get("recovered_plan")
-            if isinstance(recovered, list) and recovered[:1] == [action] and previous.get("sections") == sections:
+            review = dict(signal=signal_date, action=action, checks=checks or {})
+            if PENDING in review["checks"].values():
+                waiting = dict(review, waiting=True)
+                if prior != waiting:
+                    state["close_review"] = waiting
+                    _save_notice_state(path, state)
+                    logger().info("[开仓计划推送] %s 等首轮有效公告核验，不提前发送空计划", action)
+                return False
+            state["close_review"] = review
+            if previous.get("sections") == sections:
+                # 只更新内部核验进度。核对批次、核对时间本身不构成一次计划变更。
+                if recovery:
+                    state["recovered_plan"] = [action, recovery[1]]
+                if prior != review or recovery:
+                    _save_notice_state(path, state)
                 return True
-            title, body, level = _close_recovery_message(action, signal_date, summary, sections, previous)
-            event = "system_error"
+            if recovery is not None:
+                signal_date, generation, summary = recovery
+                title, body, level = _close_recovery_message(action, signal_date, summary, sections, previous)
+                event = "system_error"
+            elif previous and isinstance(previous.get("sections"), dict):
+                if title.startswith("📋 "):
+                    title = "📋 明日开仓计划更新｜" + title[2:]
+            elif state.get("last_pushed") == key and not force:
+                return True  # 旧版只留下发送标记，不能凭空断言计划已变化。
         elif state.get("last_pushed") == key and not (force or exclusions_only):
             return True
         # 不把证据附件、资料缺口、复核时刻、持仓估值作为风险去重键。
@@ -271,9 +314,6 @@ def deliver_open_plan_notice(path: Path, action: str, occasion: str, title: str,
                                    "sections": sections}
         if recovery is not None:
             state["recovered_plan"] = [action, recovery[1]]
-        mkdir_p(path.parent)
-        temporary = path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
-        _replace_runtime_file_with_retry(temporary, path)
+        _save_notice_state(path, state)
         logger().info("[开仓计划推送] 已推送 %s:%s", occasion, title)
         return True

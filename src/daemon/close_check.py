@@ -281,16 +281,24 @@ def _c_review_notice(config, day, now):
     plan = reports._log_decision_chain_summary(day)
     if not plan or plan.get("action_date") != action:
         return
-    title, body, sections = reports._render_open_plan_notice(plan, "收盘")
-    last = reports.read_open_plan_push(reports._PLAN_PUSH_STATE).get("close_plan") or {}
-    if last.get("action_date") != action or last.get("sections") != sections:
-        if not reports.deliver_open_plan_notice(reports._PLAN_PUSH_STATE, action, "收盘",
-                                                title, body, sections, _notify, force=True):
-            return
+    checks = {}
+    title, body, sections = reports._render_open_plan_notice(dict(plan, _close_checks=checks), "收盘")
+    if not reports.deliver_open_plan_notice(reports._PLAN_PUSH_STATE, action, "收盘",
+                                            title, body, sections, _notify, force=True,
+                                            signal_date=day, checks=checks):
+        return
     entry["c_notice"] = req
     entry["c_level"] = level
     entry["c_reason"] = reason
     _write(day, entry, now)
+
+
+def _retry_close_notice(now):
+    try:
+        if not _pipeline_running():
+            reports.retry_close_plan_notice(now)
+    except Exception as exc:
+        logger().warning("收盘预案公告核验通知失败，下轮重试，不影响交易：%s", exc)
 
 
 def close_data_check_tick(now: datetime.datetime | None = None) -> str:
@@ -299,11 +307,14 @@ def close_data_check_tick(now: datetime.datetime | None = None) -> str:
     config = load_json_config(PROJECT_ROOT / "config" / "config.json")
     settings = settings_from_config(config)
     if not settings["enabled"]:
+        _retry_close_notice(now)
         return "disabled"
     _push_stale_note(now, settings)
     signal = _expected_signal_date()
     result = _check_close_data(now, settings, signal)
     _push_stale_followup(now, settings, signal, result)
+    if result == "pending" or result in VERIFIED:
+        _retry_close_notice(now)
     if result in VERIFIED:
         try:
             _c_review_notice(config, signal.strftime("%Y%m%d"), now)

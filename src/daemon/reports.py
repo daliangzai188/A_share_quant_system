@@ -82,8 +82,10 @@ from src.daemon.buy import (
 from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import (
     _ace_no_open_plan_reason, _format_candidate_stock, _format_strategy_candidate,
-    closing_budget_inputs, deliver_open_plan_notice, l_plan_line, plan_holding_line, read_open_plan_push, record_exclusion,
+    close_review_reason, closing_budget_inputs, deliver_open_plan_notice, l_plan_line, plan_holding_line,
+    read_open_plan_push, record_exclusion,
 )
+from src.candidate_risk import PENDING as ANNOUNCEMENT_PENDING
 from src.close_data_check import is_close_data_reason, plan_notice, stop_label
 from src.open_plan_notification import ace_notice_executable, ace_notice_has_plan, combined_plan_title, m_close_execution_note, m_plan_notice
 
@@ -1894,8 +1896,8 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
                            or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= M_POV_END_TIME)),
             **(framework_kwargs or {}),
         )
+        first = []
         if skipped:
-            first = []
             original = m_plan_notice(signal, eligible_first=first, **options)
             if not first:
                 return original
@@ -1903,9 +1905,28 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
             for note in skipped:
                 if note.startswith(code + " "):
                     record_exclusion(plan or {}, "M", first[0], note[len(code) + 1:])
-            if not filtered:
-                return "M：本轮没有通过核验的可执行候选。", ""
-        return m_plan_notice(filtered, **options)
+        chosen = []
+        line, name = (m_plan_notice(filtered, eligible_first=chosen, **options) if filtered
+                      else ("M：本轮没有通过核验的可执行候选。", ""))
+        if (plan or {}).get("_close_checks") is None:
+            return line, name
+        # 首选被排除后才看递补票。已选中前面的票时，后面的资料缺口不应拖延预案。
+        reasons = dict(note.split(" ", 1) for note in skipped)
+        details = []
+        for candidate in sorted(signal.get("candidates") or [], key=lambda c: int(c.get("rank", 999))):
+            code = candidate.get("ts_code")
+            if chosen and code == chosen[0]["ts_code"]:
+                close_review_reason(plan, "M", candidate, "")
+                break
+            if code not in reasons:
+                continue
+            eligible = []
+            m_plan_notice(dict(signal, candidates=[candidate]), eligible_first=eligible, **options)
+            if eligible:
+                detail = close_review_reason(plan, "M", candidate, reasons[code])
+                if detail:
+                    details.append("M：" + _format_candidate_stock(candidate) + " " + detail)
+        return "".join(details) + line, name
     except Exception as exc:
         logger().warning("M计划摘要生成失败（不影响交易）：%s", exc)
         return "", ""
@@ -1930,9 +1951,9 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     plan = dict(plan, _excluded=excluded if occasion == "早盘" else None)
     buy = plan.get("final_buy") or plan.get("pending_candidate")
     reason = _candidate_notice(buy, plan.get("signal_date"), plan.get("action_date"), preview=occasion == "收盘")
+    original = dict(plan, final_buy=buy)
     if reason:
         leg = buy["strategy"]
-        original = dict(plan, final_buy=buy)
         plan = dict(plan, final_buy=None, live_sizing=None,
                     broadcast_candidates={**(plan.get("broadcast_candidates") or {}), leg: buy},
                     readonly_candidate_reasons={**(plan.get("readonly_candidate_reasons") or {}), leg: "本轮未通过开仓核验"})
@@ -1947,11 +1968,23 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     gate_mode = _ace_gate_mode_for(action)
     close_line, close_block = plan_notice(load_json_config(PROJECT_ROOT / "config" / "config.json"), PROJECT_ROOT,
                                           action, ace_gate_ok=gate_mode in (ACE_GATE_FULL, ACE_GATE_REDUCED))
-    if (reason and not close_block and not plan.get("c_blocked_code")
+    if (buy and not close_block and not plan.get("c_blocked_code")
             and ace_notice_executable(original, gate_mode)
             and not (original.get("live_sizing") or {}).get("blocked_by_existing_position")
             and _c_candidate_status(buy, plan.get("signal_date"), action)[0] not in ("BLOCK", "UNKNOWN")):
-        record_exclusion(plan, leg, buy, reason)
+        # 核验恰好在决策链与渲染之间完成时，下一轮重算定仓，不能把旧空计划发出去。
+        review_reason = ANNOUNCEMENT_PENDING if not reason and not plan.get("final_buy") else reason
+        detail = close_review_reason(plan, buy["strategy"], buy, review_reason)
+        if reason:
+            record_exclusion(plan, leg, buy, reason)
+            if detail:
+                plan["readonly_candidate_reasons"][leg] = detail.rstrip("。")
+    if plan.get("_close_checks") is not None and plan.get("c_blocked_code") and not (
+            close_block or plan.get("ace_blocked_by_holdings")):
+        code = plan["c_blocked_code"]
+        level, _ = _c_candidate_status({"strategy": "C", "ts_code": code}, plan.get("signal_date"), action)
+        if level == "UNKNOWN":
+            plan["_close_checks"]["C专项|" + code] = ANNOUNCEMENT_PENDING
     # 收盘数据核对没通过时，ACE原计划按“已被门禁拦截”给L/M行和标题计数用（不算一只开仓）
     notice_plan = dict(plan, equity_curve_stop_reason=close_block) if close_block else plan
     budget_plan = notice_plan
@@ -2056,9 +2089,14 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     if "无新开仓计划" in title and "等晚上龙虎榜" in l_line:
         recovery_title = f"📋 {label}暂无静态开仓计划"
     recovery_m = "M：无候选。" if m_line.startswith("M：无候选（") else m_line.split("。按顺序", 1)[0]
-    sections = {"方案甲状态": phase_line, "开仓计划": recovery_title, "ACE": body.split("；可用资金", 1)[0],
+    ace_brief = body.split("；可用资金", 1)[0]
+    if "；可用资金" in body and "→ " in body:
+        ace_brief += "；" + body.split("→ ", 1)[1].split("。09:30", 1)[0]
+    sections = {"方案甲状态": phase_line, "开仓计划": recovery_title, "ACE": ace_brief,
                 "L": l_line.split("。09:20", 1)[0], "M": recovery_m,
                 "持仓安排": plan.get("plan_holdings", hold)}
+    if occasion == "收盘" and ace_notice_executable(notice_plan, gate_mode) and fb.get("strategy") == "A":
+        body += " A为收盘预案，盘前仍需公告终核。"
     if occasion == "收盘" and fb and fb.get("strategy") == "C" and load_json_config(
             PROJECT_ROOT / "config" / "config.json").get("c_risk_enabled"):
         body += " C为预案，盘前公告终核未通过则不开该股。"
@@ -2073,20 +2111,69 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     ), sections
 
 
+def _send_close_plan(plan, *, force=False, recovery=None, expected_review=None):
+    """只收集本轮实际影响开仓的首选。未出榜的策略、被持仓挡住的票不拖延其他计划。"""
+    checks = {}
+    title, body, sections = _render_open_plan_notice(dict(plan, _close_checks=checks), "收盘",
+                                                     recovered=recovery is not None)
+    return deliver_open_plan_notice(_PLAN_PUSH_STATE, plan["action_date"], "收盘", title, body, sections,
+                                    _notify, force=force, signal_date=plan.get("signal_date", ""),
+                                    checks=checks, recovery=recovery, expected_review=expected_review)
+
+
+def retry_close_plan_notice(now: datetime.datetime) -> None:
+    """沿用收盘核对线程。只在首轮可用或公告结论变化时重读正式计划，不用待核缓存拼定仓。"""
+    state = read_open_plan_push(_PLAN_PUSH_STATE)
+    review = state.get("close_review") or {}
+    checks = review.get("checks")
+    signal, action = review.get("signal"), review.get("action")
+    today = now.strftime("%Y%m%d")
+    if not checks or not signal or not action or not signal <= today < action:
+        return
+    if state.get("last_pushed") == f"{action}-早盘":
+        return
+    for key, before in checks.items():
+        leg, code = key.split("|", 1)
+        if leg == "C专项":
+            level, _ = _c_candidate_status({"strategy": "C", "ts_code": code}, signal, action)
+            if level == "UNKNOWN":
+                continue
+            break
+        reason = _candidate_notice({"strategy": leg, "ts_code": code}, signal, action)
+        if reason != before and reason != ANNOUNCEMENT_PENDING:
+            break
+    else:
+        return
+    plan = _log_decision_chain_summary(signal)
+    if not plan or plan.get("signal_date") != signal or plan.get("action_date") != action:
+        return
+    # 重启恢复、重算时，通知优先等到真正的计划文件，不能把文件尚未恢复当成无候选。
+    if any(k.split("|", 1)[0] in (*AC_LEGS, "C专项") for k in checks) and not (
+            plan.get("final_buy") or plan.get("pending_candidate") or plan.get("ace_blocked_by_holdings")
+            or plan.get("c_blocked_code")):
+        return
+    _send_close_plan(plan, expected_review=review)
+
+
 def push_open_plan_notification(occasion: str, *, force: bool = False) -> None:
-    """按决策链同源结果发送例行计划，核对重算后可显式更新。"""
+    """收盘按预案内容去重，早盘仍独立播报最终结果。"""
     try:
         plan = _last_final_plan
         if not plan:
             logger().info("[开仓计划推送] 无最终计划数据，跳过 %s 推送。", occasion)
             return
         action = str(plan.get("action_date", ""))
-        if not force and read_open_plan_push(_PLAN_PUSH_STATE).get("last_pushed") == f"{action}-{occasion}":
+        if occasion != "收盘" and not force and _plan_push_already_sent(action, occasion):
             return
-        # 收盘首次播报通常早于公告取证。早盘重新读取正式产物，不能沿用当晚的待核空计划。
         pending = plan.get("pending_candidate")
         if pending and not _candidate_notice(pending, plan["signal_date"], action, preview=occasion == "收盘"):
-            plan = _log_decision_chain_summary(plan["signal_date"]) or plan
+            fresh = _log_decision_chain_summary(plan["signal_date"])
+            if occasion == "收盘" and (not fresh or fresh.get("action_date") != action):
+                return
+            plan = fresh or plan
+        if occasion == "收盘":
+            _send_close_plan(plan, force=force)
+            return
         title, body, sections = _render_open_plan_notice(plan, occasion)
         deliver_open_plan_notice(_PLAN_PUSH_STATE, action, occasion, title, body, sections, _notify, force=force)
     except Exception as exc:
@@ -2115,14 +2202,10 @@ def _late_exclusion_notice() -> None:
 
 def push_recovered_close_plan(signal_date: str, action_date: str, generation: str, data_summary: str) -> bool:
     """使用本批决策链生成行情补齐通知，送入现有推送队列后记录。"""
-    if read_open_plan_push(_PLAN_PUSH_STATE).get("recovered_plan") == [action_date, generation]:
-        return True
     plan = _log_decision_chain_summary(signal_date)
     if plan is None or plan.get("action_date") != action_date:
         return False
-    title, body, sections = _render_open_plan_notice(plan, "收盘", recovered=True)
-    return deliver_open_plan_notice(_PLAN_PUSH_STATE, action_date, "收盘", title, body, sections, _notify,
-                                    recovery=(signal_date, generation, data_summary))
+    return _send_close_plan(plan, recovery=(signal_date, generation, data_summary))
 
 
 def _open_plan_execution_detail(plan: dict[str, Any]) -> str:

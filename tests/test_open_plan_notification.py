@@ -365,18 +365,21 @@ def test_recovered_plan_records_delivery_compares_and_respects_morning_receipt(t
             path, "20261214", occasion, "开仓计划", "模板", parts, notify, recovery=recovery
         )
 
-    assert send()
-    assert send(generation="a")
+    # 首次通知尚未发出时仍要给出完整补齐结果，已发的相同计划不再重复。
+    assert send(generation="initial")
     _, title, body = notify.call_args.args
     assert title == "✅ 12-11 收盘数据已补齐并核对通过"
     assert "📋 12-14 开仓计划｜无新开仓" in body and "541股，计划12-14 14:55平仓" in body
-    assert "与 17:58 已推送的计划一致" in body
-    assert send(generation="a") and send(generation="b") and notify.call_count == 2
+    path.unlink()
+    notify.reset_mock()
+    assert send()
+    assert send(generation="a") and send(generation="a") and send(generation="b")
+    assert notify.call_count == 1 and notify.call_args.args[1] == "开仓计划"
 
     changed = dict(sections, M="M计划：清研环境(301288.SZ)｜目标17.5%，预计1.19万")
     notify.return_value = False
     assert not send(changed, "c")
-    assert json.loads(path.read_text())["recovered_plan"] == ["20261214", "a"]
+    assert json.loads(path.read_text())["recovered_plan"] == ["20261214", "b"]
     notify.return_value = True
     assert send(changed, "c")
     _, title, body = notify.call_args.args
