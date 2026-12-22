@@ -2,12 +2,12 @@
  "combo_drawdown": {
   "as_of": "20261110",
   "peak": "20261103",
-  "value": "-0.066820883301804024"
+  "value": "-0.066820883528319386"
  },
  "combo_relative": {
   "as_of": "20261110",
   "days_behind": 0,
-  "value": "0.78074679025773275"
+  "value": "0.98913836423842327"
  },
  "factor_health": {
   "A": {
@@ -30,7 +30,7 @@
   "streak_from": "20261102",
   "trades": 719,
   "window_from": "20261013",
-  "window_return": "-0.11323366431787696",
+  "window_return": "-0.11323366431787729",
   "window_trades": 10,
   "worst_window_return": "-0.58503505574293102"
  },
@@ -48,7 +48,7 @@
   "L": {
    "as_of": "20261106",
    "trades": 115,
-   "value": "14.28053064194912"
+   "value": "14.280530641949111"
   },
   "M": {
    "as_of": "20260819",
@@ -64,7 +64,7 @@
   "streak_from": "",
   "trades": 92,
   "window_from": "20260206",
-  "window_return": "-0.074115092026597051",
+  "window_return": "-0.074115092026597273",
   "window_trades": 10,
   "worst_window_return": "-0.078429266545846033"
  },
@@ -81,7 +81,7 @@
   "worst_window_return": "-0.42176337690592869"
  },
  "replay": {
-  "ace_m_multiple": "1206505.7307310223",
+  "ace_m_multiple": "1710488.5134481059",
   "ace_only_multiple": "4347.1419703421916",
   "end": "20261110",
   "l_trades": 719,
