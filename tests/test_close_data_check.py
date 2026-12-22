@@ -723,18 +723,22 @@ def test_forwarder_runs_until_published_then_hourly_until_23(tmp_path, monkeypat
         return _Proc(3 if len(launched) == 1 else 0)
 
     runner, now = {}, dt.datetime(2026, 12, 9, 16, 0, tzinfo=F.BJ)
+    clock = Mock(wraps=time)
+    clock.time.return_value = now.timestamp()
+    monkeypatch.setattr(F, "time", clock)
     F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)
     assert launched[0][-2:] == ["--signal-date", S]
-    F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)    # 退出码3，10分钟内不再取
+    clock.time.return_value += 299
+    F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)    # 未满5分钟不重查
     assert len(launched) == 1 and not (tmp_path / ("close_ref_done_%s.json" % S)).exists()
-    runner["ref_started"] = time.time() - F.CLOSE_REF_RETRY_SECONDS - 1
+    clock.time.return_value += 1
     F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)
     F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)    # 返回0 → 发布标记
     assert len(launched) == 2 and (tmp_path / ("close_ref_done_%s.json" % S)).exists()
-    runner["ref_started"] = time.time() - F.CLOSE_REF_RETRY_SECONDS - 1
+    clock.time.return_value += 3599
     F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)
     assert len(launched) == 2                                                      # 发布后改成每小时
-    runner["ref_started"] = time.time() - F.CLOSE_REF_RECHECK_SECONDS - 1
+    clock.time.return_value += 1
     F.maybe_run_close_reference("live", runner, now=now, days=DAYS, popen=popen)
     assert len(launched) == 3
     runner["ref_proc"], runner["ref_started"] = None, 0

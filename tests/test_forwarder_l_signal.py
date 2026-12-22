@@ -6,6 +6,7 @@ import os
 import tempfile
 import time
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -51,14 +52,18 @@ def test_runs_until_done_then_marks_done_and_stops(monkeypatch):
             return _Proc(3 if len(launched) == 1 else 0)
 
         runner, now = {}, dt.datetime(2026, 11, 26, 17, 0, tzinfo=BJ)
+        clock = Mock(wraps=time)
+        clock.time.return_value = now.timestamp()
+        monkeypatch.setattr(F, "time", clock)
         pushed = []
         push = lambda title, body, alert: pushed.append((title, alert)) or True
         F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)
         assert launched[0][-3:] == ["--signal-date", "20261126", "--write-registry"]
-        F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen)      # 数据没出全（3），20 分钟内不再启动
+        clock.time.return_value += 599
+        F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen)      # 数据未齐，未满10分钟不重查
         assert len(launched) == 1 and not (Path(tmp) / "l_done_20261126.json").exists()
-        runner["l_started"] = time.time() - F.L_RETRY_SECONDS - 1
-        F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen)      # 20 分钟后再试
+        clock.time.return_value += 1
+        F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen)      # 满10分钟再试
         F.maybe_run_l_signal("live", runner, now=now, days=DAYS, popen=popen, push=push)  # 返回 0 → 完成标记+推送计划
         assert len(launched) == 2 and (Path(tmp) / "l_done_20261126.json").exists()
         assert pushed == [("t", False)]
@@ -184,7 +189,10 @@ def test_publishes_plan_before_starting_reconciliation_and_shares_process_slot(l
     assert pushed == [("计划", False)]
 
 
-def test_pending_reconciliation_survives_restart_and_waits_twenty_minutes(l_task_paths):
+def test_pending_reconciliation_survives_restart_and_waits_ten_minutes(l_task_paths, monkeypatch):
+    clock = Mock(wraps=time)
+    clock.time.return_value = int(time.time())
+    monkeypatch.setattr(F, "time", clock)
     checks, signals, audits = l_task_paths
     now = dt.datetime(2026, 11, 27, 9, 10, tzinfo=BJ)
     _write_plan(signals, status="NO_CANDIDATE")
@@ -211,14 +219,34 @@ def test_pending_reconciliation_survives_restart_and_waits_twenty_minutes(l_task
     call({})
     assert launched == [["--signal-date", "20261126", "--reconcile-only"]]
     for attempt in (2, 3):
-        then = time.time() - F.L_RETRY_SECONDS - 1
+        then = clock.time.return_value
         os.utime(checks / "l_reconciliation_20261126.log", (then, then))
+        clock.time.return_value += 599
+        call({})
+        assert len(launched) == attempt - 1
+        clock.time.return_value += 1
         runner = {}
         call(runner)
         assert len(launched) == attempt
         call(runner)
     call({})
     assert len(launched) == 3 and pushed == []
+
+
+def test_cl_attachment_keeps_its_own_twenty_minute_interval(l_task_paths, monkeypatch):
+    _, signals, _ = l_task_paths
+    ref = {"signal_date": DAYS[1], "planned_buy_date": DAYS[2]}
+    (signals.parent / "cl_reference.json").write_text(json.dumps(ref), encoding="utf-8")
+    plan = dict(ref, status="SIGNAL_READY", l_allowed=True, ts_code="300001.SZ")
+    clock = Mock(wraps=time)
+    clock.time.return_value = 10000
+    monkeypatch.setattr(F, "time", clock)
+    runner = {}
+    assert F.needs_cl_attachment(plan, runner)
+    clock.time.return_value += 1199
+    assert not F.needs_cl_attachment(plan, runner)
+    clock.time.return_value += 1
+    assert F.needs_cl_attachment(plan, runner)
 
 
 def test_due_new_signal_runs_before_older_reconciliation(l_task_paths):

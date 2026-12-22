@@ -349,7 +349,8 @@ def maybe_run_checks(mode: str, runner: dict) -> None:
 
 
 L_SIGNAL = ROOT / 'scripts' / 'run_strategy_l_signal.py'
-L_RETRY_SECONDS = 1200     # 数据没出全/出错：20 分钟后再试
+L_RETRY_SECONDS = 600      # 龙虎榜取数及双源对账未完成时，10 分钟后再试
+CL_ATTACHMENT_RETRY_SECONDS = 1200  # 同一份 C、L 分仓资料补传仍间隔 20 分钟
 L_PLAN_PATH = ROOT / 'reports' / 'strategy_l' / 'l_signals_recent.json'
 L_PLAN_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'active'})
 L_ALERT_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'timeSensitive'})
@@ -655,7 +656,7 @@ def needs_cl_attachment(plan: dict, runner: dict) -> bool:
         stat = path.stat()
         key = (plan['signal_date'], plan.get('generated_at'), plan.get('ts_code'), stat.st_mtime_ns)
         last = runner.get('cl_attachment')
-        if last and last[0] == key and time.time() - last[1] < L_RETRY_SECONDS:
+        if last and last[0] == key and time.time() - last[1] < CL_ATTACHMENT_RETRY_SECONDS:
             return False
         runner['cl_attachment'] = (key, time.time())
         ref = json.loads(path.read_text(encoding='utf-8-sig'))
@@ -746,10 +747,10 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
 
 
 # 收盘数据核对（2026-12-10，src/close_data_check.py）：收盘后从 Tushare 取核对用的参考数据写进注册表 CloseRef。
-# 交易日15:40起到下一个交易日08:40，没发布前每10分钟取一次（前后两次一样才发布，所以至少两次）；发布后到当晚23:00
+# 交易日15:40起到下一个交易日08:40，没发布前每5分钟取一次（前后两次一样才发布，所以至少两次）；发布后到当晚23:00
 # 每小时再取一次，Tushare 晚上改了数据也能跟上。只有 config.json 的 close_data_check.enabled 打开才跑。
 CLOSE_REF = ROOT / 'scripts' / 'build_close_reference.py'
-CLOSE_REF_RETRY_SECONDS = 600
+CLOSE_REF_RETRY_SECONDS = 300
 CLOSE_REF_RECHECK_SECONDS = 3600
 
 
