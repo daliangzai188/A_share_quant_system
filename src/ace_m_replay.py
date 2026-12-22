@@ -35,6 +35,7 @@ from src.market_rules import (
 from src.trading_fees import stamp_tax_rate_for_date
 from src.portfolio_ace_m import (  # 仓位只在这一处定义
     C_RISK_LIMIT_PCT,
+    a_turnover_budget,
     CL_LEGS,
     ACE_STATIC_LEGS,
     ACE_FULL_TARGET_PCT,
@@ -463,6 +464,7 @@ def replay_ace_m_l(
     *,
     reference_out: dict | None = None,
     c_risks: Mapping[tuple[str, str], str] | None = None,
+    a_turnover: Callable[[str, Mapping[str, Any]], bool] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -481,7 +483,7 @@ def replay_ace_m_l(
     for row in prior.itertuples(index=False):
         if row.leg in book:
             book[row.leg].append(dict(action_date=row.action_date, exit_date=row.exit_date, ret=float(row.ret)))
-    result = _replay_ace_m_l(*args, book=book, c_risks=c_risks, **fees)
+    result = _replay_ace_m_l(*args, book=book, c_risks=c_risks, a_turnover=a_turnover, **fees)
     if reference_out is not None:
         reference_out.update(book)
     return result
@@ -500,6 +502,7 @@ def _replay_ace_m_l(
     book: dict | None,
     execution: Any = None,  # 仅离线分钟回放传入，正式参考账与警告回放沿用原模型
     c_risks: Mapping[tuple[str, str], str] | None = None,
+    a_turnover: Callable[[str, Mapping[str, Any]], bool] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -620,9 +623,14 @@ def _replay_ace_m_l(
             # 以开仓前账户成本权益为 1，旧仓占比、连亏缩放和 L 预留与实盘共用一份资金规则。
             ace_weight = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult,
                                     al_joint=joint, l_self_allowed=l_ok, cl_preference=preference)["target_pct"]
+        limited = bool(ace_code and ace_leg == "A" and a_turnover and a_turnover(day, first))
         if intraday:
             limits = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult, al_joint=joint,
                                 l_self_allowed=l_ok, cl_preference=preference, c_risk_limited=risk == "LIMIT")
+            if limited:
+                # 保留原现金资格门槛、原 L 预留，限额只压低 A 实际订单。
+                limits["target_pct"], limits["hard_pct"] = a_turnover_budget(
+                    limits["target_pct"], limits["hard_pct"], 1.0)
             execution.open_day(day, base, cash, limits=limits, ace_reserve=ace_weight,
                                prior_ace=used("ACE"), prior_l=used("L"), prior_m=used("M"),
                                l_target=target, ml_joint=ml, multiplier=mult)
@@ -633,6 +641,8 @@ def _replay_ace_m_l(
                     net = float(first["stock_return_before_fees"]) if exit_day <= last_day else None
                     # 缩小 C 的实际订单，保留同日原始预留，不能把释放金额借给 L。
                     order_weight = min(ace_weight, C_RISK_LIMIT_PCT) if risk == "LIMIT" else ace_weight
+                    if limited:
+                        order_weight = a_turnover_budget(order_weight, order_weight, 1.0)[0]
                     buy("ACE", ace_leg, ace_code, float(first["entry_price"]), net, exit_day, order_weight)
                 else:
                     until = str(first.get("position_open_until") or "") or last_day

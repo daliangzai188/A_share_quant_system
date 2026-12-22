@@ -29,7 +29,7 @@ from src.daemon.state import (
 from src.daemon.plans import (
     AllocationError,
     _ac_allocation,
-    _checked_c_order_cap,
+    _checked_ac_order_cap,
     _combined_open_action_for_current_mode,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
@@ -293,13 +293,13 @@ def _premarket_buy_one_order(
         hard_cap_amount = to_float(row.get("live_hard_cap_amount", 0.0))
         equity_snapshot = to_float(row.get("live_equity_snapshot", 0.0))
         available_cash_snapshot = to_float(row.get("live_available_cash_snapshot", 0.0))
-        c_cap = _checked_c_order_cap(row, today_str, config, _ac_allocation(row, today_str),
+        order_cap = _checked_ac_order_cap(row, today_str, config, _ac_allocation(row, today_str),
                                      equity_snapshot, target_actual_amount, hard_cap_amount, equity_snapshot)
-        if c_cap is not None:
+        if order_cap is not None:
             if _broker_position_quantity_and_cost(positions_live, ts_code)[0] > 0:
-                logger().warning("C 限仓同票已有持仓，禁止再次竞价预挂 %s。", ts_code)
+                logger().warning("限仓同票已有持仓，禁止再次竞价预挂 %s。", ts_code)
                 return
-            hard_cap_amount = min(hard_cap_amount, c_cap)
+            hard_cap_amount = min(hard_cap_amount, order_cap)
         reference_price = to_float(row.get("reference_price", 0.0))
         sig_amt_pov = _signal_day_amount(ts_code, signal_date_s.strip().split(".")[0])
         ceiling = price

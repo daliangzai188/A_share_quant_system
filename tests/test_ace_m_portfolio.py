@@ -164,15 +164,23 @@ class DaemonFamilyScopeTests(unittest.TestCase):
         self.assertIn("M", td.T2_CLOSE_STRATEGY_LEGS)
         self.assertIn("M", td._ACTIVE_AUTO_STRATEGY_LEGS)
 
-    def _resize(self, mode: str, m_value: float, market_value: float = 0.0):
+    def _resize(self, mode: str, m_value: float, market_value: float = 0.0, limited: bool = False):
         orders = pd.DataFrame([{"side": "BUY", "ts_code": "000001.SZ", "strategy_leg": "A", "signal_date": "20260918",
                                 "reference_price": 10.0, "round_lot_shares": 100, "estimated_shares": 100}])
         account = SimpleNamespace(total_asset=100_000.0, available_cash=100_000.0)
-        with patch_daemon("_ace_gate_mode_for", lambda _d="": mode), \
+        with patch("src.a_turnover.a_turnover_limited", return_value=limited), \
+                patch_daemon("_ace_gate_mode_for", lambda _d="": mode), \
                 patch_daemon("_signal_day_amount", lambda *_a: 1e12), \
                 patch_daemon("load_positions", lambda: []):
             return td.resize_buy_orders_for_live_account(orders, account, {}, market_value, log_adjust=False,
-                                                         m_market_value=m_value).iloc[0]
+                                                         m_market_value=m_value, action_date="20260921").iloc[0]
+
+    def test_relative_contraction_with_m_does_not_reallocate(self) -> None:
+        full = self._resize(PM.GATE_FULL, 10_000.0, limited=True)
+        self.assertAlmostEqual(full["live_target_amount"], 30_000.0)
+        self.assertAlmostEqual(full["live_hard_cap_amount"], 30_000.0)
+        squeezed = self._resize(PM.GATE_FULL, 82_500.0, limited=True)
+        self.assertAlmostEqual(squeezed["live_target_amount"], 17_000.0)
 
     def test_resize_full_reduced_and_beside_m(self) -> None:
         full = self._resize(PM.GATE_FULL, 0.0)

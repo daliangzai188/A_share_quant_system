@@ -10,6 +10,7 @@
       "1": "A_C"
     }
   },
+  "a_turnover_limit_enabled": true,
   "c_risk_enabled": true,
   "portfolio_framework": "ace_m_l",
   "close_data_check": {

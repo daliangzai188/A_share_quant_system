@@ -684,6 +684,7 @@ def run_strategy_warnings(
     if settings.framework == FRAMEWORK_ACE_M_L:
         from src.ace_m_replay import replay_ace_m_l
         from src.c_risk_history import replay_risks
+        from src.a_turnover import replay_turnover
 
         root = Path(project_root) if project_root is not None else Path(raw_dir).resolve().parent.parent
         l_picks, l_outcome, l_allowed = _l_replay_inputs(root, Path(raw_dir), open_days, str(today))
@@ -691,7 +692,8 @@ def run_strategy_warnings(
         c_risks = replay_risks(config, root)
         live_equity, live_trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome,
                                                   l_picks, l_outcome, l_allowed, reference_out=book,
-                                                  c_risks=c_risks, **fees)
+                                                  c_risks=c_risks,
+                                                  a_turnover=replay_turnover(config, raw_dir, open_days), **fees)
     else:
         live_equity, live_trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_equity, _ace_trades = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False,

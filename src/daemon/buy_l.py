@@ -398,7 +398,7 @@ def _l_budget(config: dict[str, Any], account: Any, ctx: dict[str, Any], signal:
         # A 单开锁定后，迟到的 L 还需预留 A 的硬顶。C 平手、短历史及停手仍按原目标预留。
         amount = locked["target"] if joint or locked.get("leg") == "C" else locked["hard"]
         # C 风险限仓节省的资金当日保留现金，不能在竞价或补仓时转给 L。
-        amount = max(amount, float(locked.get("c_reserved", 0.0)))
+        amount = max(amount, float(locked.get("c_reserved", 0.0)), float(locked.get("a_reserved", 0.0)))
         reserve = max(reserve, amount - ctx.get("bought_today", 0.0))
     excess = 0.0
     credited = frozen

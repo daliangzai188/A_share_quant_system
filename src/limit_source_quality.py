@@ -124,10 +124,15 @@ def _evidence_digest(evidence):
     return hashlib.sha256(body).hexdigest()
 
 
+def _records(frame):
+    # 原生版禁用可写文件的 DataFrame.to_json。证据只需要内存记录，缺失值按原约定写 null。
+    return frame.astype(object).where(frame.notnull(), None).to_dict("records")
+
+
 def archive_halt_evidence(raw, day, frame, prices, stops):
     """保存出现异常当天的行情依据，离线回放也能独立重核，不改源 CSV。"""
-    evidence = {"prices": json.loads(prices.to_json(orient="records")),
-                "stops": json.loads(stops.to_json(orient="records"))}
+    evidence = {"prices": _records(prices),
+                "stops": _records(stops)}
     _local_proof(raw, day, frame, evidence)
     path = raw / "limit_evidence" / (day + ".json")
     path.parent.mkdir(exist_ok=True)

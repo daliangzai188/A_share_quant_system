@@ -660,3 +660,14 @@ def test_ml_carried_l_same_stock_cannot_be_counted_as_new_m(notice):
     notice.positions = [dict(strategy_leg="L", ts_code="301288.SZ", status="open", buy_date="20261117")]
     title, body = notice.push("早盘")
     assert "预计" not in title and "同日分仓" not in body and "不开新M" in body
+
+
+@pytest.mark.parametrize("occasion", ["收盘", "早盘"])
+def test_a_turnover_does_not_give_the_remainder_to_l(notice, occasion):
+    _notice_for_al(notice)
+    notice.plan["live_sizing"].update(a_turnover="LIMIT", target_amount=54_000,
+                                     min_acceptable_amount=54_000 * .8 / .825, hard_cap_amount=54_000)
+    _, body = notice.push(occasion)
+    assert "A 相对同类缩量" in body and "不超过30%" in body
+    assert "计划实际开仓5.40万" in body and "规则仓位上限为总资产59.7%" in body
+    assert "A规则目标39.8%" not in body and "82.5%" not in body

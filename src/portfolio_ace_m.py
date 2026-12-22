@@ -49,6 +49,7 @@ REMARK_LEG_MATCH_ORDER = ("E", "D", "A", "C")   # 仅用于识别历史委托备
 
 ACE_FULL_TARGET_PCT = 0.825
 ACE_REDUCED_TARGET_PCT = 0.20
+A_TURNOVER_LIMIT_PCT = 0.30          # A 相对缩量时只压低本票目标和硬顶，原分仓预留不动
 C_RISK_LIMIT_PCT = 0.10               # C 次级风险仅收紧已分配目标、硬顶，不转给同日 L
 ACE_HARD_MARGIN_PCT = 0.025
 ACE_FULL_HARD_CAP_PCT = 0.85          # 方案甲允许时的单票硬顶 = 82.5%目标 + 2.5个百分点
@@ -315,6 +316,12 @@ def ace_base_target_pct(mode: str) -> float:
     if mode == GATE_REDUCED:
         return ACE_REDUCED_TARGET_PCT
     return 0.0
+
+
+def a_turnover_budget(target: float, hard: float, equity: float) -> tuple[float, float]:
+    """原预算计算完成后才封顶，不重新分配、不重复乘连亏系数。"""
+    cap = equity * A_TURNOVER_LIMIT_PCT
+    return min(target, cap), min(hard, cap)
 
 
 def ace_limits(mode: str, total_asset: float, m_value: float, *, l_value: float = 0.0,

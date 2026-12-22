@@ -19,7 +19,7 @@ from src.market_rules import next_open_buy_pov_slice, open_buy_pov_submit_deadli
 from src.quote_freshness import open_ladder_ready
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
-from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits
+from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits, a_turnover_budget
 from src.daemon.common import (
     LADDER_PLACED,
     LADDER_STOP,
@@ -63,8 +63,9 @@ from src.daemon.state import (
 )
 from src.daemon.plans import (
     AllocationError,
+    _a_plan_limited,
     _c_plan_limited,
-    _checked_c_order_cap,
+    _checked_ac_order_cap,
     explain_reject_reasons,
     _execute_orders_drop_t2_close_sells,
     _exclude_retired_buy_orders,
@@ -428,6 +429,9 @@ def _execute_orders_inprocess(
             broker_positions=positions,
         )
 
+        if "live_a_turnover" in planned_orders and planned_orders["live_a_turnover"].eq("LIMIT").any():
+            logger().warning("A 缩量限仓仅允许通过核实最坏成交额的竞价和 POV 限价买入。")
+            return False
         if "live_c_risk" in planned_orders and planned_orders["live_c_risk"].eq("LIMIT").any():
             logger().warning("C 风险限仓仅允许通过核实最坏成交额的竞价和 POV 限价买入。")
             return False
@@ -597,6 +601,12 @@ def _resize_one_buy_order(
         )
         min_acceptable_amount = target_amount
 
+    if row.get("live_a_turnover") == "LIMIT" and str(row.get("strategy_leg", "")).upper() == "A":
+        # 先按原资格检查可用资金，缩量不能把原本不足开仓条件的票放进来。
+        target_amount, hard_cap_amount = a_turnover_budget(target_amount, hard_cap_amount, total_asset)
+        min_acceptable_amount = min(min_acceptable_amount, target_amount * float(
+            live_cfg.get("entry_min_acceptable_position_pct", 0.80)) / ACE_FULL_TARGET_PCT)
+
     old_qty = to_int(row.get("round_lot_shares", row.get("estimated_shares", 0)))
     max_qty = _floor_buy_quantity_by_amount(target_amount, price, round_lot_size)
     # 2026-07-15 起执行层实时定仓（可放大可缩小）：种子股数只承载"买什么"，
@@ -715,6 +725,10 @@ def resize_buy_orders_for_live_account(
     adjusted["live_cl_preference"] = preference
     adjusted["live_joint_l_code"] = l_code
     adjusted["live_l_self_allowed"] = allowed
+    if _a_plan_limited(planned_orders, day, config, locked, account, ace_cap["hard_pct"]):
+        adjusted["live_a_turnover"] = "LIMIT"
+        reserve = ace_cap["target_amount"] if al_joint else ace_cap["hard_amount"]
+        adjusted["live_a_reserved"] = locked.get("a_reserved", reserve)
     if c_limited:
         adjusted["live_c_risk"] = "LIMIT"
         adjusted["live_c_reserved"] = locked.get("c_reserved", locked.get("target", ace_cap["uncapped_target_amount"]))
@@ -798,7 +812,8 @@ def _pov_enqueue(items: list[dict[str, Any]]) -> None:
         else:
             # 同日重复触发只更新固定目标/风控快照，不重置已成交额和分片进度。
             old = existing[it["ts_code"]]
-            if (it.get("al_allocation") or {}).get("c_risk") == "LIMIT":
+            allocation = it.get("al_allocation") or {}
+            if allocation.get("c_risk") == "LIMIT" or allocation.get("a_turnover") == "LIMIT":
                 old["al_allocation"] = it["al_allocation"]
             for key in (
                 "target_actual_amount", "target_amt", "total_target_amt",
@@ -1120,12 +1135,12 @@ def _confirmed_entry_actual_amount(it: dict[str, Any], broker_positions: Any) ->
     return local_and_running_cost if local_and_running_cost > 0 else broker_incremental_cost
 
 
-def _limited_c_committed_cost(item, broker_positions, actual: float) -> float:
-    """C 限仓时核实同票全部存量，恢复时不能将已成交部分当作起始持仓扣除。"""
+def _limited_ac_committed_cost(item, broker_positions, actual: float) -> float:
+    """A/C 限仓时核实同票全部存量，恢复时不能将已成交部分当作起始持仓扣除。"""
     qty, broker_cost = _broker_position_quantity_and_cost(broker_positions, item["ts_code"])
     previous = float(item.get("confirmed_actual_amount", 0.0) or 0.0)
     if not all(math.isfinite(x) and x >= 0 for x in (actual, broker_cost, previous)) or (qty > 0 and not broker_cost):
-        raise AllocationError("C 同票持仓成本不明，禁止补买")
+        raise AllocationError("限仓同票持仓成本不明，禁止补买")
     return max(actual, broker_cost, previous)
 
 
@@ -1353,11 +1368,11 @@ def _pov_execute_slice(
             cap for cap in (stored_hard_cap, current_85_cap) if cap > 0
         ) if (stored_hard_cap > 0 or current_85_cap > 0) else 0.0
         actual_amount = _confirmed_entry_actual_amount(it, broker_positions)
-        c_cap = _checked_c_order_cap(it, today_str, config or {}, it.get("al_allocation") or {},
+        order_cap = _checked_ac_order_cap(it, today_str, config or {}, it.get("al_allocation") or {},
                                      to_float(it.get("equity_snapshot")), target_amount, stored_hard_cap, current_total_asset)
-        if c_cap is not None:
-            hard_cap_amount = min(hard_cap_amount, c_cap)
-            actual_amount = _limited_c_committed_cost(it, broker_positions, actual_amount)
+        if order_cap is not None:
+            hard_cap_amount = min(hard_cap_amount, order_cap)
+            actual_amount = _limited_ac_committed_cost(it, broker_positions, actual_amount)
         it["confirmed_actual_amount"] = actual_amount
         it["remain_amt"] = max(target_amount - actual_amount, 0.0)
 
@@ -1871,16 +1886,16 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
     ) if (stored_hard_cap > 0 or total_asset > 0) else 0.0
     today_str = today_beijing().strftime("%Y%m%d")
     try:
-        c_cap = _checked_c_order_cap(s, today_str, config, s.get("al_allocation") or {},
+        order_cap = _checked_ac_order_cap(s, today_str, config, s.get("al_allocation") or {},
                                      to_float(s.get("entry_equity_snapshot")), to_float(s.get("entry_target_amount")),
                                      stored_hard_cap, to_float(getattr(account, "total_asset", 0.0)))
-        if c_cap is not None:
-            if _limited_c_committed_cost(s, positions_live, _confirmed_entry_actual_amount(s, positions_live)) > 0:
-                logger().warning("C 风险限仓已有同票成交，停止竞价补挂，交由 POV 对账。")
+        if order_cap is not None:
+            if _limited_ac_committed_cost(s, positions_live, _confirmed_entry_actual_amount(s, positions_live)) > 0:
+                logger().warning("限仓已有同票成交，停止竞价补挂，交由 POV 对账。")
                 return None
-            hard_cap = min(hard_cap, c_cap)
+            hard_cap = min(hard_cap, order_cap)
     except AllocationError as exc:
-        logger().error("C 竞价补挂已拦截：%s", exc)
+        logger().error("限仓竞价补挂已拦截：%s", exc)
         return None
     usable = min(
         available_cash - cash_buffer,

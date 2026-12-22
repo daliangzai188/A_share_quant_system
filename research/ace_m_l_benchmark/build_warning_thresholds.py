@@ -314,8 +314,10 @@ def compute(args, root: Path, tmp: Path) -> dict:
         l_picks, l_outcome, l_allowed = _l_replay_inputs(root, raw, open_days, args.end)
         require_complete(days, errors, l_picks)
         from src.c_risk_history import replay_risks
+        from src.a_turnover import replay_turnover
         live, trades = replay_ace_m_l(days, plans, ace_allowed, candidates, outcome, l_picks, l_outcome,
-                                      l_allowed, c_risks=replay_risks(config, root), **fees)
+                                      l_allowed, c_risks=replay_risks(config, root),
+                                      a_turnover=replay_turnover(config, raw, open_days), **fees)
     else:
         live, trades = replay_ace_m(days, plans, ace_allowed, candidates, outcome, **fees)
     ace_only, _ = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False, ace_halted_weight=0.0, **fees)

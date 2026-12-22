@@ -49,6 +49,7 @@ scripts.update_release_oos_observation
 scripts.win_daemon_keeper
 scripts.windows_session_awake_guard
 setup_windows
+src.a_turnover
 src.ac_filter_trace
 src.ac_rules
 src.account_privacy

@@ -18,6 +18,7 @@ from src.market_rules import price_limit_pct
 from src.portfolio_ace_m import (
     ACE_FULL_HARD_CAP_PCT,
     ACE_FULL_TARGET_PCT,
+    A_TURNOVER_LIMIT_PCT,
     C_RISK_LIMIT_PCT,
     CL_LEGS,
     AC_LEGS,
@@ -348,9 +349,50 @@ def _ac_allocation(row, day: str) -> dict[str, Any]:
                   "l_code": str(row.get("live_joint_l_code", "")), "cl_preference": str(row.get("live_cl_preference", "")),
                   "allowed": bool(row.get("live_l_self_allowed", False)),
                   "target": float(row.get("live_target_amount", 0.0)), "hard": float(row.get("live_hard_cap_amount", 0.0))}
+    if leg == "A" and row.get("live_a_turnover") == "LIMIT":
+        allocation.update(a_turnover="LIMIT", a_reserved=float(row["live_a_reserved"]))
     if leg == "C" and row.get("live_c_risk") == "LIMIT":
         allocation.update(c_risk="LIMIT", c_reserved=float(row["live_c_reserved"]))
     return allocation
+
+
+def _a_requires_limit(row, day, locked):
+    from src.a_turnover import a_turnover_limited
+
+    signal = str(row.get("signal_date", "")).split(".")[0]
+    code = str(row.get("ts_code", ""))
+    if locked and (locked.get("day") != day or locked.get("leg", "A") != "A"
+                   or locked.get("signal_date") != signal
+                   or not _ts_code_aliases(locked.get("a_code", "")) & _ts_code_aliases(code)):
+        raise AllocationError("A 定仓与信号日、行动日或标的不符")
+    if locked.get("a_turnover") == "LIMIT":
+        return True
+    try:
+        return a_turnover_limited(PROJECT_ROOT / "data" / "raw", _load_calendar()[0], signal, day, code)
+    except Exception as exc:
+        raise AllocationError(f"A 缩量判定无法核实，暂停本票买入 {code} {exc}") from exc
+
+
+def _a_plan_limited(orders, day, config, locked, account, hard_pct):
+    # 已被停手、连亏或余量压到上限之内时，不增加行情依赖。
+    active = locked.get("a_turnover") == "LIMIT"
+    if not active and (not config.get("a_turnover_limit_enabled") or hard_pct <= A_TURNOVER_LIMIT_PCT):
+        return False
+    if "strategy_leg" not in orders:
+        if active:
+            raise AllocationError("已锁定 A 缩量限仓，计划缺少策略")
+        return False
+    selected = orders[orders.strategy_leg.astype(str).str.upper().eq("A") & orders.side.astype(str).str.upper().eq("BUY")]
+    if selected.empty and not active:
+        return False
+    if len(selected) != 1 or len(orders) != 1:
+        raise AllocationError("A 缩量核对要求唯一的开仓计划")
+    if not _a_requires_limit(selected.iloc[0], day, locked):
+        return False
+    equity = float(getattr(account, "total_asset", 0.0) or 0.0)
+    if not math.isfinite(equity) or equity <= 0:
+        raise AllocationError("A 缩量限仓缺少有效的账户总资产")
+    return True
 
 
 def _c_risk_limited(row, day: str, config: dict, locked: dict, *, preview=False) -> bool:
@@ -413,8 +455,21 @@ def _c_plan_limited(orders, day: str, config: dict, locked: dict, account, *, pr
     return True
 
 
-def _checked_c_order_cap(row, day: str, config: dict, locked: dict, snapshot, target, hard, current) -> float | None:
+def _checked_ac_order_cap(row, day: str, config: dict, locked: dict, snapshot, target, hard, current) -> float | None:
     """发单前复查。旧版或损坏的超限持久化订单一律不补挂，不退回普通仓位。"""
+    if locked.get("a_turnover") == "LIMIT" or (
+            config.get("a_turnover_limit_enabled") and str(row.get("strategy_leg", "")).upper() == "A"
+            and hard > snapshot * A_TURNOVER_LIMIT_PCT):
+        if str(row.get("strategy_leg", "")).upper() != "A":
+            raise AllocationError("A 缩量定仓与待执行的策略不符")
+        if _a_requires_limit(row, day, locked):
+            if (locked.get("a_turnover") != "LIMIT"
+                    or not all(math.isfinite(x) and x > 0 for x in (snapshot, target, hard, current))
+                    or target > hard + 1e-6 or hard > snapshot * A_TURNOVER_LIMIT_PCT + 1e-6
+                    or not hard <= float(locked.get("hard", 0.0)) + 1e-6
+                    or not target <= float(locked.get("target", 0.0)) + 1e-6):
+                raise AllocationError("A 缩量限仓快照缺失、超限或与原定仓不符，禁止买入")
+            return hard
     if not _c_risk_limited(row, day, config, locked):
         return None
     if (locked.get("c_risk") != "LIMIT"
@@ -449,7 +504,9 @@ def _ac_split_inputs(planned_orders, config, day: str, mode: str) -> tuple[str, 
         return no_split
     plan = planned_orders.iloc[0]
     if not _l_live_enabled(config):
-        # L 停用不解除当天已受理 C 的风险锁。
+        # L 停用也不能解除已受理的单票限仓。
+        if config.get("a_turnover_limit_enabled") and str(plan.get("strategy_leg", "")).upper() == "A":
+            return "", False, 0.0, _locked_ac_allocation(day), ""
         if (config.get("c_risk_enabled") and str(plan.get("strategy_leg", "")).strip().upper() == "C"
                 and str(plan.get("side", "")).strip().upper() == "BUY"):
             return "", False, 0.0, _locked_ac_allocation(day), ""

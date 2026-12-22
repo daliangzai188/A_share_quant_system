@@ -23,6 +23,7 @@ from src.portfolio_ace_m import (
     ACE_LEG_PRIORITY,
     ACE_STATIC_LEGS,
     AL_A_TARGET_PCT,
+    A_TURNOVER_LIMIT_PCT,
     C_RISK_LIMIT_PCT,
     GATE_FULL as ACE_GATE_FULL,
     GATE_REDUCED as ACE_GATE_REDUCED,
@@ -1050,6 +1051,7 @@ def _live_plan_sizing_uncached(
             "ace_gate_mode": sizing_mode,
             "al_joint": bool(row.get("live_al_joint", False)),
             "cl_preference": str(row.get("live_cl_preference", "")),
+            "a_turnover": str(row.get("live_a_turnover", "")),
             "c_risk": str(row.get("live_c_risk", "")),
             "l_self_allowed": bool(row.get("live_l_self_allowed", False)),
             "cash_bound": cash_bound,
@@ -2070,6 +2072,10 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
         phase_line = f"【{phase}】ACE禁止新开仓；M按独立规则判断。"
     if fb and fb.get("c_risk") == "LIMIT" and gate_mode in (ACE_GATE_FULL, ACE_GATE_REDUCED):
         phase_line = f"【{phase}】{fb['c_risk_note']}，原规则目标更低时按低值，不向L转移差额。"
+    if (fb and fb.get("strategy") == "A" and gate_mode == ACE_GATE_FULL
+            and (plan.get("live_sizing") or {}).get("a_turnover") == "LIMIT"):
+        limit = _entry_pct_text(A_TURNOVER_LIMIT_PCT, 1.0)
+        phase_line = f"【{phase}】A 相对同类缩量，单票目标和硬顶不超过{limit}，不向L转移差额。"
     sizing_mode = (plan.get("live_sizing") or {}).get("ace_gate_mode")
     plan_stop = "" if is_close_data_reason(str(equity_curve_stop_reason or "")) else equity_curve_stop_reason
     if fb and (gate_mode not in (ACE_GATE_FULL, ACE_GATE_REDUCED) or plan_stop):

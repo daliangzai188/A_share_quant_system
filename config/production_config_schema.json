@@ -10,6 +10,7 @@
       "1": "string"
     }
   },
+  "a_turnover_limit_enabled": "bool",
   "c_risk_enabled": "bool",
   "portfolio_framework": "string",
   "close_data_check": {
