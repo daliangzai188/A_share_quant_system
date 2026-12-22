@@ -7,6 +7,9 @@ from typing import Iterable
 import pandas as pd
 
 from src.data_source import TushareDataSource
+from src.limit_source_quality import (
+    PRICE_FIELDS, STOP_FIELDS, archive_halt_evidence, checked_local_pool, needs_halt_evidence,
+)
 from src.trading_calendar import TradingCalendar
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.logger import get_logger
@@ -119,10 +122,37 @@ class DataCollector:
         for index, trade_date in enumerate(trade_dates, 1):
             self.logger.info("涨停池采集进度 %d/%d: trade_date=%s", index, total, trade_date)
             saved = self.collect_limit_by_date(trade_date=trade_date, overwrite=overwrite)
+            try:
+                self._collect_halt_evidence(trade_date, refresh=saved)
+            except Exception as exc:
+                # 辅助取证失败不打断后续采集。读取该日异常行时仍须完整核验，日志不输出请求内容。
+                self.logger.warning("%s 涨停池异常行待核，继续采集其他日期（%s）", trade_date, type(exc).__name__)
             stats["limit_saved" if saved else "limit_skipped"] += 1
 
         self.logger.info("涨停池采集完成: %s", stats)
         return stats
+
+    def _collect_halt_evidence(self, day: str, *, refresh: bool) -> None:
+        """已有 CSV 也补取证据，供当日和次日的行情复核使用。正常日不增加接口请求。"""
+        path = self.limit_list_dir / (day + ".csv")
+        if not path.is_file() or b"-100" not in path.read_bytes():
+            return
+        frame = pd.read_csv(path, dtype={"ts_code": str, "trade_date": str})
+        if not needs_halt_evidence(frame):
+            return
+        raw = self.limit_list_dir.parent
+        if not refresh:
+            try:
+                checked_local_pool(raw, day, frame)
+                return
+            except (OSError, KeyError, ValueError, TypeError, OverflowError) as exc:
+                self.logger.warning("%s 停复牌证据待补，重新取交易日行情表（%s）", day, type(exc).__name__)
+        # 换批或旧文件校验失败，不得用旧证据替代本轮缺失的结果。
+        (raw / "limit_evidence" / (day + ".json")).unlink(missing_ok=True)
+        prices = self.data_source.get_stk_limit(trade_date=day, fields=PRICE_FIELDS)
+        stops = self.data_source._call("suspend_d", trade_date=day, fields=STOP_FIELDS)
+        archive_halt_evidence(raw, day, frame, prices, stops)
+        self.logger.info("%s 已留存涨停池异常行的全天停牌依据，原始数据不变", day)
 
     def collect_daily_by_date(self, trade_date: str, overwrite: bool = False) -> bool:
         output_path = self.daily_dir / f"{trade_date}.csv"

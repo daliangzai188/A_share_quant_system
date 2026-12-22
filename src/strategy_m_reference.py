@@ -20,7 +20,7 @@ from typing import Any, Callable
 
 import pandas as pd
 
-from src.limit_source_quality import suspended_placeholder_mask
+from src.limit_source_quality import checked_local_pool, suspended_placeholder_mask
 from src.market_rules import is_st_name, limit_up_price, market_segment, price_limit_pct
 from src.strategy_m import (
     AMT20_WINDOW,
@@ -187,6 +187,8 @@ class MReference:
         if basic_today.empty or "circ_mv" not in basic_today.columns:
             raise ValueError("每日指标缺失或缺少 circ_mv：%s" % signal_date)
         limit_yday = _read_table(self.raw / "limit_list" / ("%s.csv" % days[t - 1]))
+        limit_today = checked_local_pool(self.raw, signal_date, limit_today)
+        limit_yday = checked_local_pool(self.raw, days[t - 1], limit_yday)
 
         if self.historical_name_on is not None:
             for date, frame in [(signal_date, basic_today),

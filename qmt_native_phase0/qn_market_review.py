@@ -12,7 +12,9 @@ import pandas as pd
 
 from qmt_native_phase0 import qn_market_replay as replay
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
-from src.limit_source_quality import suspended_placeholder_mask
+from src.limit_source_quality import (
+    PRICE_FIELDS, STOP_FIELDS, confirmed_placeholders, possible_placeholder, suspended_placeholder_mask,
+)
 from src.market_data_quality import (
     OPENING_SOURCES, auction_rows, compare_pools, digest, listed_by_day, listing_review, numeric, prices, trading_date, unique_day,
 )
@@ -139,7 +141,20 @@ def match_close(frame, bars):
         raise ValueError("缺对应日线或收盘价不一致")
 
 
-def acm(inputs, dates, daily, bars, basic, base, config, listed, revised, names, new_names, out, read):
+def _review_limit_copy(reference, day, bars, basic, client):
+    """只清理复核副本。QMT 的独立涨停池不能用参考源的证据删行。"""
+    rows = reference.to_dict("records")
+    if not any(map(possible_placeholder, rows)):
+        return reference, {}
+    if client is None:
+        raise ValueError("停牌占位缺少交易日行情依据")
+    bands = client.stk_limit(trade_date=day, fields=PRICE_FIELDS)
+    stops = client.suspend_d(trade_date=day, fields=STOP_FIELDS)
+    proof = confirmed_placeholders(day, rows, set(bars.index), basic, bands, stops)
+    return reference.loc[~reference.ts_code.isin(proof)], proof
+
+
+def acm(inputs, dates, daily, bars, basic, base, config, listed, revised, names, new_names, out, read, client=None):
     day = dates[-1]
     for key in ("config/config.json", "config/strategy_config.json", "data/processed/fill_rate_table.csv",
                 "data/processed/fill_rate_fallback.csv"):
@@ -151,8 +166,12 @@ def acm(inputs, dates, daily, bars, basic, base, config, listed, revised, names,
     out["qmt"]["pool_origin"] = (sorted(set(parsed.limit_data_source.astype(str)))
                                  if "limit_data_source" in parsed else [])
     real, ignored = check_limit(parsed, day, bars)
-    reference, skipped = check_limit(inputs.frame("limit_list", day), day, bars)
-    out["placeholders"] = {"qmt": ignored, "tushare": skipped}
+    original = inputs.frame("limit_list", day)
+    unique_day(original, day)
+    reference, proof = _review_limit_copy(original, day, bars, basic, client)
+    if proof:
+        out["suspended_placeholders"] = list(proof.values())
+    out["placeholders"] = {"qmt": ignored, "tushare": sorted(proof)}
     out["pools"] = compare_pools(real, reference, day)
     out["daily_close_diffs"] = {}
     for source, frame in (("QMT", real), ("Tushare", reference)):
@@ -322,7 +341,7 @@ def examine(inputs, base, dates, config, folder, out, client, read):
     if missing or (sizes.total_share <= 0).any() or (sizes.circ_mv < 0).any():
         raise ValueError("每日基本指标不完整")
     try:
-        acm(inputs, dates, daily, bars, basic, base, config, listed, revised, names, new_names, out, read)
+        acm(inputs, dates, daily, bars, basic, base, config, listed, revised, names, new_names, out, read, client)
     except Exception as exc:
         incomplete(out, "A/C/M候选", exc)
     try:
@@ -388,6 +407,8 @@ def after_close(root, base, day, dates, config, *, client=None, read=read_commit
         out["changes"].clear()
     out["input_sha256"], out["without_source_manifest"] = inputs.hashes, inputs.unverified
     version = {k: out.get(k) for k in ("contract", "trade_date", "input_sha256", "fresh_sha256", "auction_sha256")}
+    if out.get("suspended_placeholders"):
+        version["suspended_placeholders"] = out["suspended_placeholders"]
     version["qmt"] = {k: v for k, v in out.get("qmt", {}).items() if k != "saved_at"}
     version["pending"] = out["pending"]
     version["changes"] = out["changes"]

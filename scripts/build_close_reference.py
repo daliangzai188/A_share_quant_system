@@ -31,13 +31,15 @@ from src.close_data_check import (  # noqa: E402
     reference_problem,
     settings_from_config,
 )
+from src.limit_source_quality import (  # noqa: E402
+    MIN_DAILY_ROWS, PRICE_FIELDS, STOP_FIELDS, checked_day_codes, confirmed_placeholders, possible_placeholder,
+)
 from src.utils.time_utils import now_beijing  # noqa: E402
 
 OUTPUT_DIR = PROJECT_ROOT / "reports" / "close_reference"
 NO_REGISTRY_DIR = OUTPUT_DIR / "no_registry"   # --no-registry 的留档，和正式发布记录分开
 REGISTRY_KEY = r"Software\A_System\QmtNative"
 EXIT_DONE, EXIT_ERROR, EXIT_NOT_READY = 0, 1, 3
-MIN_DAILY_ROWS = 4000
 MIN_DAILY_PERCENT = 98        # 信号日日线行数不少于前一交易日的98%
 MIN_LIMIT_PERCENT = 85        # 信号日涨停池至少占“非ST、收盘价=涨停价”股票的85%（2026-11-26~12-09实测96%~100%）
 
@@ -58,7 +60,7 @@ def window(signal_date: str, days: list[str], count: int) -> list[str]:
 
 
 def fetch(source, signal_date: str, limit_days: list[str], limit_fields: str | None) -> tuple[list, dict]:
-    daily = source.get_daily(trade_date=signal_date, fields=",".join(DAILY_COLUMNS))
+    daily = source.get_daily(trade_date=signal_date, fields="trade_date," + ",".join(DAILY_COLUMNS))
     daily = daily[daily["ts_code"].astype(str).str.len() > 0] if not daily.empty else daily
     daily_rows = daily.to_dict("records") if not daily.empty else []
     limits = {}
@@ -70,13 +72,39 @@ def fetch(source, signal_date: str, limit_days: list[str], limit_fields: str | N
     return daily_rows, limits
 
 
-def completeness_problem(source, signal_date: str, prev_day: str, daily_rows: list, limit_rows: list) -> str:
+def clean_limit_window(source, signal_date, daily_rows, limits, prices):
+    """原始记录留在源端，清理仅作用于本轮对照副本。后续窗口仍按异常发生日的证据核实。"""
+    cleaned, proof = {}, []
+    for day, rows in limits.items():
+        if not any(map(possible_placeholder, rows)):
+            cleaned[day] = rows
+            continue
+        daily, bands = daily_rows, prices
+        if day != signal_date:
+            daily = source.get_daily(trade_date=day, fields="ts_code,trade_date").to_dict("records")
+            bands = source._call("stk_limit", trade_date=day, fields=PRICE_FIELDS)
+        traded = checked_day_codes(daily, day)
+        if len(traded) < MIN_DAILY_ROWS:
+            raise ValueError(f"{day} 日线过少")
+        basic = source.get_daily_basic(trade_date=day, fields="ts_code,trade_date")
+        # 只取按交易日发布的行情表，不对非候选逐股查询或运行公告风控。
+        stops = source._call("suspend_d", trade_date=day, fields=STOP_FIELDS)
+        verified = confirmed_placeholders(day, rows, traded, basic, bands, stops)
+        cleaned[day] = [r for r in rows if r["ts_code"] not in verified]
+        if not cleaned[day]:
+            raise ValueError(f"{day} 排除占位后涨停池为空")
+        proof.extend(verified.values())
+    return cleaned, proof
+
+
+def completeness_problem(source, signal_date: str, prev_day: str, daily_rows: list, limit_rows: list,
+                         *, prices=None) -> str:
     """用Tushare自己的数据查信号日是否出全（防止只出了一部分就被当成参考数据，反过来把QMT的对数据改错）：
     日线行数和前一交易日比；涨停池必须都是收盘价=涨停价的股票，且至少占非ST收盘价=涨停价股票的 MIN_LIMIT_PERCENT%。"""
     prev = source.get_daily(trade_date=prev_day, fields="ts_code")
     if len(prev) and len(daily_rows) * 100 < MIN_DAILY_PERCENT * len(prev):
         return "日线 %d 行，前一交易日 %d 行" % (len(daily_rows), len(prev))
-    limits = source._call("stk_limit", trade_date=signal_date)
+    limits = prices if prices is not None else source._call("stk_limit", trade_date=signal_date)
     up = dict(zip(limits["ts_code"].astype(str), limits["up_limit"])) if not limits.empty else {}
     if not up:
         return "取不到涨停价表"
@@ -147,11 +175,25 @@ def run(signal_date: str, *, source, settings: dict, limit_fields: str | None, d
         print("Tushare 这几天的涨停池是空的：%s，稍后再试" % ",".join(empty))
         return EXIT_NOT_READY
     prev_day = days[days.index(signal_date) - 1]
-    problem = completeness_problem(source, signal_date, prev_day, daily_rows, limits[signal_date])
+    prices = source._call("stk_limit", trade_date=signal_date, fields=PRICE_FIELDS)
+    try:
+        limits, proof = clean_limit_window(source, signal_date, daily_rows, limits, prices)
+    except (KeyError, TypeError, ValueError, OverflowError) as exc:
+        # 接口异常可能含凭据，只记异常类别和待核日期，不记录请求内容。
+        dates = [day for day, rows in limits.items() if any(map(possible_placeholder, rows))]
+        print("Tushare %s 涨停池占位证据待核，稍后再试（%s，涉及 %s）" %
+              (signal_date, type(exc).__name__, ",".join(dates)))
+        return EXIT_NOT_READY
+    problem = completeness_problem(source, signal_date, prev_day, daily_rows, limits[signal_date], prices=prices)
     if problem:
         print("Tushare %s 还没出全：%s，稍后再试" % (signal_date, problem))
         return EXIT_NOT_READY
     payload = build_reference(signal_date, daily_rows, limits, generated_at=stamp)
+    if proof:
+        # 证据也参与两次取数的摘要比对。只供留档，不进入涨停统计或候选凭据。
+        payload["suspended_placeholders"] = proof
+        print("已核实全天停牌占位，仅从参考涨停池剔除：" +
+              "、".join(r["trade_date"] + "/" + r["ts_code"] for r in proof))
     problem = reference_problem(payload)
     if problem:
         print("参考数据不合格：%s" % problem)

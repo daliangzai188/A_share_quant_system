@@ -34,6 +34,17 @@
 
 单位：QMT 日线成交量 = Tushare `vol`（手）；QMT 成交额（元）= Tushare `amount`（千元）× 1000。
 
+### 个股公告和行情异常分开处理
+
+1. 按原策略形成候选。只有候选进入个股公告核验，同一只股票只查一次。红色风险排除该股，取证超时的股票保持待核，其他独立候选继续核验。保留 A 优先于 C 和各策略原有的递补限制。通过个股核验后仍须满足收盘行情核对、盘前终核及原有开仓条件。
+2. 全市场日线和涨停池决定排序、连板和市场统计，仍需完整核对。遇到涨幅显示为 −100% 的涨停记录，`scripts/build_close_reference.py` 的 `clean_limit_window` 按异常发生日查行情表，不对非候选逐股查公告。
+3. `src/limit_source_quality.py` 的 `confirmed_placeholders` 要求同日有唯一的全天停牌记录，无日线及每日指标，无有效封单、涨停或开板记录，价格为零或符合昨收。零价且缺该股限价时，限价表还须覆盖所有有日线的股票。盘中临停、复牌、日期冲突或证据不全均不能据此删行。
+4. 只从 Tushare 的对照副本剔除已证实的占位，原始行情及 QMT 独立数据不动。排除依据随 `suspended_placeholders` 留档并参与连续两次一致性校验。盘后复核使用 `qmt_native_phase0/qn_market_review.py` 的 `_review_limit_copy` 复用同一判定。正常交易股票缺行情时，保留原有拦截和重试。
+5. 对原始 CSV 里沿用昨收价的异常行，`src/data_collector.py` 的 `_collect_halt_evidence` 在采集时把当日限价表、停复牌表和校验值另存到 `data/raw/limit_evidence/YYYYMMDD.json`。已采集的日期也能补证。普通交易日不增加接口请求。取证失败时记录警告并继续采集下一日，不使用失效证据。
+6. `src/data_cleaner.py` 的 `clean_limit_up_by_date`、`scripts/run_strategy_m_signal.py` 的 `run` 和 `src/strategy_m_reference.py` 的 `_signal_candidates` 都调用 `checked_local_pool`。它用当日日线及每日指标重核证据，M 同时检查信号日与前一交易日。缺少证据、校验值不符或发现成交均不能凭该记录排除股票。历史零价占位沿用原有清洗规则。
+
+在同步目录外的导出副本运行 `python -m pytest -q tests/test_close_placeholder_isolation.py`。测试通过模拟接收器核对发布次数、被剔除的代码和保留的记录，并检查不同候选的核验结果互不干扰。
+
 ## 三、每天的时间线
 
 | 时间（北京） | 在哪里 | 做什么 |

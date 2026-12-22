@@ -175,8 +175,9 @@ class DataCleaner:
             return pd.DataFrame()
         if limit_up.empty:
             return pd.DataFrame()
-        from src.limit_source_quality import suspended_placeholder_mask
+        from src.limit_source_quality import checked_local_pool, suspended_placeholder_mask
 
+        limit_up = checked_local_pool(self.limit_list_dir.parent, trade_date, limit_up)
         # 只在发现完整零价占位形态时读取原始日线，避免把基本面缺行误认成停牌。
         if suspended_placeholder_mask(limit_up, set()).any():
             raw_daily = self._read_csv(self.daily_dir / f"{trade_date}.csv")

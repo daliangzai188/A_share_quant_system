@@ -39,7 +39,7 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.rolling_signal_store import ERROR, NO_CANDIDATE, SIGNAL_READY, save_recent_signal, save_recent_signal_run
-from src.limit_source_quality import suspended_placeholder_mask
+from src.limit_source_quality import checked_local_pool, suspended_placeholder_mask
 from src.market_rules import is_st_name, market_segment
 from src.strategy_m import (
     AMT20_WINDOW,
@@ -141,6 +141,8 @@ def run(signal_date: str) -> int:
         if basic_today.empty or "circ_mv" not in basic_today.columns:
             raise ValueError("每日指标缺失或缺少 circ_mv：%s" % signal_date)
         limit_yday = read_table(RAW / "limit_list" / ("%s.csv" % days[t - 1]))
+        limit_today = checked_local_pool(RAW, signal_date, limit_today)
+        limit_yday = checked_local_pool(RAW, days[t - 1], limit_yday)
         names, list_dates, name_source = load_names_and_list_dates(signal_date)
         for frame in (limit_today, limit_yday):
             if not frame.empty and "name" in frame.columns:
