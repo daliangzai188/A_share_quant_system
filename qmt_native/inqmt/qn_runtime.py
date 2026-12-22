@@ -1396,6 +1396,8 @@ qn_os.name = 'posix'  # every path is a POSIX path inside QN_VFS
 import sqlite3 as _sqlite3
 
 QN_SQLITE_DUMP_MAGIC = b'-- QN_SQLITE_DUMP v1\n'
+# Exact connection settings in TradeIntentStore._connect; neither changes the dump.
+_QN_CONNECTION_PRAGMAS = ('PRAGMA busy_timeout=10000', 'PRAGMA foreign_keys=ON')
 
 
 class _QnDatabase(object):
@@ -1628,8 +1630,12 @@ class _QnConnection(object):
                 cur = real.execute(sql, params) if kind == 'execute' else real.executemany(sql, params)
             rows = cur.fetchall() if cur.description else []
             result = _QnCursor(self, rows, cur.description, cur.rowcount, cur.lastrowid)
+            # total_changes accumulates over the shared connection's entire lifetime.
+            # Execute both settings above, but never mark data dirty just for those
+            # settings. Leave any pending write and all other PRAGMAs untouched.
             if head not in ('SELECT', 'PRAGMA', 'EXPLAIN', 'WITH') or real.total_changes:
-                if head not in ('SELECT', 'EXPLAIN'):
+                if head not in ('SELECT', 'EXPLAIN') and not (
+                        head == 'PRAGMA' and sql.strip() in _QN_CONNECTION_PRAGMAS):
                     self._db.dirty = True
             if cursor is not None:
                 cursor._rows, cursor._pos = result._rows, 0
