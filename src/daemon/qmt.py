@@ -2513,6 +2513,66 @@ def wait_for_trade_recovery_gate() -> None:
 
 
 
+# 仅限制重新取价的等待时间，任何超前量都不能直接放行。按整批最多等待一次。
+QUOTE_RECHECK_MAX_SECONDS = 2.0
+
+
+class _QuoteRecheck:
+    """只记录待重取的代码和时间，不缓存可用于交易的价格。调用 wait 前必须退出 QMT 查询锁。"""
+
+    def __init__(self, quotes, received, deadline):
+        now = received.replace(tzinfo=BEIJING_TZ) if received.tzinfo is None else received.astimezone(BEIJING_TZ)
+        self.received = now
+        self.deadline = deadline
+        self.until = now
+        self.codes = []
+        for code, quote in quotes.items():
+            stamp = quote_timestamp(quote)
+            if stamp is None or stamp.date() != now.date() or getattr(quote, "suspended", False):
+                continue
+            if 0 < (stamp - now).total_seconds() <= QUOTE_RECHECK_MAX_SECONDS and stamp.time() < deadline:
+                self.codes.append(code)
+                self.until = max(self.until, stamp)
+
+    def wait(self):
+        """睡眠只发生在第一次只读快照之后。时钟回拨、跨日或超出本轮截止时放弃重查。"""
+        current = now_beijing()
+        delay = (self.until - current).total_seconds()
+        if current < self.received or current.date() != self.received.date() or current.time() >= self.deadline:
+            return False
+        logger().info("[行情超前复查] %s 最大超前%.3f秒，本轮只重新取价一次。",
+                      "、".join(self.codes), (self.until - self.received).total_seconds())
+        if delay > 0:
+            time.sleep(delay)
+        return self.in_window(now_beijing())
+
+    def in_window(self, current):
+        return self.until <= current and current.date() == self.received.date() and current.time() < self.deadline
+
+
+def _read_pov_snapshot(read, deadline):
+    """read 只读，返回 (报价字典, ...)。整组重取避免把旧资金、持仓或委托拼到新报价上。"""
+    if isinstance(deadline, str):
+        deadline = datetime.datetime.strptime(deadline, "%H:%M:%S").time()
+    snapshot = read()
+    check = _QuoteRecheck(snapshot[0], now_beijing(), deadline)
+    if not check.codes:
+        return snapshot
+    if not check.wait():
+        return ({},) + snapshot[1:]
+    refreshed = read()
+    received = now_beijing()
+    if not check.in_window(received):
+        return ({},) + refreshed[1:]
+    # 不回用首次快照，不以时钟追上旧报价代替重取。仍超前、过时、错阶段等由原有门禁逐只拦截。
+    quotes = dict(refreshed[0])
+    for code in check.codes:
+        if getattr(quotes.get(code), "suspended", False):
+            logger().warning("[行情超前复查] %s 重取时已停牌，本轮不使用。", code)
+            quotes.pop(code)
+    return (quotes,) + refreshed[1:]
+
+
 def buy_quote_stale_skip(
     path: str,
     ts_code: str,
@@ -2551,6 +2611,10 @@ def buy_quote_stale_skip(
         logger().info("[行情时间核对] %s %s time=%s timetag=%s 检查=%s",
                       path, ts_code, stamp_text("time"), stamp_text("timetag"),
                       now.strftime("%Y%m%d %H:%M:%S.%f")[:-3])
+    if block is not None and block.detail == "行情时间晚于当前时间":
+        stamp = quote_timestamp(quote)
+        if stamp is not None:
+            block = QuoteBlock("行情时间超前%.3f秒" % (stamp - now).total_seconds())
     if block is not None and block.detail == "行情时间未落在所需的交易阶段":
         stamp = quote_timestamp(quote)
         if stamp is not None and block.age is not None:
@@ -2578,11 +2642,16 @@ def _record_buy_stale(
             item["stale_worst"] = round(max(float(item.get("stale_worst", 0.0) or 0.0), block.age), 1)
     who = ("%s %s" % (ts_code, name)).strip()
     logger().warning("⏸️ [%s] %s %s，不按旧价挂买单；%s。", path, who, block.detail, resume)
+    reason = "行情过时" if block.age is not None else "行情时间待核实"
+    if block.detail.startswith("行情时间超前"):
+        reason = "行情时间超前"
+    elif block.detail == "行情缺少有效时间戳":
+        reason = "行情时间戳缺失或无效"
     _notify_once_per(
-        "buy_stale_quote:%s:%s:%s" % (today_beijing().strftime("%Y%m%d"), path, ts_code),
+        "buy_stale_quote:%s:%s:%s:%s" % (today_beijing().strftime("%Y%m%d"), path, ts_code, reason),
         24 * 3600,
-        "⏸️ 行情过时，暂停买入" if block.age is not None else "⏸️ 行情时间待核实，暂停买入",
-        "%s %s：QMT%s，不按旧价挂买单；%s。今天再遇到行情时间异常不重复推送，"
+        "⏸️ %s，暂停买入" % reason,
+        "%s %s：QMT%s，不按旧价挂买单；%s。今天同类异常不重复推送，"
         "收口推送里写跳过了几次。" % (path, who, block.detail, resume),
         level="timeSensitive",
     )

@@ -89,6 +89,7 @@ from src.daemon.qmt import (
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
+    _read_pov_snapshot,
     _qmt_lock,
     _strategy_only_market_value,
 )
@@ -684,9 +685,11 @@ def _l_opened_limit_up(quote: Any, code: str, name: str) -> tuple[bool, float, f
 def _l_check_auction_open(item: dict[str, Any], broker_cfg: dict) -> None:
     """竞价未挂上时只读开盘行情，首选开盘涨停则不买。"""
     code, name = str(item.get("ts_code", "")), str(item.get("name", ""))
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        quote = adapter.get_full_tick([code]).get(code)
+    def read_open():
+        with _qmt_lock:
+            return (_qmt_get(broker_cfg).get_full_tick([code]),)
+
+    quote = _read_pov_snapshot(read_open, datetime.time(9, 30))[0].get(code)
     blocked_quote = auction_open_quote_block(quote, now_beijing())
     if blocked_quote is not None:
         logger().warning("[L] %s %s；留到首轮POV检查当日开盘价。", code, blocked_quote.detail)
@@ -773,11 +776,14 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             item["done"], item["done_reason"] = True, "无L信号"
             return
         code = str(signal["ts_code"])
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
-            positions_live = adapter.query_positions()
-            quotes = adapter.get_full_tick([code])
+        def read_selection():
+            with _qmt_lock:
+                adapter = _qmt_get(broker_cfg)
+                account = adapter.query_account()
+                positions = adapter.query_positions()
+                return adapter.get_full_tick([code]), account, positions
+
+        quotes, account, positions_live = _read_pov_snapshot(read_selection, deadline)
         streak = float(item.get("streak_mult", 0.0) or 0.0) or loss_streak_multiplier_for(today_str, config)
         ctx = _l_context(today_str, positions_live, float(getattr(account, "total_asset", 0.0) or 0.0), streak)
         try:
@@ -827,10 +833,13 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
     if _ts_code_aliases(code) & _blocked_c_aliases(today_str, config):
         item["done"], item["done_reason"] = True, "同票命中 C 风险排除，停止补仓"
         return
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        quote = adapter.get_full_tick([code]).get(code)
-        account = adapter.query_account()
+    def read_slice():
+        with _qmt_lock:
+            adapter = _qmt_get(broker_cfg)
+            return adapter.get_full_tick([code]), adapter.query_account()
+
+    quotes, account = _read_pov_snapshot(read_slice, deadline)
+    quote = quotes.get(code)
     if quote is None:
         _l_note_slice(item, "no_quote")
         return

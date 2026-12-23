@@ -47,13 +47,14 @@ from src.daemon.state import (
     save_positions,
 )
 from src.daemon.plans import _has_due_close_plan_now, _maybe_resume_pipeline_after_trade
-from src.daemon.qmt import _qmt_get, _qmt_lock
+from src.daemon.qmt import _QuoteRecheck, _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
 from src.daemon.sell import (
     _abc_place_sell_order_direct,
     _apply_known_exit_fill,
     _assert_exit_live_allowed,
     _close_sell_price,
+    _close_quote_recheck,
     _exit_batch_key,
     _exit_commitments_by_code,
     _exit_intent_by_broker_order_id,
@@ -561,6 +562,17 @@ def _watchdog_rescue_sell(
     *,
     rescue_wave: str = "",
 ) -> list[tuple[str, int]]:
+    """重查时从持仓及活动委托重新开始；已有任何申报就不会再进一次。"""
+    result = _watchdog_rescue_once(pos, log, max_qty, rescue_wave, None)
+    if not isinstance(result, _QuoteRecheck):
+        return result
+    if not result.wait():
+        log.warning("[平仓看门狗] %s 行情超前，已无安全的复查窗口。", pos.get("ts_code"))
+        return []
+    return _watchdog_rescue_once(pos, log, max_qty, rescue_wave, result)
+
+
+def _watchdog_rescue_once(pos, log, max_qty, rescue_wave, recheck):
     """补挂安全账本确认的未覆盖策略余量，集合竞价只作最后兜底。"""
     if _position_manual_exit_only(pos):
         log.warning(
@@ -623,11 +635,18 @@ def _watchdog_rescue_sell(
                     return []
                 quote_map = adapter.get_full_tick([ts_code])
                 quote = quote_map.get(ts_code)
-                priced_at = now_beijing().time()
+                received = now_beijing()
+                priced_at = received.time()
                 if rescue_wave == "145600" and priced_at >= SCHED_CLOSE_AUCTION_HANDOFF:
                     log.warning("[平仓看门狗] %s 连续竞价复核跨入交接窗，留待收盘竞价岗。", ts_code)
                     return []
                 if rescue_wave in {"145705", "145740", "145900"} and priced_at < datetime.time(14, 57, 5):
+                    return []
+                if recheck is None:
+                    check = _close_quote_recheck(ts_code, quote, received)
+                    if check:
+                        return check
+                elif not recheck.in_window(received):
                     return []
                 deadline = _exit_submit_deadline(priced_at)
                 sell_price, price_label = _close_sell_price(quote, ts_code, config, log)

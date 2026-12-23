@@ -31,7 +31,7 @@ from src.daemon.state import (
     load_positions,
 )
 from src.daemon.plans import _configured_exit_pov_handoff_time, _round_stock_price, _signal_day_amount
-from src.daemon.qmt import _qmt_get, _qmt_lock
+from src.daemon.qmt import _qmt_get, _qmt_lock, _read_pov_snapshot
 from src.daemon.orders import _confirm_fill, _try_cancel_order
 from src.daemon.sell import (
     _assert_exit_live_allowed,
@@ -171,9 +171,12 @@ def _exit_auction_bypass_decision() -> frozenset[str]:
                 due_shares[code] = due_shares.get(code, 0) + max(int(pos.get("shares", 0) or 0), 0)
         if not due_shares:
             return frozenset()
-        with _qmt_lock:
-            adapter = _qmt_get(config.get("broker", {}))
-            quote_map = adapter.get_full_tick(list(due_shares))
+        def read_due():
+            with _qmt_lock:
+                adapter = _qmt_get(config.get("broker", {}))
+                return (adapter.get_full_tick(list(due_shares)),)
+
+        quote_map = _read_pov_snapshot(read_due, datetime.time(14, 56))[0]
         now = now_beijing()
         deferred: set[str] = set()
         for code, shares in due_shares.items():
@@ -480,11 +483,15 @@ def _exit_pov_slice(
             bid_volume_unit = int(lt.get("exit_pov_bid_volume_unit", 1))
             max_slice_pct = float(lt.get("exit_pov_max_slice_position_pct", 0.10))
 
-            with _qmt_lock:
-                adapter = _qmt_get(broker_cfg)
-                quote = adapter.get_full_tick([ts_code]).get(ts_code)
-                broker_total, broker_can_use = _broker_position_quantities(adapter, ts_code)
-                orders = adapter.query_orders()
+            def read_slice():
+                with _qmt_lock:
+                    adapter = _qmt_get(broker_cfg)
+                    quotes = adapter.get_full_tick([ts_code])
+                    total, available = _broker_position_quantities(adapter, ts_code)
+                    return quotes, total, available, adapter.query_orders()
+
+            quotes, broker_total, broker_can_use, orders = _read_pov_snapshot(read_slice, handoff_time)
+            quote = quotes.get(ts_code)
             sampled_at = now_beijing()
             problem = _exit_quote_problem(quote, sampled_at, lt)
             if problem:

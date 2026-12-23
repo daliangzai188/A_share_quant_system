@@ -60,6 +60,7 @@ from src.daemon.qmt import (
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
+    _read_pov_snapshot,
     _qmt_lock,
     _strategy_only_market_value,
 )
@@ -601,7 +602,11 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             item["done"], item["done_reason"] = True, "无M信号"
             return
         codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", []) if str(c.get("ts_code", ""))]
-        account, positions_live, quotes, extras = _m_sizing_snapshot(broker_cfg, config, today_str, codes)
+        def read_selection():
+            account, positions, quotes, extras = _m_sizing_snapshot(broker_cfg, config, today_str, codes)
+            return quotes, account, positions, extras
+
+        quotes, account, positions_live, extras = _read_pov_snapshot(read_selection, deadline)
         total_asset = float(getattr(account, "total_asset", 0.0) or 0.0)
         ctx = _m_ace_context(today_str, positions_live, total_asset, config=config)
         if extras["on"] and ctx["active"]:
@@ -644,9 +649,11 @@ def _m_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
             _m_refresh_target_after_l(item, broker_cfg, config, today_str)
         except Exception as exc:
             log.warning("[M] L收口后重算M目标失败，M按原目标继续：%s", exc)
-    with _qmt_lock:
-        adapter = _qmt_get(broker_cfg)
-        quote = adapter.get_full_tick([code]).get(code)
+    def read_slice():
+        with _qmt_lock:
+            return (_qmt_get(broker_cfg).get_full_tick([code]),)
+
+    quote = _read_pov_snapshot(read_slice, deadline)[0].get(code)
     if quote is None:
         return
     auction_open = float(item.get("auction_open_price", 0.0) or 0.0)

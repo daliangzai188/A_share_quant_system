@@ -50,7 +50,7 @@ from src.daemon.state import (
     save_positions,
 )
 from src.daemon.plans import _ceil_stock_price, _configured_exit_pov_handoff_time, _round_stock_price
-from src.daemon.qmt import _qmt_get, _qmt_lock
+from src.daemon.qmt import _QuoteRecheck, _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
 
 _stale_close_quotes_by_day: tuple[str, set[str]] = ("", set())
@@ -152,8 +152,10 @@ def _exit_quote_problem(quote: Any, now: datetime.datetime, live_cfg: dict) -> s
     current = now.replace(tzinfo=BEIJING_TZ) if now.tzinfo is None else now.astimezone(BEIJING_TZ)
     if stamp is None:
         return "行情缺少有效时间戳"
-    if stamp.date() != current.date() or stamp > current:
-        return "行情时间不属于当日有效时段"
+    if stamp.date() != current.date():
+        return "行情不是当日"
+    if stamp > current:
+        return "行情时间超前%.3f秒" % (stamp - current).total_seconds()
     # 收盘集合竞价没有连续成交，14:57前的最后一笔可以自然冻结到收盘。
     reference = min(current, current.replace(hour=14, minute=57, second=0, microsecond=0))
     age = (reference - stamp).total_seconds()
@@ -176,6 +178,9 @@ def _close_sell_price(quote: Any, ts_code: str, config: dict, log: Any) -> tuple
     now = now_beijing()
     if not SCHED_AFTERNOON_CLOSE <= now.time() < datetime.time(15, 0):
         return _pick_sell_limit_price(quote)
+    if getattr(quote, "suspended", False):
+        log.warning("[尾盘平仓] %s 当前报价标记停牌，禁止按该报价提交。", ts_code)
+        return 0.0, "行情标记停牌"
     live_cfg = config.get("live_trade", {})
     problem = _exit_quote_problem(quote, now, live_cfg)
     day = now.strftime("%Y%m%d")
@@ -185,7 +190,8 @@ def _close_sell_price(quote: Any, ts_code: str, config: dict, log: Any) -> tuple
     if now.time() < datetime.time(14, 57):
         if problem:
             if ts_code not in stale_codes:
-                _notify("sell_result", "⏳ 平仓行情过时或不可核验",
+                cause = "时间超前" if "超前" in problem else "时间戳缺失或无效" if "时间戳" in problem else "过时或不可核验"
+                _notify("sell_result", "⏳ 平仓行情" + cause,
                         f"{ts_code} {problem}。连续竞价等待有效报价，收盘竞价补挂须通过当日价格和容量检查。",
                         level="timeSensitive")
             stale_codes.add(ts_code)
@@ -416,19 +422,39 @@ def _abc_confirm_sell_fills(
         return False
 
 
+def _close_quote_recheck(ts_code, quote, received):
+    """仅在原来的平仓窗口内等，不能挤占交接静默期或把补挂带到下一岗。"""
+    clock = received.time()
+    if SCHED_AFTERNOON_CLOSE <= clock < SCHED_CLOSE_AUCTION_HANDOFF:
+        deadline = datetime.datetime.strptime(_exit_submit_deadline(clock), "%H:%M:%S").time()
+    elif datetime.time(14, 57, 5) <= clock < datetime.time(15, 0):
+        deadline = next(t for t in (datetime.time(14, 57, 40), datetime.time(14, 59), datetime.time(15)) if clock < t)
+    else:
+        return None
+    check = _QuoteRecheck({ts_code: quote}, received, deadline)
+    return check if check.codes else None
+
+
 def _abc_submit_sell_chunks(
     ts_code, name, order_id, broker_cfg, strategy_leg, config, chunks, rejected_chunks,
-    OrderRequest, today_str, log, submitted,
+    OrderRequest, today_str, log, submitted, recheck,
 ):
-    """在QMT锁内重新取行情定价，逐张子单落盘意图后申报卖出（从 _abc_place_sell_order_direct_locked 拆出，语句原样）。"""
+    """仅在首张子单创建意图之前允许返回重查请求，申报开始后不再重试。"""
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
         # 持仓、活跃委托和安全数量检查完成后，紧邻真正申报重新取行情。
         # 避免用前面多次QMT查询之前的旧买一计算动态价格。
         quote = adapter.get_full_tick([ts_code]).get(ts_code)
-        priced_at = now_beijing().time()
+        received = now_beijing()
+        priced_at = received.time()
         if priced_at >= SCHED_CLOSE_AUCTION_HANDOFF:
             return 0.0, "已进入收盘竞价交接，交看门狗处理", rejected_chunks
+        if recheck is None:
+            check = _close_quote_recheck(ts_code, quote, received)
+            if check:
+                return check
+        elif not recheck.in_window(received):
+            return 0.0, "复查已超过本轮截止", rejected_chunks
         price, price_label = _close_sell_price(quote, ts_code, config, log)
         deadline = _exit_submit_deadline(priced_at)
         for chunk_no, chunk in enumerate(chunks if price > 0 else [], start=1):
@@ -509,9 +535,26 @@ def _abc_place_sell_order_direct_locked(
                 level="critical", call=True)
         return False
 
+    recheck = None
+    for _ in range(2):
+        result = _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strategy_leg,
+                                   today_str, log, OrderRequest, recheck)
+        if not isinstance(result, _QuoteRecheck):
+            return result
+        if not result.wait():
+            log.warning("[ABC平仓] %s 行情超前，已无安全的复查窗口，交看门狗复核。", ts_code)
+            return False
+        recheck = result
+    return False
+
+
+def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strategy_leg,
+                      today_str, log, OrderRequest, recheck):
+    """重取报价时先重新核仓、核对活动委托、计算可卖量；不重复撤单。"""
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        _cancel_own_takeprofit_orders(adapter, {ts_code})
+        if recheck is None:
+            _cancel_own_takeprofit_orders(adapter, {ts_code})
         broker_total, broker_can_use = _broker_position_quantities(adapter, ts_code)
         orders = adapter.query_orders()
 
@@ -557,10 +600,13 @@ def _abc_place_sell_order_direct_locked(
     chunks = _split_sell_order_quantities(ts_code, shares)
     submitted: list[tuple[str, int, str]] = []
     rejected_chunks = 0
-    price, price_label, rejected_chunks = _abc_submit_sell_chunks(
+    result = _abc_submit_sell_chunks(
         ts_code, name, order_id, broker_cfg, strategy_leg, config, chunks, rejected_chunks,
-        OrderRequest, today_str, log, submitted,
+        OrderRequest, today_str, log, submitted, recheck,
     )
+    if isinstance(result, _QuoteRecheck):
+        return result
+    price, price_label, rejected_chunks = result
 
     if price <= 0:
         log.warning("ABC平仓：%s 提交前无法获取价格，跳过本次。", ts_code)

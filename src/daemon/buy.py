@@ -86,6 +86,7 @@ from src.daemon.qmt import (
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
+    _read_pov_snapshot,
     _qmt_lock,
     _qmt_reset,
     _non_ace_market_value,
@@ -1304,6 +1305,19 @@ def _pov_open_ladder(it: dict[str, Any], broker_cfg: dict, log: Any, quote: Any,
     _pov_log_slice(_pov_slice_row(it, open_price=ctx["open_p"], note=f"开盘阶梯挂单{text},改等行情"))
 
 
+def _read_ac_pov_snapshot(broker_cfg, ts_code, deadline):
+    """资金、持仓、行情在同一把短锁中读取；如需复取，锁外等待后整组重新查询。"""
+    def read_slice():
+        with _qmt_lock:
+            adapter = _qmt_get(broker_cfg)
+            account = adapter.query_account()
+            positions = adapter.query_positions()
+            return adapter.get_full_tick([ts_code]), account, positions
+
+    quotes, account, positions = _read_pov_snapshot(read_slice, deadline)
+    return quotes.get(ts_code), account, positions
+
+
 def _pov_execute_slice(
     it: dict[str, Any],
     broker_cfg: dict,
@@ -1336,13 +1350,7 @@ def _pov_execute_slice(
             _pov_log_slice(_pov_slice_row(it, note="竞价残单未确认终态,本片禁止叠加"))
             return
 
-        # 账户、持仓和行情在同一把QMT短锁中读取，形成该片一致的资金快照；任一
-        # 查询失败即fail-closed，本片不下单，绝不用过期可用余额冒险生成废单。
-        with _qmt_lock:
-            adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
-            broker_positions = adapter.query_positions()
-            quote = adapter.get_full_tick([ts_code]).get(ts_code)
+        quote, account, broker_positions = _read_ac_pov_snapshot(broker_cfg, ts_code, submit_deadline)
         if quote is None:
             _pov_log_slice(_pov_slice_row(it, note="无行情,本片跳过"))
             return
