@@ -85,6 +85,7 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    guard_sizing_equity,
     buy_quote_stale_skip,
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
@@ -551,7 +552,7 @@ def job_l_premarket_buy() -> None:
         code = str(signal["ts_code"])
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
+            account = guard_sizing_equity(adapter.query_account(), today_str)
             positions_live = adapter.query_positions()
             quotes = adapter.get_full_tick([code])
         if _broker_has_preexisting_strategy_position(positions_live, today_str, family=L_LEG):
@@ -779,7 +780,7 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         def read_selection():
             with _qmt_lock:
                 adapter = _qmt_get(broker_cfg)
-                account = adapter.query_account()
+                account = guard_sizing_equity(adapter.query_account(), today_str)
                 positions = adapter.query_positions()
                 return adapter.get_full_tick([code]), account, positions
 

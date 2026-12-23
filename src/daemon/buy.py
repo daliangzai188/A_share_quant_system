@@ -82,6 +82,7 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    guard_sizing_equity,
     buy_quote_stale_skip,
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
@@ -372,7 +373,7 @@ def _execute_orders_inprocess(
     with _qmt_lock:
       try:
         adapter = _qmt_get(broker_cfg)
-        account = adapter.query_account()
+        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
         if "side" in planned_orders.columns:
             _sell_codes = set(
                 planned_orders.loc[planned_orders["side"].astype(str).str.upper() == "SELL", "ts_code"]
@@ -898,7 +899,7 @@ def _enqueue_opening_pov_from_plan(
         ts_codes = buy_orders["ts_code"].dropna().astype(str).tolist()
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
+            account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
             positions_live = adapter.query_positions()
             quote_map = adapter.get_full_tick(ts_codes) if ts_codes else {}
         if _broker_has_preexisting_strategy_position(positions_live):
@@ -1870,7 +1871,7 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
 
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        account = adapter.query_account()
+        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
         positions_live = adapter.query_positions()
         quote = adapter.get_full_tick([ts_code]).get(ts_code)
 

@@ -56,6 +56,7 @@ from src.daemon.plans import (
 )
 from src.quote_freshness import OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, open_ladder_ready
 from src.daemon.qmt import (
+    guard_sizing_equity,
     buy_quote_stale_skip,
     stale_skip_text,
     _broker_has_preexisting_strategy_position,
@@ -218,7 +219,7 @@ def _m_sizing_snapshot(broker_cfg: dict, config: dict, today_str: str, codes: li
         before = l_commitment_revision(today_str) if shared_budget else None
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            account = adapter.query_account()
+            account = guard_sizing_equity(adapter.query_account(), today_str)
             positions = adapter.query_positions()
             quotes = adapter.get_full_tick(codes) if codes is not None else {}
         extras = _m_framework_extras(

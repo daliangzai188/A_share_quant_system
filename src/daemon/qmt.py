@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime
 import csv
+import dataclasses
 import json
 import math
 import os
@@ -43,6 +44,7 @@ from src.daemon.common import (
     _mask_account,
     _normalize_ts_code,
     _notify,
+    _notify_async,
     _notify_once_per,
     _positions_file_lock,
     _request_process_recovery,
@@ -1415,6 +1417,47 @@ ACCOUNT_DAILY_FIELDS = ("date", "recorded_at", "total_asset", "available_cash", 
                         "other_market_value", "position_count")
 ACCOUNT_DAILY_AFTER = datetime.time(15, 5)
 _account_daily_done = ""
+
+
+# 开仓定仓前的总资产核对（2026-12-23起）：仓位按总资产算，券商偶尔会返回不对的数（12-22 晚上返回过 8.19 万，实际 19.76 万）。
+# 持仓最多 99.5%、最大涨跌 30%，正常隔夜变化到不了 35%；超过多半是读数错误，或当天有大额出入金。
+SIZING_EQUITY_MAX_CHANGE = 0.35
+SIZING_EQUITY_RECORD_MAX_AGE_DAYS = 15      # 比春节、国庆假期长，太旧的记录不用来比
+_sizing_equity_alert_day = ""
+
+
+def _last_close_equity(today_str: str) -> tuple[str, float]:
+    """最近一个交易日收盘后记下的（日期, 总资产）；没有、读不了或太旧时返回 ("", 0.0)。"""
+    try:
+        with ACCOUNT_DAILY_PATH.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = [(str(r.get("date", "")), float(r.get("total_asset") or 0.0)) for r in csv.DictReader(handle)]
+        day, equity = max(row for row in rows if row[0] < today_str)
+        age = (datetime.datetime.strptime(today_str, "%Y%m%d") - datetime.datetime.strptime(day, "%Y%m%d")).days
+        if math.isfinite(equity) and equity > 0 and age <= SIZING_EQUITY_RECORD_MAX_AGE_DAYS:
+            return day, equity
+    except (OSError, ValueError, TypeError):
+        logger().info("没有可用的收盘账户记录，本次定仓不做总资产核对。")
+    return "", 0.0
+
+
+def guard_sizing_equity(account: Any, today_str: str) -> Any:
+    """定仓前调用：总资产比最近收盘记录多出太多时，改按收盘记录定仓（宁可少买）；少太多时本来就会少买，只提醒。"""
+    global _sizing_equity_alert_day
+    total = float(getattr(account, "total_asset", 0.0) or 0.0)
+    day, last = _last_close_equity(today_str)
+    if not last or total <= 0 or abs(total / last - 1.0) <= SIZING_EQUITY_MAX_CHANGE:
+        return account
+    higher = total > last
+    if higher:
+        account = dataclasses.replace(account, total_asset=last)   # 账户快照只读，换一份新的
+    detail = "券商返回总资产%.2f万，%s收盘是%.2f万，相差%.0f%%；" % (total / 1e4, day, last / 1e4, abs(total / last - 1) * 100)
+    detail += "今天开仓按收盘记录算仓位。" if higher else "今天开仓按较小的数算，可能买得偏少。"
+    logger().error("⚠️ [定仓核对] %s", detail)
+    if _sizing_equity_alert_day != today_str:
+        _sizing_equity_alert_day = today_str
+        _notify_async("system_error", "⚠️ 总资产和昨天差太多", detail + "如果是你当天出入金，属于正常，收盘后自动恢复；不是的话请告诉 Claude。",
+                      level="timeSensitive")
+    return account
 
 
 def _framework_is_ace_m_l() -> bool:

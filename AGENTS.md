@@ -2005,6 +2005,9 @@ ACE+M+L上线后（2026-11-26起）三级警告另加：初级——L实盘滑�
    ②Mac硬盘剩余不足25GB每天提醒一次，不足12GB每2小时提醒一次（虚拟机在这块盘上，写满会被挂起），由Mac哨兵
    `scripts/mac_vm_watchdog.py`检查，改了要用`scripts/install_mac_vm_watchdog.py --no-auto-start`重新安装。清理前先算每个目录
    删掉后真正能腾出多少（APFS 副本共用空间，看着大、删了不一定腾出地方），研究和备份删除前问用户。
+17. 开仓定仓前核对总资产（2026-12-23起）：和最近一个交易日收盘记录比，多出35%以上就按收盘记录算仓位（宁可少买），少35%以上
+   照用较小的数，两种都推送，一天一次；没有收盘记录或记录超过15天不核对。当天大额入金会按入金前的总资产开仓，收盘后自动恢复。
+   实现在`src/daemon/qmt.py`的`guard_sizing_equity`，ACE、L、M的竞价、补挂和重新定仓都经过它。
 
 数据更新方法继续执行`docs/monthly_three_year_data_update.md`；
 `docs/monthly_acde_optimization_sop.md`保留为研究方法与数据门禁参考，不再用于生产换版。

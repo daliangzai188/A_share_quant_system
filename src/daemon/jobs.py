@@ -42,6 +42,7 @@ from src.daemon.plans import (
     st_open_forbidden,
 )
 from src.daemon.qmt import (
+    guard_sizing_equity,
     _broker_has_preexisting_strategy_position,
     _qmt_get,
     _qmt_lock,
@@ -521,7 +522,7 @@ def job_premarket_buy() -> None:
 
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        account = adapter.query_account()
+        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
         positions_live = adapter.query_positions()
 
     # 实盘执行层必须以券商真实持仓为准。ACE旧仓（含今日到期/待卖）尚未清空时，
