@@ -11,6 +11,7 @@ import pandas as pd
 from src.market_rules import market_segment, price_limit_pct
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.logger import get_logger
+from src.utils.time_utils import csv_dates
 
 
 class DataCleaner:
@@ -365,7 +366,7 @@ class DataCleaner:
         }
 
     def discover_trade_dates(self, start_date: str | None = None, end_date: str | None = None) -> list[str]:
-        dates = sorted(path.stem for path in self.daily_dir.glob("*.csv"))
+        dates = sorted(csv_dates(self.daily_dir))
         return [
             trade_date
             for trade_date in dates

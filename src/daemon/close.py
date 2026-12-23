@@ -51,6 +51,7 @@ from src.daemon.qmt import _QuoteRecheck, _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
 from src.daemon.sell import (
     _abc_place_sell_order_direct,
+    _alert_exit_still_queued,
     _apply_known_exit_fill,
     _assert_exit_live_allowed,
     _close_sell_price,
@@ -383,6 +384,44 @@ def _reconcile_watchdog_pending_once(
     # 交易优先暂停；_maybe_resume内部只有“确实无到期仓”才会恢复，调用安全。
     _maybe_resume_pipeline_after_trade()
     return applied_total
+
+
+# 09:26由盘前持仓同步先核对一遍竞价里挂的逾期平仓单，09:27起平仓看门狗每分钟继续确认。
+MORNING_EXIT_CONFIRM_START = datetime.time(9, 27)
+
+
+def confirm_auction_exit_orders(broker_cfg: dict, *, wait_sec: float = 20.0) -> int:
+    """09:26 核对集合竞价里挂的逾期平仓单，返回本轮回写的股数（2026-12-24）。
+
+    09:20挂单后不再原地等到09:25:30（那样占住卖出锁，当天要买的票会错过集合竞价），改在撮合之后集中核对：
+    成交的按券商成交价回写并推送；还没成交的推送一次，之后由平仓看门狗每分钟确认、14:56:20撤单改报收盘竞价。
+    """
+    log = logger()
+    applied = 0
+    deadline = time.monotonic() + max(wait_sec, 0.0)
+    while True:
+        with _watchdog_pending_lock:
+            if not _watchdog_pending:
+                return applied
+        applied += _reconcile_watchdog_pending_once(broker_cfg, log, source="09:26竞价平仓确认")
+        with _watchdog_pending_lock:
+            remaining = [dict(position) for position, _orders in _watchdog_pending]
+        if not remaining:
+            return applied
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(3.0)
+    latest = {str(row.get("order_id", "")): row for row in load_positions()}
+    for position in remaining:
+        row = latest.get(str(position.get("order_id", "")), position)
+        shares = max(int(row.get("shares", 0) or 0), 0)
+        if str(row.get("status", "")).lower() == "closed" or shares <= 0:
+            continue
+        log.error("❌ [ABC平仓] %s %s 集合竞价没有卖完，还剩%d股，委托继续排队。",
+                  row.get("ts_code", ""), row.get("name", ""), shares)
+        _alert_exit_still_queued(
+            str(row.get("order_id", "")), str(row.get("ts_code", "")), str(row.get("name", "")), shares)
+    return applied
 
 
 def _active_sell_outstanding_by_code(orders: Any) -> dict[str, int]:
@@ -1470,9 +1509,10 @@ def _close_position_watchdog() -> None:
                 # 不能等到15:00:30，更不能让已经空仓的本地open状态持续阻塞流水线。
                 with _watchdog_pending_lock:
                     has_pending_confirmation = bool(_watchdog_pending)
+                # 早盘挂的逾期平仓单（09:26核对时还没成交的）也在盘中按真实成交回写（2026-12-24）。
                 if (
                     has_pending_confirmation
-                    and datetime.time(14, 55) <= t < datetime.time(15, 1)
+                    and MORNING_EXIT_CONFIRM_START <= t < datetime.time(15, 1)
                 ):
                     pending_cfg = load_json_config(
                         PROJECT_ROOT / "config" / "config.json"
@@ -1480,7 +1520,7 @@ def _close_position_watchdog() -> None:
                     _reconcile_watchdog_pending_once(
                         pending_cfg.get("broker", {}),
                         log,
-                        source="尾盘成交即时确认",
+                        source="尾盘成交即时确认" if t >= SCHED_AFTERNOON_CLOSE else "盘中平仓成交确认",
                     )
                 auction_handoff_key = f"{today_str}-auction-handoff"
                 due_for_handoff = _due_positions_for_close_handoff(today_str)
@@ -1587,6 +1627,11 @@ def _close_position_watchdog() -> None:
             sleep_seconds = 10
         else:
             sleep_seconds = min(max(gap - 600, 60), 3600)
+            morning = datetime.datetime.combine(now2.date(), MORNING_EXIT_CONFIRM_START, tzinfo=now2.tzinfo)
+            if now2 < morning:
+                sleep_seconds = min(sleep_seconds, max((morning - now2).total_seconds(), 1))
+            elif now2.time() < SCHED_AFTERNOON_CLOSE and is_trade_day(now2.date()):
+                sleep_seconds = 60  # 早盘逾期平仓单在盘中成交后一分钟内回写
         time.sleep(sleep_seconds)
 
 

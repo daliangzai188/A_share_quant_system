@@ -36,6 +36,28 @@ def fill_probability_from_amounts(
     return min(max(available_fill_amount / planned, 0.0), 1.0)
 
 
+def load_asof_history(directory: str | Path, first_day: str, open_days: list[str]) -> pd.DataFrame:
+    """影子账打分用的涨停样本（分组键和换手率）里，``first_day`` 以前的部分。
+
+    第⑬步维护这份历史：``asof_base.csv`` 是种子，之后每个交易日一个 ``asof_delta_日期.csv``。
+    中间缺任何一个交易日就报错，不拿不完整的历史打分。
+    """
+
+    def read(path: Path) -> pd.DataFrame:
+        return pd.read_csv(path, dtype={"trade_date": str, "ts_code": str}, low_memory=False)
+
+    directory = Path(directory)
+    base = read(directory / "asof_base.csv")
+    deltas = [read(path) for path in sorted(directory.glob("asof_delta_*.csv"))]
+    history = pd.concat([base] + deltas, ignore_index=True, sort=False)
+    history = history[history["trade_date"] < str(first_day)].copy()
+    seed_end, have = str(base["trade_date"].max()), set(history["trade_date"])
+    missing = [day for day in open_days if seed_end < day < str(first_day) and day not in have]
+    if missing:
+        raise RuntimeError(f"影子账打分历史缺{len(missing)}个交易日：{'、'.join(missing[:5])}")
+    return history
+
+
 class FillRateTableBuilder:
     """构建涨停板成交概率模型所需的历史换手率查询表。"""
 
@@ -215,6 +237,13 @@ class FillRateTableBuilder:
 class FillProbabilityEstimator:
     """基于历史换手率查询表估算涨停板排队成交概率。"""
 
+    SCORE_COLUMNS = (
+        "matched_source", "sample_count", "is_sample_enough", "suggested_turnover_rate", "current_queue_amount",
+        "planned_buy_amount", "estimated_turnover_amount", "available_fill_amount", "fill_probability",
+        "position_scale", "allow_buy", "min_fill_probability", "score_error", "is_fill_score_reliable",
+        "allow_buy_reliable",
+    )
+
     def __init__(self, config_path: str | Path = "config/config.json") -> None:
         self.project_root = get_project_root()
         self.config = load_json_config(config_path)
@@ -242,7 +271,10 @@ class FillProbabilityEstimator:
         output_path: str | Path,
         planned_buy_amount: float,
         market_sentiment_path: str | Path | None = None,
+        asof_history: pd.DataFrame | None = None,
     ) -> Path:
+        """用固定换手率表给涨停表打分；给了 ``asof_history`` 时打分列换成影子账的算法，其余列不变。"""
+
         input_path = self.project_root / input_path if not Path(input_path).is_absolute() else Path(input_path)
         output_path = self.project_root / output_path if not Path(output_path).is_absolute() else Path(output_path)
         limit_up = pd.read_csv(input_path, dtype={"trade_date": str, "ts_code": str}, low_memory=False)
@@ -307,10 +339,42 @@ class FillProbabilityEstimator:
         )
         output["is_fill_score_reliable"] = self.build_reliability_flag(output)
         output["allow_buy_reliable"] = output["allow_buy"].fillna(False) & output["is_fill_score_reliable"]
+        if asof_history is not None:
+            output = self.replace_with_asof_scores(output, asof_history, planned_buy_amount)
         mkdir_p(output_path.parent)
         output.to_csv(output_path, index=False, encoding="utf-8-sig")
         self.logger.info("涨停池成交概率打标表已生成: %s, 行数: %s", output_path, len(output))
         return output_path
+
+    def replace_with_asof_scores(
+        self, output: pd.DataFrame, history: pd.DataFrame, planned_buy_amount: float,
+    ) -> pd.DataFrame:
+        """把打分列换成影子账和回测的算法：每个交易日只用更早的涨停样本（2026-12-24，用户要求实盘和回测同一张表）。
+
+        ``history`` 是这张表首日以前的样本（见 ``load_asof_history``）；表内靠前的日子也进入后面日子的样本。
+        """
+
+        exact_history: dict[tuple[str, ...], list[float]] = {}
+        fallback_history: dict[tuple[str, ...], list[float]] = {}
+        past = history.assign(
+            limit_times_bucket=history["limit_times"].map(FillRateTableBuilder.classify_limit_times_bucket),
+            turnover_rate=pd.to_numeric(history["turnover_rate"], errors="coerce"),
+        )
+        past = past[past["turnover_rate"] >= 0].copy()
+        for columns, target in ((FillRateTableBuilder.GROUP_COLUMNS, exact_history),
+                                (FillRateTableBuilder.FALLBACK_COLUMNS, fallback_history)):
+            keys = [past[column].map(str) for column in columns]
+            for key, values in past["turnover_rate"].groupby(keys):
+                target[tuple(key)] = values.tolist()
+
+        window = output.assign(
+            limit_times_bucket=output["limit_times"].map(FillRateTableBuilder.classify_limit_times_bucket)
+        ).sort_values(["trade_date", "ts_code"])
+        scores = pd.DataFrame(self._asof_score_rows(
+            window, exact_history, fallback_history, planned_buy_amount, str(history["trade_date"].max())))
+        scores = output[["trade_date", "ts_code"]].merge(
+            scores, on=["trade_date", "ts_code"], how="left", validate="one_to_one")
+        return output.assign(**{column: scores[column].values for column in self.SCORE_COLUMNS})
 
     def score_limit_up_table_asof(
         self,
@@ -360,11 +424,34 @@ class FillProbabilityEstimator:
         )
         data = data.sort_values(["trade_date", "ts_code"]).reset_index(drop=True)
 
-        exact_history: dict[tuple[str, ...], list[float]] = {}
-        fallback_history: dict[tuple[str, ...], list[float]] = {}
-        score_rows: list[dict[str, Any]] = []
-        latest_training_date = ""
+        scores = pd.DataFrame(self._asof_score_rows(data, {}, {}, planned_buy_amount))
+        overlapping = [
+            column for column in scores.columns
+            if column in data.columns and column not in {"trade_date", "ts_code"}
+        ]
+        base = data.drop(columns=overlapping, errors="ignore")
+        output = base.merge(
+            scores,
+            on=["trade_date", "ts_code"],
+            how="left",
+            validate="one_to_one",
+        )
+        mkdir_p(output_path.parent)
+        output.to_csv(output_path, index=False, encoding="utf-8-sig")
+        self.logger.info("严格时序成交空间打分表已生成: %s, 行数: %s", output_path, len(output))
+        return output_path
 
+    def _asof_score_rows(
+        self,
+        data: pd.DataFrame,
+        exact_history: dict[tuple[str, ...], list[float]],
+        fallback_history: dict[tuple[str, ...], list[float]],
+        planned_buy_amount: float,
+        latest_training_date: str = "",
+    ) -> list[dict[str, Any]]:
+        """按交易日从早到晚打分：当天全部打完，才把当天的换手率加进两份历史（会改动传进来的字典）。"""
+
+        score_rows: list[dict[str, Any]] = []
         for trade_date, day_rows in data.groupby("trade_date", sort=True):
             for _, row in day_rows.iterrows():
                 exact_key = tuple(str(row.get(column, "unknown")) for column in FillRateTableBuilder.GROUP_COLUMNS)
@@ -452,23 +539,7 @@ class FillProbabilityEstimator:
                 exact_history.setdefault(exact_key, []).append(float(turnover))
                 fallback_history.setdefault(fallback_key, []).append(float(turnover))
             latest_training_date = str(trade_date)
-
-        scores = pd.DataFrame(score_rows)
-        overlapping = [
-            column for column in scores.columns
-            if column in data.columns and column not in {"trade_date", "ts_code"}
-        ]
-        base = data.drop(columns=overlapping, errors="ignore")
-        output = base.merge(
-            scores,
-            on=["trade_date", "ts_code"],
-            how="left",
-            validate="one_to_one",
-        )
-        mkdir_p(output_path.parent)
-        output.to_csv(output_path, index=False, encoding="utf-8-sig")
-        self.logger.info("严格时序成交空间打分表已生成: %s, 行数: %s", output_path, len(output))
-        return output_path
+        return score_rows
 
     def estimate(
         self,

@@ -771,6 +771,89 @@ def test_forwarder_reference_failure_never_stops_other_duties(tmp_path, monkeypa
     assert "ref_error" not in runner                                      # 恢复正常后清掉，下次出错再记
 
 
+class _HungFetch:
+    """一直不结束的取数程序；dies=False 表示连结束都结束不了。"""
+
+    def __init__(self, dies=True):
+        self.returncode, self.killed, self.dies = None, 0, dies
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed += 1
+        if self.dies:
+            self.returncode = -9
+
+    def wait(self, timeout):
+        if self.returncode is None:
+            raise F.subprocess.TimeoutExpired("ref", timeout)
+        return self.returncode
+
+
+@pytest.fixture
+def ref_clock(monkeypatch, tmp_path):
+    """给定北京时间调用一次取数调度；时间、启动的进程、推送和日志都可以查。"""
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    monkeypatch.setattr(F, "CLOSE_REF", FORWARDER)
+    monkeypatch.setattr(F, "close_check_on", lambda: True)
+    logged, procs, pushed, runner = [], [], [], {}
+    monkeypatch.setattr(F, "log", logged.append)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(F, "time", clock)
+
+    def at(hh, mm, ss=0, day=9, *, dies=True):
+        now = dt.datetime(2026, 12, day, hh, mm, ss, tzinfo=F.BJ)
+        clock.time.return_value = now.timestamp()
+        F.run_close_reference_safely(
+            "live", runner, now=now, days=DAYS, popen=lambda cmd, **kw: procs.append(_HungFetch(dies)) or procs[-1],
+            push=lambda title, body, alert: pushed.append((title, body)) or True)
+
+    at.procs, at.pushed, at.runner, at.logged, at.dir = procs, pushed, runner, logged, tmp_path
+    return at
+
+
+def test_stuck_reference_fetch_is_stopped_and_restarted(ref_clock):
+    ref_clock(16, 0)
+    ref_clock(16, 19, 59)                                                 # 平时 9～77 秒：20 分钟内不动它
+    assert len(ref_clock.procs) == 1 and not ref_clock.procs[0].killed and ref_clock.pushed == []
+    ref_clock(16, 20)
+    assert ref_clock.procs[0].killed == 1 and len(ref_clock.procs) == 2   # 结束后同一轮就重来
+    (title, body), = ref_clock.pushed
+    assert title == "⚠️ 收盘数据核对取数卡住，已自动重来" and S in body and "20分钟" in body
+    ref_clock(16, 40)
+    assert len(ref_clock.procs) == 3 and len(ref_clock.pushed) == 1       # 又卡住：再重来，同一个信号日只推一次
+
+
+def test_stuck_reference_fetch_at_night_waits_until_morning_to_push(ref_clock):
+    ref_clock(23, 10)
+    ref_clock(23, 30)
+    ref_clock(6, 40, day=10)
+    assert len(ref_clock.procs) == 3 and ref_clock.pushed == []           # 夜里照样重来，只记日志
+    assert sum("still running" in line for line in ref_clock.logged) == 2
+    ref_clock(7, 0, day=10)
+    assert len(ref_clock.procs) == 4 and len(ref_clock.pushed) == 1
+    ref_clock(8, 45, day=10)                                              # 08:40 以后只结束，不再启动
+    assert ref_clock.procs[-1].killed == 1 and len(ref_clock.procs) == 4
+
+
+def test_stuck_hourly_recheck_after_publish_waits_for_the_next_hour(ref_clock):
+    (ref_clock.dir / ("close_ref_done_%s.json" % S)).write_text("{}", encoding="utf-8")
+    ref_clock(18, 0)
+    ref_clock(18, 20)
+    assert ref_clock.procs[0].killed == 1 and len(ref_clock.procs) == 1   # 已发布过，按原来每小时一次再取
+    ref_clock(19, 0)
+    assert len(ref_clock.procs) == 2
+
+
+def test_reference_fetch_that_cannot_be_stopped_keeps_its_slot(ref_clock):
+    ref_clock(16, 0, dies=False)
+    ref_clock(16, 20)
+    ref_clock(16, 30)
+    assert len(ref_clock.procs) == 1 and ref_clock.pushed == []           # 结束不了就不另开第二个，下一轮再试
+    assert sum("scheduling failed" in line for line in ref_clock.logged) == 1
+
+
 def test_stale_note_wording_follows_how_the_collector_got_todays_bars(daemon):
     """采集从QMT服务器下载补齐了：警告和结果都写明；服务器还没有：17:30的进展写明。"""
     note = {"trade_date": S, "count": 5580, "first_count": 5580, "earliest": "14:25:56", "latest": "14:31:34",

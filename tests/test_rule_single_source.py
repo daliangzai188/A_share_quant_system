@@ -99,6 +99,7 @@ class RuleSingleSourceTests(unittest.TestCase):
 
 
 # ── 收拢前的旧写法（原样抄自 2026-11-14 的代码），用来证明在正常股票上结果不变 ──────────────────
+#    补后缀多一条 920→.BJ：2026-12-24 起认得北交所新代码。
 
 def _legacy_normalize(value) -> str:
     text = str(value or "").strip().upper()
@@ -106,6 +107,8 @@ def _legacy_normalize(value) -> str:
         return ""
     if "." in text:
         return text
+    if text.startswith("920"):
+        return f"{text}.BJ"
     if text.startswith(("6", "9")):
         return f"{text}.SH"
     if text.startswith(("0", "2", "3")):

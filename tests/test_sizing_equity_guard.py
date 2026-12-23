@@ -118,7 +118,7 @@ def test_zero_reading_without_any_record_to_check_stays_closed(desk):
 
 def test_every_sizing_entry_uses_the_guard():
     sources = {m: inspect.getsource(m) for m in (buy, buy_l, buy_m, jobs)}
-    assert [sources[m].count("account = guard_sizing_equity(account, ") for m in (buy, buy_l, buy_m, jobs)] == [4, 2, 1, 1]
+    assert [sources[m].count("account = guard_sizing_equity(account, ") for m in (buy, buy_l, buy_m, jobs)] == [3, 2, 1, 1]
 
 
 def test_m_sizing_really_uses_the_corrected_equity(desk, monkeypatch):

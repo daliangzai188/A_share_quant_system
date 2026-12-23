@@ -7,6 +7,7 @@ import pandas as pd
 from src.data_cleaner import DataCleaner
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.logger import get_logger
+from src.utils.time_utils import csv_dates
 
 
 class MarketEmotionBuilder:
@@ -114,12 +115,7 @@ class MarketEmotionBuilder:
         end_date: str | None = None,
         include_state_context: bool = False,
     ) -> list[str]:
-        dates = sorted(
-            {
-                path.stem
-                for path in list(self.daily_merged_by_date_dir.glob("*.csv")) + list(self.raw_daily_dir.glob("*.csv"))
-            }
-        )
+        dates = sorted(csv_dates(self.daily_merged_by_date_dir) | csv_dates(self.raw_daily_dir))
         selected = [
             date
             for date in dates

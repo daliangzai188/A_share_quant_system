@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from datetime import datetime
 from itertools import combinations, product
 from pathlib import Path
 
@@ -16,6 +15,7 @@ from src.strict_asof import (
 )
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.logger import get_logger
+from src.utils.time_utils import csv_dates, is_date_text
 
 
 class StrategyConditionOptimizer:
@@ -326,22 +326,10 @@ class StrategyConditionOptimizer:
     @staticmethod
     def is_daily_partition_date(value: str) -> bool:
         """只将有效的 YYYYMMDD 文件识别为日线分片，保留冲突副本供审计。"""
-        if len(value) != 8 or not value.isascii() or not value.isdigit():
-            return False
-        try:
-            datetime.strptime(value, "%Y%m%d")
-        except ValueError:
-            return False
-        return True
+        return is_date_text(value)
 
     def expand_needed_daily_dates(self, trade_dates: list[str]) -> list[str]:
-        available_dates = sorted(
-            {
-                path.stem
-                for path in list(self.daily_merged_by_date_dir.glob("*.csv")) + list(self.raw_daily_dir.glob("*.csv"))
-                if self.is_daily_partition_date(path.stem)
-            }
-        )
+        available_dates = sorted(csv_dates(self.daily_merged_by_date_dir) | csv_dates(self.raw_daily_dir))
         if not available_dates:
             return trade_dates
         index_by_date = {date: index for index, date in enumerate(available_dates)}

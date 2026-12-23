@@ -50,7 +50,7 @@
 | 时间（北京） | 在哪里 | 做什么 |
 |---|---|---|
 | 15:10 起 | QMT 收盘流水线 | 采集；快照过时就拒绝生成（第一道防线），每 5 分钟重跑 |
-| 15:40 起 | 虚拟机推送转发程序 | 每 5 分钟跑 `scripts/build_close_reference.py`：取 Tushare 信号日日线、最近 10 天涨停池，查 Tushare 自己出全了没有（日线行数不少于前一天的 98%；涨停池都是收盘价=涨停价的股票，且至少占非 ST 收盘价=涨停价股票的 85%）；**连续两次取到一样的内容才发布**，写进注册表 `HKCU\Software\A_System\QmtNative\CloseRef`。发布后到当晚 23:00 每小时再取一次，Tushare 改过数据就重新发布 |
+| 15:40 起 | 虚拟机推送转发程序 | 每 5 分钟跑 `scripts/build_close_reference.py`：取 Tushare 信号日日线、最近 10 天涨停池，查 Tushare 自己出全了没有（日线行数不少于前一天的 98%；涨停池都是收盘价=涨停价的股票，且至少占非 ST 收盘价=涨停价股票的 85%）；**连续两次取到一样的内容才发布**，写进注册表 `HKCU\Software\A_System\QmtNative\CloseRef`。发布后到当晚 23:00 每小时再取一次，Tushare 改过数据就重新发布。一次取数用时 9～77 秒（上线以来 216 次）；运行满 20 分钟还没结束（网络卡住），转发程序自动结束它、马上重来，每个信号日最多推送一次“收盘数据核对取数卡住，已自动重来”，23:00~07:00 只记日志（2026-12-24 起，`qmt_native_phase0/qmt_notify_forwarder.py` 的 `close_ref_stuck`；以前会一直卡到次日 08:30，ACE、M 当天不开新仓） |
 | 发布后 1 分钟内 | QMT | 读注册表，校验通过存成 `data/reference/close_reference.json`（日志 `close reference for … loaded from the forwarder`） |
 | 每 2 分钟 | QMT 里的守护进程 | 逐只核对。一致 → `confirmed`（只记日志）；不一致 → 推送“正在自动重算”，重跑收盘流水线：存着的涨停池和 Tushare 不一致的日子重新生成，重新生成后仍不一致就整天改用 Tushare 涨停池；日线 QMT 缺的、不同的改用 Tushare 的值。重算完核对一致 → `corrected`，推送“已改正”，重算计划并重推 |
 | 次日 08:00 | 守护进程 | 截止前 30 分钟起不再发起新的重算 |

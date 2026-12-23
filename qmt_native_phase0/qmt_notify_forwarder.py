@@ -884,6 +884,7 @@ def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, 
 CLOSE_REF = ROOT / 'scripts' / 'build_close_reference.py'
 CLOSE_REF_RETRY_SECONDS = 300
 CLOSE_REF_RECHECK_SECONDS = 3600
+CLOSE_REF_TIMEOUT_SECONDS = 1200  # 跑满 20 分钟还没结束算卡住（上线以来 216 次用时 9～77 秒）
 
 
 def close_check_on() -> bool:
@@ -907,13 +908,37 @@ def close_ref_window(now: dt.datetime, days: list) -> str:
     return sig
 
 
+def close_ref_stuck(runner: dict, now: dt.datetime, push) -> bool:
+    """取核对数据的程序还没结束时调用：跑满 20 分钟就结束它（只结束自己启动的这一个）并推送，返回 True 让调度重新启动。
+
+    2026-12-24（用户同意，和 L 任务同样处理）：以前没结束就一直等，参考数据一直取不到，次日 ACE 和 M 都不开新仓。
+    结果文件都是先写临时文件再换名，注册表一次写一个值，结束进程不会留下半截数据。"""
+    ran = time.time() - runner.get('ref_started', time.time())
+    if ran < CLOSE_REF_TIMEOUT_SECONDS:
+        return False
+    proc = runner['ref_proc']
+    proc.kill()
+    proc.wait(timeout=10)
+    runner['ref_proc'] = None
+    sig = runner.pop('ref_proc_date', '')
+    log('close reference for %s stopped: still running after %d s' % (sig, ran))
+    pushed = runner.setdefault('ref_stuck_pushed', set())
+    if sig not in pushed and QUIET_HOURS[1] <= now.strftime('%H%M') < QUIET_HOURS[0]:  # 夜里只记日志，不吵醒
+        if (push or l_push)('⚠️ 收盘数据核对取数卡住，已自动重来',
+                            '信号日%s，从Tushare取核对数据的程序跑了%d分钟没有结束，已自动结束并重来。'
+                            '次日08:30前核对通过就不影响开仓；到时还没通过会另外推送。不用操作。' % (sig, ran / 60), False):
+            pushed.add(sig)
+    return True
+
+
 def maybe_run_close_reference(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
-                              popen=subprocess.Popen) -> None:
+                              popen=subprocess.Popen, push=None) -> None:
     proc = runner.get('ref_proc')
     now = now or dt.datetime.now(BJ)
-    if proc is not None:
-        if proc.poll() is None:
+    if proc is not None and proc.poll() is None:
+        if not close_ref_stuck(runner, now, push):
             return
+    elif proc is not None:
         code, sig = proc.returncode, runner.pop('ref_proc_date', '')
         log('close reference for %s finished with exit code %s' % (sig, code))
         if code == 0 and sig:

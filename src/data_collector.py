@@ -13,6 +13,7 @@ from src.limit_source_quality import (
 from src.trading_calendar import TradingCalendar
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.logger import get_logger
+from src.utils.time_utils import csv_dates
 
 
 class DataCollector:
@@ -563,7 +564,7 @@ class DataCollector:
             return False
 
     def existing_dates(self, directory: Path) -> list[str]:
-        return sorted(path.stem for path in directory.glob("*.csv"))
+        return sorted(csv_dates(directory))
 
     @staticmethod
     def missing_dates(trade_dates: Iterable[str], existing_dates: Iterable[str]) -> list[str]:

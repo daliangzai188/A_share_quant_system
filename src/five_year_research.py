@@ -21,6 +21,7 @@ from src.strategy_optimizer import StrategyConditionOptimizer
 from src.strict_asof import PointInTimeContract, audit_point_in_time_frame
 from src.theme_heat import ThemeHeatBuilder
 from src.utils.config import get_project_root, load_json_config, mkdir_p
+from src.utils.time_utils import csv_dates
 
 
 EXPECTED_FILL_METHOD = "asof_turnover_space_proxy_v2"
@@ -115,9 +116,7 @@ class FiveYearResearchDatasetBuilder:
         start_date: str,
         end_date: str | None,
     ) -> list[str]:
-        daily_dates = {path.stem for path in self.cleaner.daily_dir.glob("*.csv")}
-        basic_dates = {path.stem for path in self.cleaner.daily_basic_dir.glob("*.csv")}
-        dates = sorted(daily_dates & basic_dates)
+        dates = sorted(csv_dates(self.cleaner.daily_dir) & csv_dates(self.cleaner.daily_basic_dir))
         selected = [
             date
             for date in dates

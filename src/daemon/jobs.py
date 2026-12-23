@@ -72,7 +72,7 @@ from src.daemon.buy import (
 )
 from src.daemon.buy_l import _reserve_ace_auction_for_l, job_l_after_auction, l_unstarted_signal
 from src.daemon.buy_m import _m_live_enabled, job_m_after_auction, m_unstarted_signal
-from src.daemon.close import check_and_close_positions
+from src.daemon.close import check_and_close_positions, confirm_auction_exit_orders
 from src.daemon.reports import (
     OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
     _retry_morning_plan_notification_if_needed,
@@ -97,7 +97,8 @@ def job_premarket_position_sync() -> None:
 
     9:25集合竞价撮合完成后，券商委托/持仓会更新：
     1. 先确认09:20预挂买单，成交则立刻记录本地持仓；未成交但仍排队则不撤单。
-    2. 本地持仓统一按“连续3次完整快照缺少对应code”同步。
+    2. 再核对竞价里挂的逾期平仓单，按券商成交价回写（2026-12-24）。
+    3. 本地持仓统一按“连续3次完整快照缺少对应code”同步。
     """
     logger().info("===== 盘前持仓同步（09:26）=====")
 
@@ -114,6 +115,12 @@ def job_premarket_position_sync() -> None:
         logger().error("09:26 盘前买单成交确认异常：%s —— 请手动核对！", e)
 
     broker_cfg = config.get("broker", {})
+    synced_any = False
+    try:
+        synced_any = confirm_auction_exit_orders(broker_cfg) > 0
+    except Exception as e:
+        logger().error("09:26 竞价平仓确认异常：%s —— 平仓看门狗每分钟继续确认。", e)
+
     try:
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
@@ -123,7 +130,6 @@ def job_premarket_position_sync() -> None:
         logger().info("===== 盘前持仓同步完成 =====")
         return
 
-    synced_any = False
     cleared = reconcile_missing_local_positions(
         live_positions,
         "盘前持仓同步09:26",

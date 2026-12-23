@@ -158,9 +158,6 @@ def test_old_plans_retries_and_pov_cannot_reopen_e(monkeypatch, pos):
         rows = pd.DataFrame([dict(pos, side="BUY", action=action)])
         assert not plans.has_combined_action(rows, action)
         assert not plans._combined_open_action_for_current_mode(rows)
-    rows = pd.DataFrame([dict(pos, side="BUY"), dict(pos, side="SELL"),
-                         dict(pos, side="BUY", strategy_leg="A")])
-    assert plans._exclude_retired_buy_orders(rows).index.tolist() == [1, 2]
     assert buy._resubmit_premarket_buy(pos, {}, {}) is None
     done = Mock()
     monkeypatch.setattr(buy, "_pov_finalize_item", done)

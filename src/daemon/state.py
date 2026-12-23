@@ -16,7 +16,7 @@ from typing import Any
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.trade_intent_store import TradeIntentStore
-from src.strategy_identity import normalize_strategy_leg, normalize_strategy_record
+from src.strategy_identity import normalize_strategy_record
 from src.portfolio_ace_m import ALL_LEGS, EXIT_ONLY_LEGS, position_in_family
 from src.daemon.common import (
     EXIT_EXECUTION_STATE_FILE,
@@ -576,21 +576,6 @@ def reduce_position_shares(
         save_positions(positions)
     if changed:
         _track_execution("rebuild_summary")
-
-
-def find_open_position_by_code(ts_code: str, strategy_leg: str | None = None) -> dict[str, Any] | None:
-    """按 ts_code（可选 strategy_leg）查找一条未平持仓，用于卖出后回写。"""
-    leg = normalize_strategy_leg(strategy_leg)
-    target_aliases = _ts_code_aliases(ts_code)
-    for p in load_positions():
-        if str(p.get("status", "")).lower() not in {"open", "sell_pending"}:
-            continue
-        if not (_ts_code_aliases(p.get("ts_code", "")) & target_aliases):
-            continue
-        if leg and normalize_strategy_leg(p.get("strategy_leg")) != leg:
-            continue
-        return p
-    return None
 
 
 def _position_manual_exit_only(position: dict[str, Any]) -> bool:

@@ -26,6 +26,7 @@ from src.daemon.common import (
     PROJECT_ROOT,
     SCHED_AFTERNOON_CLOSE,
     SCHED_CLOSE_AUCTION_HANDOFF,
+    SCHED_PREMARKET_SYNC,
     _SYSTEM_EXIT_REMARK_PREFIXES,
     _critical_execution_state_failure,
     _exit_execution_state_lock,
@@ -54,6 +55,7 @@ from src.daemon.qmt import _QuoteRecheck, _qmt_get, _qmt_lock
 from src.daemon.orders import _confirm_fill
 
 _stale_close_quotes_by_day: tuple[str, set[str]] = ("", set())
+_OWN_CLOSE_REMARK_PREFIXES = ("ABC平仓-", "看门狗补挂-")  # 平仓主单、看门狗补挂单；不含止盈单和分批卖出单
 
 
 def _sell_price_cage_floor(quote: Any) -> float:
@@ -334,6 +336,19 @@ def _normalize_exit_slice_quantity(ts_code: str, desired_qty: int, remaining_qty
     return remaining if desired >= remaining else 0
 
 
+def _latest_exit_shares(order_id: str, shares: int) -> int:
+    """等卖出锁期间，前一笔委托可能已成交并回写：按本地持仓的最新余量算本轮该卖多少（2026-12-24）。
+
+    只会减少：已结案返回0，部分成交返回剩余股数；找不到这条记录时按调用方给的股数处理。
+    """
+    row = next((r for r in load_positions() if str(r.get("order_id", "")) == str(order_id)), None)
+    if row is None:
+        return shares
+    if str(row.get("status", "")).lower() == "closed":
+        return 0
+    return min(shares, max(int(row.get("shares", shares) or 0), 0))
+
+
 def _abc_place_sell_order_direct(
     ts_code: str, name: str, shares: int, order_id: str,
     confirm: str, config: dict, broker_cfg: dict, strategy_leg: str = ""
@@ -349,10 +364,14 @@ def _abc_place_sell_order_direct(
                 resolved_leg = str(row.get("strategy_leg", "")).upper()
                 break
     with _exit_sell_lock:
+        latest = _latest_exit_shares(order_id, shares)
+        if latest <= 0 < shares:
+            logger().info("[ABC平仓] %s %s 等待期间已由前一笔平仓委托卖完，本轮不再提交。", ts_code, name)
+            return False
         return _abc_place_sell_order_direct_locked(
             ts_code,
             name,
-            shares,
+            latest,
             order_id,
             confirm,
             config,
@@ -548,6 +567,41 @@ def _abc_place_sell_order_direct_locked(
     return False
 
 
+def _own_close_orders_covering(
+    ts_code: str, order_id: str, shares: int, orders: Any, *, filled_only: bool = False,
+) -> list[tuple[str, int]]:
+    """本系统今天的平仓单（在排队的余量＋已成交还没回写的）够盖住这条持仓的余量时，返回这些委托，否则返回空。
+
+    只认“ABC平仓-”“看门狗补挂-”：止盈单没撤掉、人工卖单占用股份时不算，原来的告警照发（2026-12-24）。
+    """
+    from src.qmt_adapter import first_present, object_to_dict, to_int
+
+    if shares <= 0:
+        return []
+    row = next((r for r in load_positions() if str(r.get("order_id", "")) == str(order_id)), None) or {}
+    applied = row.get("applied_exit_fills_by_order")
+    applied = applied if isinstance(applied, dict) else {}
+    short = str(ts_code).upper().split(".")[0]
+    covering: list[tuple[str, int]] = []
+    covered = 0
+    for order in orders or []:
+        data = object_to_dict(order)
+        code = str(first_present(data, ["stock_code", "m_strInstrumentID", "ts_code"], "")).upper().split(".")[0]
+        remark = str(first_present(data, ["order_remark", "m_strRemark", "remark"], ""))
+        if code != short or not _order_is_sell(data) or not remark.startswith(_OWN_CLOSE_REMARK_PREFIXES):
+            continue
+        broker_order_id = str(first_present(data, ["order_id", "m_nOrderID"], "") or "").strip()
+        filled, outstanding, _unknown = _order_commitment(data)
+        waiting = max(filled - max(int(applied.get(broker_order_id, 0) or 0), 0), 0)
+        quantity = waiting if filled_only else waiting + outstanding
+        if not broker_order_id or quantity <= 0:
+            continue
+        covering.append((broker_order_id, max(filled + outstanding, to_int(
+            first_present(data, ["order_volume", "m_nOrderVolume", "volume", "order_qty"], 0), 0))))
+        covered += quantity
+    return covering if covered >= shares else []
+
+
 def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strategy_leg,
                       today_str, log, OrderRequest, recheck):
     """重取报价时先重新核仓、核对活动委托、计算可卖量；不重复撤单。"""
@@ -557,6 +611,21 @@ def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strat
             _cancel_own_takeprofit_orders(adapter, {ts_code})
         broker_total, broker_can_use = _broker_position_quantities(adapter, ts_code)
         orders = adapter.query_orders()
+
+    if broker_total <= 0 or broker_can_use <= 0:
+        covering = _own_close_orders_covering(
+            ts_code, order_id, shares, orders, filled_only=broker_total <= 0,
+        )
+        if covering:
+            # 09:20挂的逾期平仓单要到09:25才撮合，没成交会一直排到14:56:20；其间09:23、09:30、14:55的
+            # 复查都会看到“可卖0股”。这是自己的单在排队（或刚成交还没回写），不是异常。
+            _queue_close_confirmation(_exit_position_row(
+                order_id, ts_code, name, shares, today_str, strategy_leg), covering)
+            log.warning("[ABC平仓] %s %s 本系统的平仓委托%s，覆盖全部%d股，不重复提交，等成交回写。",
+                        ts_code, name, "已成交、待回写" if broker_total <= 0 else "还在排队", shares)
+            if broker_total > 0 and now_beijing().time() >= SCHED_PREMARKET_SYNC:
+                _alert_exit_still_queued(order_id, ts_code, name, shares)
+            return False
 
     if broker_total <= 0:
         log.error("ABC平仓：%s 本地%d股但券商查询不到实际持仓，拒绝盲目回写，请核对。", ts_code, shares)
@@ -635,8 +704,10 @@ def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strat
         now_for_confirm.date(), handoff_time, tzinfo=BEIJING_TZ
     )
     seconds_to_handoff = (handoff_at - now_for_confirm).total_seconds()
+    opening_auction = datetime.time(9, 15) <= now_for_confirm.time() < datetime.time(9, 25)
     if (
-        now_for_confirm.time() >= SCHED_AFTERNOON_CLOSE
+        opening_auction
+        or now_for_confirm.time() >= SCHED_AFTERNOON_CLOSE
         or seconds_to_handoff <= confirmation_budget_sec
     ):
         # 不仅14:55主任务：任何在理论确认耗时内可能跨过配置交权点
@@ -644,28 +715,18 @@ def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strat
         # 拆单快速提交”。绝不在全局卖出锁内逐张等待，否则会饿死
         # 14:56:20撤单交接。成交回写交给看门狗逐轮即时确认，15:00:30
         # 双快照只保留作最终兜底。
-        current_position = next(
-            (
-                row for row in load_positions()
-                if str(row.get("order_id", "")) == str(order_id)
-            ),
-            None,
-        ) or {
-            "order_id": order_id,
-            "ts_code": ts_code,
-            "name": name,
-            "shares": owned_before,
-            "status": "open",
-            "planned_exit_date": today_str,
-            "strategy_leg": str(strategy_leg or "").upper(),
-        }
+        # 09:15-09:25挂的逾期平仓单也一样（2026-12-24）：要到09:25才撮合，原来在锁里等到09:25:30，
+        # 当天A/C、L、M的集合竞价买单全被挡住；改为09:26核对，之后每分钟确认一次。
         _queue_watchdog_pending(
-            current_position,
+            _exit_position_row(order_id, ts_code, name, owned_before, today_str, strategy_leg),
             [
                 (broker_order_id, expected_qty)
                 for broker_order_id, expected_qty, _ in submitted
             ],
         )
+        if opening_auction:
+            log.warning("[ABC平仓] %s %d股已进集合竞价；09:26核对成交并回写，不挡当天开仓。", ts_code, submitted_qty)
+            return False
         log.warning(
             "[ABC平仓] %s %d股已快速提交；成交确认移交收盘看门狗，"
             "卖出锁已释放以保证14:56:20交接和后续标的。",
@@ -676,6 +737,38 @@ def _abc_prepare_sell(ts_code, name, shares, order_id, config, broker_cfg, strat
     return _abc_confirm_sell_fills(
         ts_code, name, order_id, broker_cfg, submitted, price, owned_before, today_str, log,
     )
+
+
+_exit_queued_alerted: set[str] = set()
+
+
+def _alert_exit_still_queued(order_id: str, ts_code: str, name: str, shares: int) -> None:
+    """竞价撮合之后平仓单还没成交：每条持仓每天只推一次（2026-12-24）。09:26核对和之后的复查共用。"""
+    key = f"{today_beijing().strftime('%Y%m%d')}|{order_id}"
+    if key in _exit_queued_alerted:
+        return
+    _exit_queued_alerted.add(key)
+    _notify("sell_fail", "❌ 平仓未成交",
+            f"{ts_code} {name} 还剩{shares}股没卖掉，平仓委托还在排队（可能跌停或没有买盘）。"
+            "之后成交会自动记账并推送；一直没成交的，14:57系统按收盘竞价重报。请回终端查看。",
+            level="critical", call=True)
+
+
+def _exit_position_row(
+    order_id: str, ts_code: str, name: str, shares: int, today_str: str, strategy_leg: str,
+) -> dict[str, Any]:
+    """登记成交确认用的持仓记录：优先取本地持仓，没有时用调用方的信息补一条。"""
+    return next(
+        (row for row in load_positions() if str(row.get("order_id", "")) == str(order_id)), None,
+    ) or {
+        "order_id": order_id,
+        "ts_code": ts_code,
+        "name": name,
+        "shares": shares,
+        "status": "open",
+        "planned_exit_date": today_str,
+        "strategy_leg": str(strategy_leg or "").upper(),
+    }
 
 
 def _broker_position_quantities(adapter: Any, ts_code: str) -> tuple[int, int]:
@@ -1672,6 +1765,13 @@ def _queue_watchdog_pending(
             if tuple(existing_orders) == signature:
                 return
         _watchdog_pending.append((dict(position), normalized))
+
+
+def _queue_close_confirmation(position: dict[str, Any], order_ids: list[tuple[str, int]]) -> None:
+    """补登记还没人等结果的平仓单（例如提交后进程重启过），已登记的单号跳过。"""
+    with _watchdog_pending_lock:
+        known = {oid for _position, orders in _watchdog_pending for oid, _quantity in orders}
+        _queue_watchdog_pending(position, [item for item in order_ids if item[0] not in known])
 
 
 def _remove_watchdog_pending(

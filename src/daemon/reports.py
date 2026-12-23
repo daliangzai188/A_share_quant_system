@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from src.utils.config import load_json_config, mkdir_p
-from src.utils.time_utils import now_beijing, today_beijing
+from src.utils.time_utils import csv_dates, now_beijing, today_beijing
 from src.market_rules import market_segment as _code_segment
 from src.portfolio_ace_m import (
     AC_LEGS,
@@ -309,13 +309,15 @@ def _log_fill_score_brief(signal_date: str) -> None:
             fallback_source = daily["estimated_fill_probability"] if "estimated_fill_probability" in daily.columns else pd.Series(dtype=float)
             prob = pd.to_numeric(fallback_source, errors="coerce")
         avg_text = "NA" if prob.isna().all() else f"{prob.mean() * 100:.1f}%"
-        logger().info(
-            "成交概率：✅ %s 打分完成，rows=%d，平均成交概率=%s，allow_buy_reliable={%s}，score_reliable={%s}",
+        same_as_shadow = "matched_source" in daily.columns and daily["matched_source"].astype(str).str.endswith("_asof").any()
+        (logger().info if same_as_shadow else logger().warning)(
+            "成交概率：✅ %s 打分完成，rows=%d，平均成交概率=%s，allow_buy_reliable={%s}，score_reliable={%s}，样本=%s",
             signal_date,
             len(daily),
             avg_text,
             _value_counts_text(daily, "allow_buy_reliable"),
             _value_counts_text(daily, "is_fill_score_reliable"),
+            "和影子账相同" if same_as_shadow else "固定换手率表（影子账打分历史不全，⑬跑完后自动恢复）",
         )
     except Exception as exc:
         logger().warning("成交概率摘要失败：%s", exc)
@@ -680,10 +682,10 @@ def _load_daily_for_codes(ts_codes: list[str]) -> tuple[str, dict[str, dict]]:
     try:
         import pandas as pd
         part_dir = PROJECT_ROOT / "data" / "processed" / "daily_merged_by_date"
-        part_files = sorted(part_dir.glob("*.csv"))
-        if not part_files:
+        part_dates = csv_dates(part_dir)
+        if not part_dates:
             return "", {}
-        path = part_files[-1]
+        path = part_dir / f"{max(part_dates)}.csv"
         need = ["ts_code", "trade_date", "close", "pct_chg", "circ_mv"]
         avail = list(pd.read_csv(path, nrows=0).columns)
         use_cols = [c for c in need if c in avail]

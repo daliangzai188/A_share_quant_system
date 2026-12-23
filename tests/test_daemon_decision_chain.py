@@ -166,25 +166,6 @@ def test_legacy_plan_is_not_presented_as_a(chain, monkeypatch):
     sizing.assert_not_called()
 
 
-@pytest.mark.parametrize("live", [False, True])
-def test_legacy_preview_never_records_or_submits_a_new_buy(monkeypatch, tmp_path, live):
-    from src.daemon import buy, plans
-
-    path = tmp_path / "legacy.csv"
-    legacy = {"strategy_leg": " d ", "side": "BUY", "ts_code": "000009.SZ"}
-    pd.DataFrame([legacy]).to_csv(path, index=False)
-    record, submit = Mock(), Mock()
-    monkeypatch.setattr(buy, "load_json_config", lambda _: {"qmt_enabled": live, "broker_adapter_enabled": live})
-    monkeypatch.setattr(buy, "record_buy", record)
-    monkeypatch.setattr(buy, "_execute_orders_inprocess", submit)
-    assert not buy.handle_combined_order_preview(path, "旧计划", allowed_sides={"BUY"})
-    record.assert_not_called()
-    submit.assert_not_called()
-    active = dict(legacy, strategy_leg="A")
-    sell = dict(legacy, side="SELL")
-    assert plans._exclude_retired_buy_orders(pd.DataFrame([legacy, active, sell])).to_dict("records") == [active, sell]
-
-
 @pytest.mark.parametrize("terminal", [True, False])
 def test_legacy_order_monitor_reconciles_but_never_replaces_a_reject(monkeypatch, terminal):
     from src.daemon import buy

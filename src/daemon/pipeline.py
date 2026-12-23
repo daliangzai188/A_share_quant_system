@@ -594,6 +594,8 @@ def job_post_market(end_date: str | None = None, *, offline: bool = False) -> bo
             "--input-path", live_limit_up_path,
             "--output-path", live_fill_scored_path,
             "--market-sentiment-path", live_market_sentiment_path,
+            # 和⑬影子账、回测用同一份涨停样本打分（2026-12-24）；历史不全时脚本自动退回固定换手率表
+            "--asof-history-dir", "qn_state/equity_stop_ace_m_l_ac",
         ],
         "build_live_enhanced_features.py": [
             "--trade-date", target_str,

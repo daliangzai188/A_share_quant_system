@@ -3,7 +3,7 @@
   "status": "PASS",
   "scenario": "acde_plan_jia_stop_gate_20260919",
   "release_id": "ACDE_PLAN_JIA_STOP_GATE_20260919",
-  "generated_at": "2026-12-23T15:22:05.344262+00:00",
+  "generated_at": "2026-12-23T21:17:54.517045+00:00",
   "certification_scope": "FORMAL_RULE_STOP_GATE_AND_BACKTEST_ALIGNMENT",
   "covers": "方案甲v1历史回放逐笔对齐（停手日不开新仓）和两次独立构建。另验现行ACE三笔确认逐日判定及A/L双计划目标比例",
   "current_ace_gate": {
@@ -216,7 +216,7 @@
     "src/utils/logger.py",
     "src/utils/time_utils.py"
   ],
-  "code_sha256": "a1a1279339b29ae772ac84ef5de79f015d4366a7f8363e644f0acb85d1343ead",
+  "code_sha256": "feb2fef6715e37c6743b05a914c59e08f7dd742645f33806d084b69c64c6bf7a",
   "input_files": [
     "data/research/monthly_acde/20260831/strict_feature_pool.csv",
     "data/research/monthly_acde/20260831/market_sentiment.csv",

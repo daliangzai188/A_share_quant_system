@@ -16,8 +16,6 @@ from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.market_rules import price_limit_pct
 from src.portfolio_ace_m import (
-    ACE_FULL_HARD_CAP_PCT,
-    ACE_FULL_TARGET_PCT,
     A_TURNOVER_LIMIT_PCT,
     C_RISK_LIMIT_PCT,
     CL_LEGS,
@@ -45,8 +43,6 @@ from src.daemon.common import (
     logger,
     prev_n_trade_days,
     run_script,
-    to_float,
-    to_int,
 )
 from src.daemon.state import (
     _EXIT_ONLY_LEGS,
@@ -762,52 +758,6 @@ def load_combined_decisions():
         return None
 
 
-def _execute_orders_drop_t2_close_sells(tag, allow_t2_close_sell_now, planned_orders, pd, log):
-    """去掉T2收盘卖计划（只允许14:55平仓流程执行）（从 _execute_orders_inprocess 拆出，语句原样）。"""
-    if not allow_t2_close_sell_now and {"side", "planned_action"}.issubset(planned_orders.columns):
-        side_text = planned_orders["side"].astype(str).str.upper()
-        action_text = planned_orders["planned_action"].astype(str).str.upper()
-        risk_text = (
-            planned_orders["risk_flags"].astype(str).str.upper()
-            if "risk_flags" in planned_orders.columns
-            else pd.Series("", index=planned_orders.index)
-        )
-        t2_close_sell = (
-            side_text.eq("SELL")
-            & (
-                action_text.eq("PLAN_SELL_T2_CLOSE")
-                | action_text.eq("PLAN_SELL_D_T2_CLOSE")  # 旧版卖单也须经过收盘平仓门禁
-                | action_text.eq("PLAN_SELL_L_T2_CLOSE")
-                | risk_text.str.contains("E_SELL_T2_CLOSE", na=False)  # 旧版E卖单（E 2026-12-18删除）同样只走收盘平仓
-                | risk_text.str.contains("L_SELL_T2_CLOSE", na=False)
-            )
-        )
-        if t2_close_sell.any():
-            skipped = planned_orders[t2_close_sell]
-            for _, row in skipped.iterrows():
-                log.warning(
-                    "⏸️ [%s] 跳过T2收盘卖计划：%s %s planned_action=%s。该类订单只允许14:55平仓流程执行。",
-                    tag,
-                    row.get("ts_code", ""),
-                    row.get("name", ""),
-                    row.get("planned_action", ""),
-                )
-            planned_orders = planned_orders[~t2_close_sell].copy()
-    return planned_orders
-
-
-def _exclude_retired_buy_orders(orders):
-    """旧计划仅保留卖出行，实盘和模拟预览都不能再开退役策略的仓。"""
-    if "strategy_leg" not in orders.columns or "side" not in orders.columns:
-        return orders
-    retired = orders["strategy_leg"].astype(str).str.strip().str.upper().isin(_EXIT_ONLY_LEGS)
-    blocked = retired & orders["side"].astype(str).str.strip().str.upper().eq("BUY")
-    if not blocked.any():
-        return orders
-    logger().warning("已拦截旧计划中 %d 条退役策略买单。", int(blocked.sum()))
-    return orders[~blocked].copy()
-
-
 def _combined_action_rows(decisions, action: str):
     """旧版组合缓存不得触发退役策略开仓或重启后的延迟补买。"""
     matches = decisions["action"].astype(str).eq(action)
@@ -1048,57 +998,3 @@ def _latest_planned_orders_signal_date() -> str:
         return max(dates) if dates else ""
     except Exception:
         return ""
-
-
-def explain_reject_reasons(row: Any) -> str:
-    raw = str(row.get("reject_reasons", "") or "")
-    if not raw:
-        return "未知原因，请查看 qmt_live_order_preview.csv"
-    side = str(row.get("side", "")).upper()
-    ts_code = str(row.get("ts_code", ""))
-    quantity = to_int(row.get("quantity", 0))
-    estimated_amount = to_float(row.get("estimated_live_amount", 0.0))
-    available_cash = to_float(row.get("available_cash", 0.0))
-    total_asset = to_float(row.get("total_asset", 0.0))
-    current_market_value = to_float(row.get("current_market_value", 0.0))
-    last_price = to_float(row.get("last_price", 0.0))
-    max_cfg = load_json_config(PROJECT_ROOT / "config" / "config.json").get("live_trade", {})
-    max_position_pct = float(max_cfg.get("max_position_pct", ACE_FULL_HARD_CAP_PCT))
-    max_total_position_pct = float(max_cfg.get("max_total_position_pct", ACE_FULL_TARGET_PCT))
-    effective_total_position_pct = to_float(
-        row.get("effective_total_position_pct", max_total_position_pct),
-        max_total_position_pct,
-    )
-    max_single_order_amount = float(max_cfg.get("max_single_order_amount", 100000))
-
-    parts = []
-    for code in [item for item in raw.split("|") if item]:
-        if code == "OUTSIDE_TRADING_TIME":
-            if side == "BUY":
-                parts.append(f"不在允许交易时间内；BUY 允许 09:15-14:56，09:15前或14:56后会被拒")
-            else:
-                parts.append(f"不在允许交易时间内；SELL 允许 09:15-11:30、13:00-15:00")
-        elif code == "EXCEED_POSITION_PCT":
-            cap = total_asset * max_position_pct
-            parts.append(f"超过单票仓位上限：订单约{estimated_amount:.0f}元，上限={total_asset:.0f}×{max_position_pct:.1%}={cap:.0f}元")
-        elif code == "EXCEED_TOTAL_POSITION_PCT":
-            cap = total_asset * effective_total_position_pct - current_market_value
-            parts.append(
-                f"超过总仓位上限：订单约{estimated_amount:.0f}元，"
-                f"当前口径上限{effective_total_position_pct:.1%}，剩余额度约{cap:.0f}元"
-            )
-        elif code == "INSUFFICIENT_CASH":
-            parts.append(f"可用资金不足：订单约{estimated_amount:.0f}元，可用资金{available_cash:.0f}元")
-        elif code == "EXCEED_SINGLE_ORDER_AMOUNT":
-            parts.append(f"超过单笔金额上限：订单约{estimated_amount:.0f}元，要求小于{max_single_order_amount:.0f}元")
-        elif code == "LIMIT_UP_BUY_REJECTED":
-            parts.append(f"买入价接近涨停，按配置拒绝涨停买入；最新价{last_price:.2f}元")
-        elif code == "LIMIT_DOWN_SELL_REJECTED":
-            parts.append(f"卖出价接近跌停，按配置拒绝跌停卖出；最新价{last_price:.2f}元")
-        elif code == "SELL_VOLUME_NOT_AVAILABLE":
-            parts.append(f"可卖数量不足：计划卖{quantity}股，请核对QMT持仓可用数量")
-        elif code == "EMPTY_OR_ZERO_QUANTITY":
-            parts.append(f"委托数量为0：{ts_code} 经资金/风控缩单后不足一手")
-        else:
-            parts.append(code)
-    return "；".join(parts)

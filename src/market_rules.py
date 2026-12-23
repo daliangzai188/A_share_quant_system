@@ -41,21 +41,22 @@ def market_segment(ts_code: object) -> str:
 
 
 def normalize_ts_code(value: object) -> str:
-    """6位代码补交易所后缀：6、9开头→.SH，0、2、3开头→.SZ，4、8开头→.BJ；已带后缀的原样（大写）返回。
+    """6位代码补交易所后缀：920、4、8开头→.BJ，6、其余9开头→.SH，0、2、3开头→.SZ；已带后缀的原样（大写）返回。
 
     QMT有时返回 002687，有时返回 002687.SZ。2026-11-15 起守护进程、成交跟踪、执行数据质量、
     交易恢复都调用这里（原来四处各写一份，逻辑相同，原样搬来）。
+    2026-12-24 起认得北交所 920 新代码（以前补成 .SH；沪市B股 900 开头不变）。
     """
 
     text = str(value or "").strip().upper()
     if not text or "." in text:
         return text
+    if text.startswith(("920", "4", "8")):
+        return f"{text}.BJ"
     if text.startswith(("6", "9")):
         return f"{text}.SH"
     if text.startswith(("0", "2", "3")):
         return f"{text}.SZ"
-    if text.startswith(("4", "8")):
-        return f"{text}.BJ"
     return text
 
 
