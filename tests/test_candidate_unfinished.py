@@ -1,9 +1,11 @@
 """盘前公告没核完：一直重试到 09:12，并提醒今天可能不开仓。网络、时钟和推送都用替身。"""
 import datetime as dt
+import json
+import os
 
 import pytest
 
-from qmt_native_phase0 import qn_candidate_review as review
+from qmt_native_phase0 import qn_candidate_clearance as clearance, qn_candidate_review as review
 from src.candidate_risk import PENDING, check
 
 S, B, NEXT = "20261222", "20261223", "20261224"
@@ -157,3 +159,32 @@ def test_tick_alerts_after_deadline_without_fetching(tmp_path, monkeypatch):
     assert ran == [] and "今天不开仓" in sent[0][0] and logs == []
     review.tick(tmp_path, tmp_path, {}, DAYS, logs.append, lambda: now, Direct)
     assert len(sent) == 1
+
+
+def test_new_registration_takes_effect_without_restart(tmp_path, monkeypatch):
+    """长时间运行的转发程序要能读到新登记；写坏的文件不能清空、也不能放行。"""
+    rows = json.loads(clearance.REGISTER.read_text(encoding="utf-8"))
+    target = tmp_path / "register.json"
+    monkeypatch.setattr(clearance, "REGISTER", target)
+    monkeypatch.setattr(clearance, "_LOADED", {})
+    simple = [row for row in rows if not row.get("requires_correction")]
+
+    def write(text, stamp):
+        target.write_text(text, encoding="utf-8")
+        os.utime(target, (stamp, stamp))
+
+    write(json.dumps(simple[:1], ensure_ascii=False), 1000)
+    first = dict(clearance.verified())
+    write(json.dumps(simple[:2], ensure_ascii=False), 2000)
+    second = clearance.verified()
+    assert len(second) > len(first) and set(first) < set(second)
+    write("[{坏", 3000)
+    assert clearance.verified() is second
+    write(json.dumps([dict(simple[0], note="")], ensure_ascii=False), 4000)
+    assert clearance.verified() is second
+    write(json.dumps(simple[:1], ensure_ascii=False), 5000)
+    assert set(clearance.verified()) == set(first)
+    monkeypatch.setattr(clearance, "_LOADED", {})
+    write("[{坏", 6000)
+    with pytest.raises(ValueError):
+        clearance.verified()

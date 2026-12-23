@@ -2,12 +2,11 @@
 from __future__ import annotations
 
 import calendar
-from functools import lru_cache
 import json
 from pathlib import Path
 import re
 
-from qmt_native_phase0.qn_c_risk_evidence import AUDIT_OK, BJ, HISTORY_START, _date, _need
+from qmt_native_phase0.qn_c_risk_evidence import AUDIT_OK, BJ, HISTORY_START, EvidenceError, _date, _need
 from qmt_native_phase0.qn_candidate_rules import AUDIT, CASE, DISTRESS, EXIT, FALSE, NON_ISSUER, ST, clean
 from qmt_native_phase0.qn_disclosures import available
 
@@ -31,10 +30,25 @@ def _key(code, row):
     return code, row["art"], row["date"], row["title"]
 
 
-@lru_cache(maxsize=1)
+REGISTER = Path(__file__).with_name("candidate_verified_disclosures.json")
+_LOADED = {}
+
+
 def verified():
+    """登记文件更新后下一轮核验就生效，不用重启转发程序。新文件不完整（同步到一半、写错）时沿用上一份有效登记。"""
+    stat = REGISTER.stat()
+    key = str(REGISTER), stat.st_mtime_ns, stat.st_size
+    if _LOADED.get("key") != key:
+        try:
+            _LOADED.update(index=_load_register(REGISTER), key=key)
+        except (EvidenceError, ValueError, KeyError, TypeError, OSError):
+            if "index" not in _LOADED:
+                raise
+    return _LOADED["index"]
+
+
+def _load_register(path):
     """登记的是原件间的指向关系。没有交易日、候选名单、收益或以证券代码为键的开仓特例。"""
-    path = Path(__file__).with_name("candidate_verified_disclosures.json")
     index = {}
     for record in json.loads(path.read_text(encoding="utf-8")):
         code, kind = record["code"], record["kind"]

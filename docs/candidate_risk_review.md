@@ -18,7 +18,7 @@ M 递补票、ACE 已有计划时的 M 都不提醒。每种提醒一天一次�
 `cleared_hints`、`alert_cleared`、`tick`，测试为 `tests/test_candidate_unfinished.py`。
 
 登记解除依据：在 `candidate_verified_disclosures.json` 加一条，写原公告和解除公告的编号、日期、标题、正文摘要和判断依据，只登记核对过原件的事实，
-经测试和用户说“提交”后发布。
+经测试和用户说“提交”后发布。发布后转发程序下一轮核验自动读到，不用重启；文件不完整时沿用上一份有效登记，不会误放行。
 
 ## 逐笔对账（2026-12-23）
 
