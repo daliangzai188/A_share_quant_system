@@ -214,5 +214,31 @@ class InstallerFirstCheckTest(unittest.TestCase):
         self.assertNotIn('"heartbeat_stale_sec"', source)
 
 
+class DiskSpaceTests(unittest.TestCase):
+    """硬盘剩余空间提醒：不足每天一次，快写满每2小时一次，恢复说一次。"""
+
+    def check(self, free_gb, state, now, sent=True):
+        usage = type("Usage", (), {"free": free_gb * 1024 ** 3})()
+        with patch.object(watchdog.shutil, "disk_usage", return_value=usage), \
+                patch.object(watchdog, "_notify", return_value=sent) as notify:
+            watchdog._check_disk({"vmx": "/x/a.vmx"}, state, now)
+        return [call.args[1] for call in notify.call_args_list]
+
+    def test_levels_and_repeat_gaps(self):
+        state = {}
+        self.assertEqual(self.check(60, state, 0), [])
+        self.assertEqual(len(self.check(20, state, 1e6)), 1)
+        self.assertEqual(self.check(20, state, 1e6 + 3600), [])
+        self.assertIn("快写满", self.check(7.5, state, 1e6 + 3900)[0])     # 变严重马上再报
+        self.assertEqual(self.check(7.5, state, 1e6 + 7000), [])
+        self.assertEqual(len(self.check(7.5, state, 1e6 + 3900 + 7200)), 1)
+        self.assertIn("已恢复", self.check(40, state, 1e6 + 20000)[0])
+        self.assertEqual(self.check(40, state, 1e6 + 20300), [])
+
+    def test_failed_push_is_retried(self):
+        state = {}
+        self.assertEqual(len(self.check(7, state, 1e6, sent=False)), 1)
+        self.assertEqual(len(self.check(7, state, 1e6 + 300)), 1)
+
 if __name__ == "__main__":
     unittest.main()

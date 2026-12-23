@@ -904,11 +904,9 @@
     ]
   },
   "risk": {
+    "note": "费率、滑点和成交概率参数。真正生效的仓位上限在 src/portfolio_ace_m.py（单只最高82.5%、账户合计最高99.5%）。系统没有单日亏损或回撤自动停止交易的限制，只提醒：账户回撤见 drawdown_alert，策略变差见 strategy_warnings（2026-12-23 删掉从来没生效过的单票10%、单日亏损3%、回撤15%三项）。",
     "initial_cash": 1000000,
-    "max_position_pct_per_stock": 0.1,
     "max_total_position_pct": 0.8,
-    "max_daily_loss_pct": 0.03,
-    "max_drawdown_pct": 0.15,
     "commission_rate": 0.0003,
     "stamp_tax_rate": 0.0005,
     "stamp_tax_schedule": [

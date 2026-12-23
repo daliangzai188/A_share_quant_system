@@ -607,11 +607,9 @@
     "slippage_tiers": "list"
   },
   "risk": {
+    "note": "string",
     "initial_cash": "number",
-    "max_position_pct_per_stock": "number",
     "max_total_position_pct": "number",
-    "max_daily_loss_pct": "number",
-    "max_drawdown_pct": "number",
     "commission_rate": "number",
     "stamp_tax_rate": "number",
     "stamp_tax_schedule": "list",

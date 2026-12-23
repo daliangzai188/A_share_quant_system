@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import time
 import urllib.parse
@@ -37,6 +38,11 @@ HEARTBEAT_STALE_SEC = 1800
 SYNC_RESTART_AFTER_CHECKS = 2
 SYNC_ALERT_AFTER_CHECKS = 3
 SYNC_RESTART_GAP_SEC = 900
+# 2026-12-23：硬盘写到只剩 7.5GB 没有任何提醒。虚拟机在这块盘上，写满会被挂起，交易就停了。
+DISK_WARN_GB = 25.0
+DISK_CRITICAL_GB = 12.0
+DISK_ALERT_GAP_SEC = 86400
+DISK_CRITICAL_GAP_SEC = 7200
 
 
 def _load_json(path: Path) -> dict:
@@ -224,6 +230,32 @@ def _check_runtime(config: dict, state: dict, now: datetime, now_ts: float, aler
     return 1
 
 
+def _check_disk(config: dict, state: dict, now_ts: float) -> None:
+    """虚拟机所在硬盘的剩余空间；不足时提醒，恢复后说一次。只提醒，不删任何文件。"""
+    try:
+        free = shutil.disk_usage(Path(str(config.get("vmx", "") or Path.home())).expanduser().anchor or "/").free / 1024 ** 3
+        # 根目录是只读系统卷，和用户数据同一个 APFS 容器，剩余空间相同
+    except OSError:
+        return
+    state["disk_free_gb"] = round(free, 1)
+    level = "critical" if free < DISK_CRITICAL_GB else "warn" if free < DISK_WARN_GB else ""
+    before = state.get("disk_level", "")
+    if not level:
+        if before and _notify(config, "✅ Mac硬盘空间已恢复", f"现在剩余{free:.0f}GB。", critical=False):
+            state.pop("disk_level", None)
+            state.pop("last_disk_alert", None)
+        return
+    gap = DISK_CRITICAL_GAP_SEC if level == "critical" else DISK_ALERT_GAP_SEC
+    worse = level == "critical" and before != "critical"
+    if not worse and now_ts - float(state.get("last_disk_alert", 0.0) or 0.0) < gap:
+        return
+    title = "🛑 Mac硬盘快写满了" if level == "critical" else "⚠️ Mac硬盘空间不足"
+    if _notify(config, title, f"只剩{free:.1f}GB。交易虚拟机在这块盘上，写满会被挂起、交易停止。请让Claude清理。",
+               critical=level == "critical"):
+        state["disk_level"] = level
+        state["last_disk_alert"] = now_ts
+
+
 def main() -> int:
     config = _load_json(CONFIG_PATH)
     if not config:
@@ -231,6 +263,8 @@ def main() -> int:
     state = _load_json(STATE_PATH)
     now = datetime.now(BEIJING)
     now_ts = time.time()
+    _check_disk(config, state, now_ts)
+    _save_state(state)   # 后面有的分支不保存状态，先记下硬盘提醒时间，避免每5分钟重复推送
     vmrun = str(config.get("vmrun", "") or "")
     vmx = str(Path(str(config.get("vmx", "") or "")).expanduser().resolve())
     alert_gap = max(int(config.get("alert_gap_sec", 3600) or 3600), 300)

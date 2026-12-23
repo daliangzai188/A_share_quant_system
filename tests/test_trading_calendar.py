@@ -68,6 +68,29 @@ class TradingCalendarTests(unittest.TestCase):
         self.assertEqual(len(source.calls), 3, "工作日占位日历要重新尝试拉正式日历")
         self.assertEqual(cal.fetch_and_save("20261113", "20261116", overwrite=False)["exchange"].iloc[0], "SSE")
 
+    def test_short_fetch_never_drops_existing_history(self):
+        """2026-12-23：跨年后只取几天，不能把历史日历整份冲掉；中间也不能留空档。"""
+        days = [("20261229", 1), ("20261230", 1), ("20261231", 1), ("20270101", 0), ("20270102", 0), ("20270103", 0),
+                ("20270104", 1), ("20270105", 1)]
+        source = FakeSource(official(days))
+        cal = self.calendar(source)
+        cal.fetch_and_save("20261229", "20261231")
+        self.assertEqual(cal.get_open_dates("20270104", "20270105"), ["20270104", "20270105"])
+        self.assertEqual(source.calls[-1], ("20261231", "20270105"))
+        saved = pd.read_csv(self.csv, dtype={"cal_date": str})
+        self.assertEqual(sorted(saved["cal_date"]), [d for d, _ in days])
+        self.assertTrue(saved["cal_date"].is_unique)
+        cal.fetch_and_save("20270104", "20270104", overwrite=True)
+        self.assertEqual(len(pd.read_csv(self.csv)), len(days))
+        self.assertFalse(self.csv.with_suffix(".tmp").exists())
+
+    def test_weekday_fallback_never_replaces_official_days(self):
+        self.calendar(FakeSource(official([("20260930", 1), ("20261001", 0)]))).fetch_and_save("20260930", "20261001")
+        cal = self.calendar(FakeSource(error=RuntimeError("抱歉，您没有接口(trade_cal)访问权限")))
+        frame = cal.fetch_and_save("20260930", "20261002")
+        self.assertEqual(int(frame.loc[frame["cal_date"].eq("20261001"), "is_open"].iloc[0]), 0)
+        self.assertIn("20261002", set(frame["cal_date"]))
+
     def test_permission_error_falls_back_to_weekdays(self):
         cal = self.calendar(FakeSource(error=RuntimeError("抱歉，您没有接口(trade_cal)访问权限")))
         frame = cal.fetch_and_save("20261113", "20261116")

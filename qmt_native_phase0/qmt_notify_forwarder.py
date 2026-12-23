@@ -172,11 +172,70 @@ def write_calendar_registry(value: str) -> None:
         winreg.SetValueEx(key, CAL_VALUE + 'At', 0, winreg.REG_SZ, dt.datetime.now(BJ).strftime('%Y-%m-%d %H:%M:%S'))
 
 
-def refresh_calendar(state: dict, now: float, fetch=fetch_calendar, write=write_calendar_registry) -> bool:
-    """Every 6 hours (an hour after a failure) write the SSE trade calendar for QMT."""
+CALENDAR_FILE = ROOT / 'data' / 'raw' / 'trade_calendar.csv'
+CALENDAR_ALERT_DAYS = 8
+
+
+def extend_calendar_file(rows: list, today: str, path: Path = CALENDAR_FILE) -> int:
+    """把今天之后的日历补进 data/raw/trade_calendar.csv，已有的历史一行不动；返回改动的行数。
+
+    2026-12-23：QMT 用注册表日历，早就到明年；本程序、公告核验、L 计划和盘后检查用这份文件，原来只到 12-31，
+    跨年后找不到下一个交易日，公告核验不启动，按规则四个策略都不开仓。交易所调整休市安排时也会跟着更正。"""
+    text = path.read_text(encoding='utf-8-sig').splitlines()
+    head = text[0].split(',')
+    if head != ['exchange', 'cal_date', 'is_open', 'pretrade_date']:
+        raise ValueError('trade calendar columns changed: %s' % head)
+    old = {line.split(',')[1]: line for line in text[1:] if line.strip()}
+    if not old or today not in old:
+        raise ValueError('trade calendar file does not contain today')
+    fresh = {day: is_open for day, is_open in rows}
+    merged, changed = dict(old), 0
+    last = max((d for d, line in old.items() if d <= today and line.split(',')[2] in ('1', '1.0')), default='')
+    for day in sorted(d for d in fresh if d > today):
+        line = 'SSE,%s,%d,%s' % (day, 1 if fresh[day] else 0, last)
+        if merged.get(day) != line:
+            merged[day], changed = line, changed + 1
+        if fresh[day]:
+            last = day
+    if changed:
+        temporary = path.with_suffix('.tmp')
+        temporary.write_text('\n'.join([text[0]] + [merged[d] for d in sorted(merged, reverse=True)]) + '\n', encoding='utf-8-sig')
+        os.replace(temporary, path)
+    return changed
+
+
+def alert_calendar_end(state: dict, today: str, push=None, path: Path = CALENDAR_FILE) -> None:
+    """文件里剩下的交易日不多、又没自动延长成功，每天提醒一次；到期后所有策略都会停止开仓。"""
+    left = [d for d in open_dates() if d > today] if path == CALENDAR_FILE else [
+        line.split(',')[1] for line in path.read_text(encoding='utf-8-sig').splitlines()[1:]
+        if line.split(',')[1] > today and line.split(',')[2] in ('1', '1.0')]
+    if len(left) >= CALENDAR_ALERT_DAYS or state.get('calendar_alert') == today:
+        return
+    if (push or l_push)('⚠️ 交易日历快到期', '虚拟机外部程序的交易日历只剩%d个交易日（到%s），自动延长没有成功。到期后公告核验不会启动，'
+                        '所有策略都不开仓。请让 Claude 处理。' % (len(left), max(left) if left else today), True):
+        state['calendar_alert'] = today
+
+
+def refresh_calendar(state: dict, now: float, fetch=fetch_calendar, write=write_calendar_registry,
+                     extend=None, alert=None) -> bool:
+    """Every 6 hours (an hour after a failure) write the SSE trade calendar for QMT.
+
+    extend、alert 只由正式主循环传入：测试和回归调用本函数时不碰真实日历文件，也不推送。"""
     if now < state.get('calendar_next', 0):
         return False
     state['calendar_next'] = now + CAL_RETRY_SECONDS
+    today = dt.datetime.fromtimestamp(now, BJ).strftime('%Y%m%d')
+    try:
+        return _refresh_calendar(state, now, today, fetch, write, extend)
+    finally:
+        try:
+            if alert:
+                alert(state, today)
+        except (OSError, ValueError, IndexError) as exc:
+            log('trade calendar end check failed: %s: %s' % (type(exc).__name__, str(exc)[:200]))
+
+
+def _refresh_calendar(state: dict, now: float, today: str, fetch, write, extend) -> bool:
     token = env_value('TUSHARE_TOKEN') or os.environ.get('TUSHARE_TOKEN', '')
     if not token:
         log('trade calendar: TUSHARE_TOKEN missing in %s; QMT calendar not refreshed' % (ROOT / '.env'))
@@ -190,6 +249,13 @@ def refresh_calendar(state: dict, now: float, fetch=fetch_calendar, write=write_
         return False
     state['calendar_next'] = now + CAL_REFRESH_SECONDS
     last_open = max(d for d, o in rows if o)
+    try:
+        changed = extend(rows, today) if extend else 0
+        if changed:
+            log('trade calendar file extended: %d future days updated, open days through %s' % (changed, last_open))
+    except Exception as exc:
+        state['calendar_next'] = now + CAL_RETRY_SECONDS
+        log('trade calendar file not extended (retry in 1 h): %s: %s' % (type(exc).__name__, str(exc)[:200]))
     log('trade calendar written for QMT: %d days from %s, open days through %s' % (len(rows), min(d for d, _ in rows), last_open))
     return True
 
@@ -1225,7 +1291,7 @@ def main() -> None:
             state['sync_checked'] = time.time()
             watch_sync(state, base, time.time())
         if watch:
-            refresh_calendar(state, time.time())
+            refresh_calendar(state, time.time(), extend=extend_calendar_file, alert=alert_calendar_end)
             watch_client_stops(args.client_logs, args.strategy, state, base,
                                start_at_end='client_offsets' not in state and not args.from_start)
         first = False
