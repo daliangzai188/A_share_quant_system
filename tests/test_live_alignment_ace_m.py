@@ -386,6 +386,9 @@ class MReferenceTests(unittest.TestCase):
         first = MReference(self.raw)(self.buy)["candidates"][0]
         self.assertEqual((first["ts_code"], first["buy_open"], first["buy_limit_up"]), ("300100.SZ", None, None))
 
+    def test_buy_days_lists_open_days_in_range(self) -> None:
+        self.assertEqual(MReference(self.raw).buy_days(self.signal, self.buy), [self.signal, self.buy])
+
     def test_missing_data_is_an_error_not_an_exception(self) -> None:
         reference = MReference(self.raw)
         self.assertIn("不是交易日", reference("20250101")["error"])

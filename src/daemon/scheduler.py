@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from src.broker_execution_service import run_order_job
-from src.portfolio_ace_m import L_LEG, M_LEG
+from src.portfolio_ace_m import FRAMEWORK_ACE_M_L, L_LEG, M_LEG
 from src.utils.logger import setup_logger
 from src.config_check import block_new_entries, clear_new_entry_block, entry_block_text, production_config_status
 from src.utils.config import load_json_config, mkdir_p
@@ -60,7 +60,9 @@ from src.daemon.plans import (
     _has_due_close_plan_now,
     _has_premarket_close_plan,
     _has_signal_for_date,
+    framework_from_config,
     has_open_local_position,
+    read_cached_combined_decisions,
 )
 from src.daemon.qmt import (
     _print_account_status,
@@ -82,6 +84,7 @@ from src.daemon.close import (
 )
 from src.daemon.takeprofit import _intraday_takeprofit_monitor
 from src.daemon.reports import (
+    OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
     _decision_chain_broadcast_loop,
     _late_exclusion_notice,
     _notify_missed_open_window_if_needed,
@@ -107,6 +110,8 @@ from src.daemon.jobs import (
     job_premarket_position_sync,
     job_preopen_plan,
     job_premarket_sell,
+    notify_ml_not_started,
+    startup_catchup_ml,
     startup_catchup_opening_buy,
 )
 from src.daemon import qmt as _daemon_qmt  # 账户心跳改写的变量要读它所在模块的最新值
@@ -745,7 +750,11 @@ def run_job(scheduled_time: datetime.time, *, premarket: _PremarketTradeJobs | N
         else:
             logger().info("非交易日，跳过开盘买入任务")
     elif scheduled_time == SCHED_OPEN_PLAN_FILL_CHECK:   # 09:35 开仓计划成交核查
-        job_open_plan_fill_check() if trade_day else logger().info("非交易日，跳过开仓核查")
+        if trade_day:
+            job_open_plan_fill_check()
+            notify_ml_not_started("09:35核查")
+        else:
+            logger().info("非交易日，跳过开仓核查")
     elif scheduled_time == SCHED_CANCEL_BUY_ORDERS:   # 14:40 独立撤未成交买单
         job_cancel_unfilled_buy_orders() if trade_day else logger().info("非交易日，跳过撤买单")
     elif scheduled_time == SCHED_AFTERNOON_CLOSE:   # 14:55 收盘平仓
@@ -824,13 +833,41 @@ def wait_for_config_gate() -> None:
         log.info("✅ 生产配置检查已通过（第%d次检查）。", round_no)
 
 
-def _run_schedule_loop(log):
+def _startup_catchup(premarket: _PremarketTradeJobs, now: datetime.datetime, log) -> None:
+    """启动补检开仓：A/C、L、M 各看自己有没有持仓和记录（2026-12-23起）。
+
+    以前任何一族有持仓（例如L隔夜仓），A/C的补检就整个跳过；L、M在09:26后重启又没有记录时，当天静默不开。
+    now 是补检开始的时刻，主循环从同一刻往后排日程：之前的节点由这里补，之后的照常执行，中间不漏。
+    """
+    if not is_trade_day(now.date()):
+        return
+    clock = now.time()
+    if datetime.time(9, 20) <= clock < datetime.time(9, 25):
+        log.warning("启动补检：当前位于09:20-09:25，立即补做09:20任务（平仓检查，ACE→L→M竞价预挂）。")
+        premarket.start_auction()
+        return
+    if datetime.time(9, 25) <= clock < OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF:
+        if read_cached_combined_decisions() is None:
+            # L、M 定仓要先知道 ACE 今天有没有计划（M 只在 ACE 空闲时开），没有计划文件会当成 ACE 空闲
+            log.warning("启动补检：今天的组合计划还没生成，先补生成再处理L、M。")
+            job_preopen_plan()
+        if clock >= datetime.time(9, 26):
+            startup_catchup_ml()
+    family = "ACE" if framework_from_config() == FRAMEWORK_ACE_M_L else None
+    if has_open_local_position(family):
+        log.info("启动补检：%s已有持仓，跳过A/C开盘补检。", family or "账户")
+    else:
+        startup_catchup_opening_buy()
+    if OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF <= clock < datetime.time(14, 40):
+        notify_ml_not_started("程序启动")
+
+
+def _run_schedule_loop(log, premarket: _PremarketTradeJobs, started_at: datetime.datetime):
     """主循环：按SCHEDULE依次等待并执行定时任务，写心跳（从 main 拆出，语句原样）。"""
     # ── 主循环 ────────────────────────────────────────────────────────────────
-    # 首项按当前墙钟选择；此后严格沿SCHEDULE推进。这样临近任务不会被30秒
-    # 护栏跳过，前一任务稍慢也不会吞掉09:23/09:26/09:30等紧邻节点。
-    scheduled_dt, scheduled_time = next_event(now_beijing())
-    premarket = _PremarketTradeJobs()
+    # 首项从启动补检开始的时刻往后选；此后严格沿SCHEDULE推进。这样临近任务不会被30秒
+    # 护栏跳过，启动补检或前一任务稍慢也不会吞掉09:20/09:23/09:26/09:30等紧邻节点。
+    scheduled_dt, scheduled_time = next_event(started_at)
     while True:
         write_heartbeat("running")
         now = now_beijing()
@@ -969,7 +1006,7 @@ def _start_trading_threads(resume_pov_worker, startup_has_position, log):
         name="quote-watch",
     ).start()
     if startup_has_position:
-        log.info("启动检查：检测到已有持仓，仍会检查/补跑收盘数据与候选信号；仅跳过开盘补检。")
+        log.info("启动检查：检测到已有持仓，照常检查/补跑收盘数据与候选信号；开盘补检按资金族各自判断。")
         threading.Thread(
             target=_print_account_status,
             args=(log,),
@@ -1105,13 +1142,12 @@ def main() -> None:
         log.info("缓存命中：已有 %s 收盘数据缓存且 processed 数据齐全，直接使用缓存，不重复采集/计算。", expected_str)
         threading.Thread(target=_startup_report, daemon=True, name="startup-report").start()
 
-    if not startup_has_position:
-        try:
-            startup_catchup_opening_buy()
-        except Exception as e:
-            log.error("启动补检开仓任务异常：%s", e)
-    else:
-        log.info("启动补检：已有持仓，跳过开盘补检。")
+    premarket = _PremarketTradeJobs()
+    started_at = now_beijing()
+    try:
+        _startup_catchup(premarket, started_at, log)
+    except Exception as e:
+        log.error("启动补检开仓任务异常：%s", e)
 
     # 到这里才代表账户门禁、启动持仓核对、任务线程和补检全部完成。
     # 统一在“程序调度+账户查询”双就绪后通知；不再在QMT刚握手成功时提前通知。
@@ -1124,4 +1160,4 @@ def main() -> None:
         name="periodic-health-beacon",
     ).start()
 
-    return _run_schedule_loop(log)
+    return _run_schedule_loop(log, premarket, started_at)

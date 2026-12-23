@@ -200,6 +200,94 @@ def test_new_framework_detects_m_buying_l_stock():
     assert _keys(triggers) == {f"alignment:m_l_same:{START}:{L_CODE}"}
 
 
+# ── M 该买没买（2026-12-23起，只在 ACE+M+L 时段查）────────────────────────────
+M1, M2 = "300301.SZ", "300302.SZ"
+
+
+class MDays:
+    """只给 START 一天候选单；buy_days 列出全部交易日，查了哪几天记在 asked。"""
+
+    def __init__(self, candidates=(), *, status="OK"):
+        self.result = {"status": status, "error": "" if status == "OK" else "日线缺失", "candidates": list(candidates)}
+        self.asked = []
+
+    def __call__(self, day):
+        self.asked.append(day)
+        return self.result if day == START else {"status": "OK", "error": "", "candidates": []}
+
+    def buy_days(self, start, end):
+        return [day for day in (START, NEXT, AFTER) if start <= day <= end]
+
+
+def _m_candidate(code=M1, *, opening=10.0, upper=12.0, name="M候选"):
+    return {"ts_code": code, "name": name, "buy_open": opening, "buy_limit_up": upper}
+
+
+def _check_m(live=None, *, m=None, l_first=None, l_reference=None, plans=None, l_start=START, blocked=None):
+    reference = LDays({day: {"status": "OK", "error": "", "first": l_first if day == START else None}
+                       for day in (START, NEXT, AFTER)})
+    return _keys(alignment_triggers(
+        _replay(), _live() if live is None else live, stop_dates=set(), start=START, end=AFTER,
+        ace_m_start="20261113", ace_m_l_start=l_start, l_reference=l_reference or reference, ace_plan_codes=plans,
+        m_reference=m or MDays([_m_candidate()]), blocked_c_codes=blocked,
+    ))
+
+
+MISSING_M1 = {f"alignment:m_missing:{START}:{M1}"}
+
+
+def test_m_buyable_candidate_without_fill_is_reported_as_missing():
+    triggers = alignment_triggers(
+        _replay(), _live(), stop_dates=set(), start=START, end=START, ace_m_start="20261113", ace_m_l_start=START,
+        l_reference=_reference(), m_reference=MDays([_m_candidate()]))
+    assert _keys(triggers) == MISSING_M1
+    for words in ("没成交", "可用额度不够买一手", "收盘数据没核对通过", "重算"):
+        assert words in triggers[0].detail
+
+
+@pytest.mark.parametrize("live", [
+    _live(_buy(START, M1, "M")),                                                     # 买了
+    _live(_buy(START, ACE_CODE, "A")),                                               # 当天买了ACE
+    _live(_buy("20261125", ACE_CODE, "C", status="已平仓", exit_date=START)),         # ACE旧仓当天才卖
+    _live(_buy("20261125", M2, "M", status="已平仓", exit_date=START)),               # M旧仓当天才卖
+])
+def test_m_is_not_missing_when_it_bought_or_the_rules_forbid_it(live):
+    assert not any("m_missing" in key for key in _check_m(live))
+
+
+def test_m_is_not_missing_when_ace_only_has_a_plan():
+    reference = MDays([_m_candidate()])
+    assert _check_m(plans={START: {ACE_CODE}}, m=reference) == set()
+    assert START not in reference.asked                       # 不该轮到M的日子不去重算候选单
+    assert _check_m(plans={START: set()}) == MISSING_M1
+
+
+@pytest.mark.parametrize("candidates", [
+    [], [_m_candidate(opening=12.0)], [_m_candidate(opening=None)], [_m_candidate(upper=None)], [_m_candidate(name="*ST甲")],
+])
+def test_m_missing_alert_requires_a_candidate_that_could_be_bought(candidates):
+    assert _check_m(m=MDays(candidates)) == set()
+
+
+def test_m_missing_skips_unbuyable_candidates_and_names_the_next_one():
+    second = _m_candidate(M2)
+    for first in (_m_candidate(opening=12.0), _m_candidate(opening=None), _m_candidate(name="ST甲")):
+        assert _check_m(m=MDays([first, second])) == {f"alignment:m_missing:{START}:{M2}"}
+    both = MDays([_m_candidate(), second])
+    assert _check_m(m=both, blocked={START: {M1}}) == {f"alignment:m_missing:{START}:{M2}"}   # 公告判红
+    held_l = _live(_buy("20261125", M1, status="已平仓", exit_date=START))                     # L还拿着第一名
+    assert _check_m(held_l, m=both) == {f"alignment:m_missing:{START}:{M2}"}
+    keys = _check_m(m=both, l_first=_first(M1))                                               # 第一名是L当天首选
+    assert keys == {f"alignment:m_missing:{START}:{M2}", f"alignment:l_missing:{START}:{M1}"}
+
+
+def test_m_missing_needs_both_references_and_the_new_framework():
+    assert _check_m(m=MDays([_m_candidate()], status="ERROR")) == set()
+    broken = LDays({START: {"status": "ERROR", "error": "龙虎榜数据未取全", "first": None}})
+    assert _check_m(l_reference=broken) == set()              # 不知道L首选是谁，不能断定M漏单
+    assert _check_m(l_start="") == set()
+
+
 def test_l_real_reference_returns_first_only_and_missing_cache_is_unchecked(tmp_path):
     reference = LReference(tmp_path)
     triggers = _check(_live(_buy(START)), reference)

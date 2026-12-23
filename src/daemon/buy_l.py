@@ -97,7 +97,10 @@ from src.daemon.qmt import (
 from src.quote_freshness import (
     OPEN_QUOTE_MAX_RETRIES, OPEN_QUOTE_RETRY_SECONDS, auction_open_quote_block, open_ladder_ready,
 )
-from src.daemon.orders import _confirm_fill, _settle_ml_auction, _try_cancel_order
+from src.daemon.orders import (
+    REFILL_CANCEL_CONFIRM_SECONDS, _adopt_submitted_auction, _confirm_fill, _refill_slice_failed, _refill_thread_stopped,
+    _settle_ml_auction, _try_cancel_order,
+)
 
 L_POV_END_TIME = datetime.time(10, 30)
 L_POV_START_TIME = POV_FIRST_SLICE_TIME  # 09:30:00开盘第一片阶梯挂单，之后09:35:10起每5分钟一片（2026-12-18起）
@@ -537,6 +540,10 @@ def job_l_premarket_buy() -> None:
             if str(state.get("date", "")) == today_str and state.get("items"):
                 log.info("[L] 今日L已有执行记录，跳过重复预挂。")
                 return
+            adopted = _adopt_submitted_auction(L_LEG, today_str)
+            if adopted is not None:
+                _l_save_state({"date": today_str, "items": [adopted], "state_revision": int(state.get("state_revision", 0) or 0)})
+                return
         if has_open_local_position(L_LEG):
             log.info("[L] 仍有L持仓（今日到期收盘卖出），L同一时间最多1只，今日不开新仓。")
             return
@@ -552,8 +559,9 @@ def job_l_premarket_buy() -> None:
         code = str(signal["ts_code"])
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            account = guard_sizing_equity(adapter.query_account(), today_str)
+            account = adapter.query_account()
             positions_live = adapter.query_positions()
+            account = guard_sizing_equity(account, positions_live, today_str)
             quotes = adapter.get_full_tick([code])
         if _broker_has_preexisting_strategy_position(positions_live, today_str, family=L_LEG):
             log.warning("[L] 券商仍有L旧仓，今日L不开新仓。")
@@ -639,6 +647,18 @@ def job_l_premarket_buy() -> None:
         log.error("[L] 集合竞价预挂异常（L今日不开仓，不影响ACE和M）：%s", exc)
 
 
+def l_unstarted_signal(today_str: str, config: dict[str, Any]) -> dict[str, Any] | None:
+    """今天该开L、却还没有任何执行记录时返回计划；已有记录、有L持仓、没有计划、首选被公告风险排除都返回None。"""
+    with _l_state_lock:
+        state = _l_load_state()
+    if (str(state.get("date", "")) == today_str and state.get("items")) or has_open_local_position(L_LEG):
+        return None
+    signal = _l_signal_for_today(today_str)
+    if signal is None or _ts_code_aliases(signal.get("ts_code", "")) & _blocked_c_aliases(today_str, config):
+        return None
+    return signal
+
+
 def job_l_after_auction() -> None:
     """09:26 确认竞价结果，处理竞价残单；新买单由 09:30 起的 POV 执行。"""
     log = logger()
@@ -651,14 +671,14 @@ def job_l_after_auction() -> None:
         with _l_state_lock:
             state = _l_load_state()
         if str(state.get("date", "")) != today_str or not state.get("items"):
-            if has_open_local_position(L_LEG):
-                return
-            signal = _l_signal_for_today(today_str)
-            if signal is None or _ts_code_aliases(signal.get("ts_code", "")) & _blocked_c_aliases(today_str, config):
-                return
-            state = {"date": today_str, "items": [{"ts_code": "", "stage": "select", "signal": signal, "order_ids": [],
-                                                   "filled_qty": 0, "cost_amt": 0.0, "slice_no": 0, "done": False}],
-                     "state_revision": int(state.get("state_revision", 0) or 0)}
+            item = _adopt_submitted_auction(L_LEG, today_str)
+            if item is None:
+                signal = l_unstarted_signal(today_str, config)
+                if signal is None:
+                    return
+                item = {"ts_code": "", "stage": "select", "signal": signal, "order_ids": [],
+                        "filled_qty": 0, "cost_amt": 0.0, "slice_no": 0, "done": False}
+            state = {"date": today_str, "items": [item], "state_revision": int(state.get("state_revision", 0) or 0)}
         item = state["items"][0]
         if item.get("done"):
             return
@@ -780,8 +800,9 @@ def _l_pov_round(state: dict[str, Any], broker_cfg: dict, config: dict, today_st
         def read_selection():
             with _qmt_lock:
                 adapter = _qmt_get(broker_cfg)
-                account = guard_sizing_equity(adapter.query_account(), today_str)
+                account = adapter.query_account()
                 positions = adapter.query_positions()
+                account = guard_sizing_equity(account, positions, today_str)
                 return adapter.get_full_tick([code]), account, positions
 
         quotes, account, positions_live = _read_pov_snapshot(read_selection, deadline)
@@ -961,13 +982,11 @@ def _l_place_slice(item: dict[str, Any], broker_cfg: dict, qty: int, price: floa
                          timeout_sec=_ladder_hold_seconds(deadline, 60) if ladder_step else 60)  # 阶梯挂单挂到下一片前
     if int(getattr(fill, "filled_qty", 0) or 0) < qty and not bool(getattr(fill, "is_terminal", False)):
         _try_cancel_order(broker_cfg, order_id, code)
-        time.sleep(2)
-        try:
-            with _qmt_lock:
-                adapter = _qmt_get(broker_cfg)
-                fill = adapter.get_order_fill(order_id)
-        except Exception as exc:
-            log.warning("[L POV] 撤单后复查异常：%s", exc)
+        # 等到委托终态再记最终成交数（2026-12-23起；以前只等2秒查一次，撤单回报晚到会漏记成交）；全查不到时保留撤单前已知的数
+        final = _confirm_fill(broker_cfg, order_id, qty, "L买入POV终态",
+                              timeout_sec=REFILL_CANCEL_CONFIRM_SECONDS, poll_sec=2)
+        if int(getattr(final, "filled_qty", 0) or 0) >= int(getattr(fill, "filled_qty", 0) or 0):
+            fill = final
     fq = int(getattr(fill, "filled_qty", 0) or 0)
     if fq > 0:
         avg = float(getattr(fill, "avg_price", 0.0) or 0.0) or price
@@ -1015,6 +1034,7 @@ _L_SLICE_WHY = {
     "no_cash": "可用资金暂时不够（ACE的买单还冻结着资金）",
     "rejected": "委托未受理",
     "unfilled": "委托后没成交，已撤单",
+    "error": "这一片执行出错，跳过",
     "ladder_rejected": "开盘阶梯挂单这一档被券商拒单（股价已低于这一档能申报的范围），改挂下一档",
     "ladder_missed": "开盘阶梯挂单各档都没挂上，改为重查行情、按现价挂",
 }
@@ -1140,7 +1160,6 @@ def _l_pov_finalize(state: dict[str, Any], reason: str) -> None:
 
 
 def _l_pov_worker() -> None:
-    log = logger()
     try:
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         broker_cfg = config.get("broker", {})
@@ -1166,7 +1185,13 @@ def _l_pov_worker() -> None:
             if now.time() < L_POV_START_TIME:
                 time.sleep(min((datetime.datetime.combine(now.date(), L_POV_START_TIME, tzinfo=now.tzinfo) - now).total_seconds(), 60))
                 continue
-            _l_pov_round(state, broker_cfg, config, today_str)
+            sent = len(item.get("order_ids") or [])
+            try:
+                _l_pov_round(state, broker_cfg, config, today_str)
+                item.pop("error_streak", None)
+            except Exception as exc:
+                if not _refill_slice_failed(L_LEG, item, exc, sent):
+                    _l_note_slice(item, "error", message=str(exc)[:60])
             with _l_state_lock:
                 retry_soon = bool(item.pop("open_quote_pending", False))
                 remaining = (float(item.get("target_amount", 0.0) or 0.0) - float(item.get("auction_cost", 0.0) or 0.0)
@@ -1189,7 +1214,16 @@ def _l_pov_worker() -> None:
                       datetime.datetime.combine(now2.date(), L_POV_END_TIME, tzinfo=now2.tzinfo))
             _sleep_until_slice(nxt, minimum=1.0)  # 按墙钟复核到点再执行（防早醒把本片截止算成本片开始时间）
     except Exception as exc:
-        log.error("[L POV] 线程异常退出（不影响ACE和M；已成交部分以券商为准，收盘对账核对）：%s", exc)
+        _refill_thread_stopped(L_LEG, exc, _l_finalize_now)
+
+
+def _l_finalize_now(reason: str) -> None:
+    """按已成交收口并保存（重启时已过10:30、补仓线程异常退出时用）；没有今天的记录就不动。"""
+    with _l_state_lock:
+        state = _l_load_state()
+        if state.get("items") and str(state.get("date", "")) == today_beijing().strftime("%Y%m%d"):
+            _l_pov_finalize(state, reason)
+            _l_save_state(state)
 
 
 def _l_start_pov_worker() -> None:
@@ -1205,10 +1239,7 @@ def _l_start_pov_worker() -> None:
         if _l_pov_thread is not None and _l_pov_thread.is_alive():
             return
         if now_beijing().time() >= L_POV_END_TIME:
-            state = _l_load_state()
-            if state.get("items") and str(state.get("date", "")) == today_beijing().strftime("%Y%m%d"):
-                _l_pov_finalize(state, "重启时已过10:30，按已成交收口")
-                _l_save_state(state)
+            _l_finalize_now("重启时已过10:30，按已成交收口")
             return
         _l_pov_thread = threading.Thread(target=_l_pov_worker, name="l-pov", daemon=True)
         _l_pov_thread.start()

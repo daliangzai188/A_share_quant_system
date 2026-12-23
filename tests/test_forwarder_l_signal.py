@@ -74,6 +74,85 @@ def test_runs_until_done_then_marks_done_and_stops(monkeypatch):
         assert len(launched) == 2                                                  # 影子模式不跑
 
 
+class _Hung:
+    """一直不结束的 L 程序；kill 之后才算结束。"""
+
+    def __init__(self, dies=True):
+        self.returncode, self.killed, self.dies = None, 0, dies
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.killed += 1
+        if self.dies:
+            self.returncode = -9
+
+    def wait(self, timeout):
+        if self.returncode is None:
+            raise F.subprocess.TimeoutExpired("l", timeout)
+        return self.returncode
+
+
+@pytest.fixture
+def l_clock(monkeypatch, tmp_path):
+    """给定北京时间调用一次 L 调度；时间、启动的进程和推送都可以查。"""
+    monkeypatch.setattr(F, "CHECKS_DIR", tmp_path)
+    monkeypatch.setattr(F, "L_PLAN_PATH", tmp_path / "plan.json")
+    monkeypatch.setattr(F, "L_SIGNAL", PATH)
+    monkeypatch.setattr(F, "l_framework_on", lambda: True)
+    monkeypatch.setattr(F, "log", lambda text: None)
+    clock = Mock(wraps=time)
+    monkeypatch.setattr(F, "time", clock)
+    procs, pushed, runner = [], [], {}
+
+    def at(hh, mm, ss=0, day=26, *, dies=True, run=F.maybe_run_l_signal):
+        now = dt.datetime(2026, 11, day, hh, mm, ss, tzinfo=BJ)
+        clock.time.return_value = now.timestamp()
+        run("live", runner, now=now, days=DAYS, popen=lambda cmd, **kw: procs.append(_Hung(dies)) or procs[-1],
+            push=lambda title, body, alert: pushed.append((title, body)) or True)
+        return now
+
+    at.procs, at.pushed, at.runner = procs, pushed, runner
+    return at
+
+
+def test_stuck_l_task_is_stopped_restarted_and_reported_once(l_clock):
+    l_clock(17, 0)
+    l_clock(17, 39, 59)                                                        # 12-03 跑过 33 分钟才成功：40 分钟内不动它
+    assert len(l_clock.procs) == 1 and not l_clock.procs[0].killed and l_clock.pushed == []
+    l_clock(17, 40)
+    assert l_clock.procs[0].killed == 1 and len(l_clock.procs) == 2            # 结束后马上重来
+    (title, body), = l_clock.pushed
+    assert title == "⚠️ L计划程序卡住，已自动结束" and "20261126" in body and "40分钟" in body
+    l_clock(18, 20)
+    assert len(l_clock.procs) == 3 and len(l_clock.pushed) == 1                # 又卡住：再重来，但同一件事只推一次
+
+
+def test_missing_plan_alert_is_not_blocked_by_a_running_task(l_clock):
+    l_clock(22, 55)
+    l_clock(23, 0, 30)
+    assert l_clock.pushed == []                                                # 正常在跑，等它跑完
+    l_clock(23, 5)
+    assert [t for t, _ in l_clock.pushed] == ["⚠️ 明日L计划还没生成"]           # 跑了 10 分钟还没完，照常提醒
+    l_clock(23, 35)
+    assert l_clock.procs[0].killed == 1 and len(l_clock.procs) == 2 and len(l_clock.pushed) == 1    # 夜里只记日志
+    l_clock(8, 50, day=27)
+    l_clock(9, 9, day=27)
+    running = l_clock.procs[-1]
+    l_clock(9, 19, day=27)
+    assert l_clock.pushed[-1][0] == "⛔ 今日L不开仓：L计划没生成" and running.poll() is None
+    count = len(l_clock.procs)
+    l_clock(9, 40, day=27)
+    assert running.killed == 1 and len(l_clock.procs) == count                 # 09:10 以后只结束，不再启动
+
+
+def test_task_that_cannot_be_stopped_keeps_its_slot(l_clock):
+    l_clock(17, 0, dies=False)
+    l_clock(17, 40, run=F.run_l_signal_safely)                                 # 结束不掉：不另开第二个，也不拖垮转发程序
+    assert l_clock.procs[0].killed == 1 and len(l_clock.procs) == 1 and l_clock.runner["l_proc"] is l_clock.procs[0]
+
+
 def test_current_framework_does_not_run_l(monkeypatch):
     with tempfile.TemporaryDirectory() as tmp:
         monkeypatch.setattr(F, "CHECKS_DIR", Path(tmp))

@@ -50,9 +50,13 @@ Mac always has today's log for the daily checks and version-switch verification 
 
 The live copy prints a status line every 20 s. When none arrives for 10 minutes (QMT's Python
 frozen, the strategy stopped, or QMT closed) this program pushes an alarm itself, repeats it
-hourly (not 23:00-07:00) and reports the recovery: every other push comes out of QMT, so a frozen
+hourly (not 23:00-07:00) and reports the recovery; on trading days 3 minutes are enough during the opening
+(09:10-09:36) and closing (14:50-15:01) windows (2026-12-23). Every other push comes out of QMT, so a frozen
 QMT is otherwise silent (10-24 18:04 to 10-27 00:05 passed without a single push). A stop by the
 user (stop_windows.py leaves C:\\A_System\\.manual_stop.json until start_windows.py) raises no alarm.
+
+The L plan job is stopped and started again when it runs longer than 40 minutes, and a notice is pushed when a
+Windows update waits for a restart (2026-12-23), because QMT needs a password after every restart.
 
 Usage: py -3.11 qmt_notify_forwarder.py [--logs GLOB] [--mode live] [--from-start] [--once]
                                         [--strategy A_SYSTEM_QMT_INNER] [--stall-minutes 10] [--mirror-minutes 2]
@@ -99,6 +103,10 @@ LOG_MIRROR_DIR = ROOT / 'reports' / 'qmt_native'
 KEEP_IDS = 5000
 BJ = dt.timezone(dt.timedelta(hours=8))
 REMIND_SECONDS = 3600
+# 2026-12-23（用户同意）：交易日开仓、收盘平仓两段，停止输出满 3 分钟就报警，其余时间仍是 10 分钟。
+# 11-16 到 12-23 的日志里，这两段状态行最长间隔 61 秒。
+STALL_TIGHT_WINDOWS = (('0910', '0936'), ('1450', '1501'))
+STALL_TIGHT_SECONDS = 180
 QUIET_HOURS = ('2300', '0700')  # no repeated stall reminders at night (the first alarm still goes out)
 STALL_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'timeSensitive', 'sound': 'alarm'})
 INFO_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'passive'})
@@ -417,6 +425,7 @@ def maybe_run_checks(mode: str, runner: dict) -> None:
 L_SIGNAL = ROOT / 'scripts' / 'run_strategy_l_signal.py'
 L_RETRY_SECONDS = 600      # 龙虎榜取数及双源对账未完成时，10 分钟后再试
 CL_ATTACHMENT_RETRY_SECONDS = 1200  # 同一份 C、L 分仓资料补传仍间隔 20 分钟
+L_TASK_TIMEOUT_SECONDS = 2400  # 跑满 40 分钟还没结束算卡住（平时约 20 秒；12-03 网络慢时跑了 33 分钟，最后是成功的）
 L_PLAN_PATH = ROOT / 'reports' / 'strategy_l' / 'l_signals_recent.json'
 L_PLAN_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'active'})
 L_ALERT_QUERY = '?' + urllib.parse.urlencode({'group': 'A股实盘', 'level': 'timeSensitive'})
@@ -748,7 +757,7 @@ def start_l_task(runner: dict, signal_date: str, popen, *, reconcile: bool, writ
         cmd.append('--write-registry')
     with log_path.open('ab') as out:
         runner['l_proc'] = popen(cmd, cwd=str(ROOT), stdout=out, stderr=subprocess.STDOUT)
-    runner['l_proc_kind'], runner['l_proc_date'] = mode, signal_date
+    runner['l_proc_kind'], runner['l_proc_date'], runner['l_proc_started'] = mode, signal_date, time.time()
     if mode == 'signal':
         runner['l_signal_date'], runner['l_started'] = signal_date, time.time()
     log('L %s started for %s' % (mode, signal_date))
@@ -771,14 +780,41 @@ def _paired_close_notice(signal_date, buy_date, code):
         return False  # 无法确认由双轮通知接手，保留原来的独立L通知，不能漏报。
 
 
+def l_task_stuck(mode: str, runner: dict, now: dt.datetime, days: list | None, push) -> bool:
+    """L 程序还没结束时调用：跑满 40 分钟就结束它（只结束自己启动的这一个）并推送，返回 True 让调度重新启动。
+
+    2026-12-23（用户同意）：以前没结束就一直等，既不重试，也轮不到“L计划没生成”的提醒。到点时第一步的采集子程序
+    （自带 15 分钟上限）早已结束，结果文件都是先写临时文件再换名，结束进程不会留下半截数据。"""
+    ran = time.time() - runner.get('l_proc_started', time.time())
+    if ran >= L_RETRY_SECONDS:
+        alert_l_missing_if_on(mode, runner, now, days, push)
+    if ran < L_TASK_TIMEOUT_SECONDS:
+        return False
+    proc = runner['l_proc']
+    proc.kill()
+    proc.wait(timeout=10)
+    runner['l_proc'] = None
+    kind, sig = runner.pop('l_proc_kind', 'signal'), runner.pop('l_proc_date', '')
+    log('L %s for %s stopped: still running after %d s' % (kind, sig, ran))
+    pushed = runner.setdefault('l_stuck_pushed', set())
+    if (kind, sig) not in pushed and QUIET_HOURS[1] <= now.strftime('%H%M') < QUIET_HOURS[0]:  # 夜里只记日志，不吵醒
+        what = {'signal': 'L计划', 'reconciliation': 'L计划和Tushare对账的'}.get(kind, 'C、L分仓资料的')
+        if (push or l_push)('⚠️ L计划程序卡住，已自动结束',
+                            '信号日%s，%s程序跑了%d分钟没有结束，已自动结束，还来得及就马上重来。L计划最后有没有生成，'
+                            '仍按原来的推送通知。ACE和M不受影响，不用操作。' % (sig, what, ran / 60), False):
+            pushed.add((kind, sig))
+    return True
+
+
 def maybe_run_l_signal(mode: str, runner: dict, now: dt.datetime | None = None, days: list | None = None,
                        popen=subprocess.Popen, push=None) -> None:
     """计划生成与发布后的对账共用一个进程槽。已过执行截止的对账始终以只读模式启动。"""
     proc = runner.get('l_proc')
     now = now or dt.datetime.now(BJ)
-    if proc is not None:
-        if proc.poll() is None:
+    if proc is not None and proc.poll() is None:
+        if not l_task_stuck(mode, runner, now, days, push):
             return
+    elif proc is not None:
         code, sig = proc.returncode, runner.pop('l_proc_date', '')
         kind = runner.pop('l_proc_kind', 'signal')
         log('L %s for %s finished with exit code %s' % (kind, sig, code))
@@ -1106,6 +1142,18 @@ def watch_sync(state: dict, base: str, now: float, probe=None, act=None) -> str:
     return qn_sync_watch.tick(state.setdefault('sync', {}), now, result, act or default_act, push, log, clock=bj_clock)
 
 
+def stall_limit(now: float, normal: float, days: list | None = None) -> float:
+    """多久没有输出算停摆：交易日开仓、收盘两段 3 分钟，其余时间照旧；日历读不了也照旧。"""
+    stamp = dt.datetime.fromtimestamp(now, BJ)
+    if not any(start <= stamp.strftime('%H%M') < end for start, end in STALL_TIGHT_WINDOWS):
+        return normal
+    try:
+        trading = stamp.strftime('%Y%m%d') in (open_dates() if days is None else days)
+    except (ValueError, IndexError):
+        return normal
+    return min(normal, STALL_TIGHT_SECONDS) if trading else normal
+
+
 def check_stall(state: dict, base: str, now: float, stall_seconds: float, stopped_at: float | None = None) -> None:
     """Push an alarm when the live copy has printed no status line for stall_seconds.
 
@@ -1121,7 +1169,7 @@ def check_stall(state: dict, base: str, now: float, stall_seconds: float, stoppe
             log('strategy stopped by the user at %s (Beijing): no stall alarm until it runs again' % bj_clock(stopped_at))
         return
     if silent < stall_seconds:
-        if alarm and base:
+        if alarm and base and alive > state.get('stall_since', 0):  # 有新输出才算恢复，时限从3分钟放回10分钟不算
             body = 'QMT内A_SYSTEM在%s（北京时间）后停止输出，%s恢复，期间%d分钟。' % (
                 bj_clock(state.get('stall_since', alive)), bj_clock(alive), (alive - state.get('stall_since', alive)) / 60)
             if send(base, stall_path('✅ A_System策略已恢复输出', body)):
@@ -1142,6 +1190,54 @@ def check_stall(state: dict, base: str, now: float, stall_seconds: float, stoppe
     if send(base, stall_path('🛑 A_System策略已停止输出', body)):
         log('stall alarm pushed: no status line for %d s (#%d)' % (silent, count))
         state.update(stall_alarm_at=now, stall_count=count, stall_since=alive)
+
+
+RESTART_KEY = r'SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+RESTART_SINCE_KEY = r'SOFTWARE\Microsoft\WindowsUpdate\UX\StateVariables'
+RESTART_CHECK_SECONDS = 3600
+
+
+def pending_restart() -> float | None:
+    """Windows 更新装好在等重启时，返回从什么时候起（时间戳，读不到时间返回 0）；没有在等返回 None。不用管理员权限。"""
+    try:
+        import winreg
+    except ImportError:  # 不是 Windows（测试）
+        return None
+    access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+    try:
+        winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RESTART_KEY, 0, access).Close()
+    except FileNotFoundError:
+        return None
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, RESTART_SINCE_KEY, 0, access) as key:
+            since = int(winreg.QueryValueEx(key, 'CurrentRebootRecognitionTime')[0]) / 1000  # 毫秒时间戳
+    except (OSError, ValueError, TypeError):
+        return 0.0
+    return since if 1.6e9 < since < time.time() + 86400 else 0.0
+
+
+def watch_restart(state: dict, now: float, probe=pending_restart, push=None) -> None:
+    """2026-12-23（用户同意）：Windows 更新装好后会挑半夜自动重启，重启后 QMT 要人输密码，没人在就耽误开仓和平仓。
+    每小时看一次，发现在等重启就推送；一直没重启的，每周五 15:30 后再提醒一次。22:00 到 08:00 不推。"""
+    if now - state.get('restart_checked', 0) < RESTART_CHECK_SECONDS:
+        return
+    state['restart_checked'] = now
+    since = probe()
+    if since is None:
+        if state.pop('restart_pushed', None):
+            log('Windows no longer waits for a restart')
+        return
+    stamp = dt.datetime.fromtimestamp(now, BJ)
+    today, hhmm = stamp.strftime('%Y%m%d'), stamp.strftime('%H%M')
+    last = state.get('restart_pushed')
+    if not '0800' <= hhmm < '2200' or (last and not (stamp.weekday() == 4 and hhmm >= '1530' and last != today)):
+        return
+    body = ('虚拟机的Windows更新%s已装好，在等重启。不安排的话，它可能在哪天半夜自己重启，重启后QMT要你输密码才能交易，'
+            '会耽误开仓和平仓。建议安排在周六上午：在Claude发送“把Windows重启安排到周六上午10点”，到时候在电脑前输入QMT登录密码。'
+            '已经安排好的不用管。' % ('从%s起' % bj_clock(since) if since else ''))
+    if (push or l_push)('🔁 虚拟机Windows在等重启', body, False):
+        state['restart_pushed'] = today
+        log('Windows restart notice pushed (waiting since %s)' % (bj_clock(since) if since else 'unknown'))
 
 
 def make_state_sink(mode: str):
@@ -1299,8 +1395,9 @@ def main() -> None:
             mirror_strategy_logs(args.logs, state, time.time(), args.mirror_minutes * 60)
         if watch:
             marker = ROOT / '.manual_stop.json'
-            check_stall(state, base, time.time(), args.stall_minutes * 60,
+            check_stall(state, base, time.time(), stall_limit(time.time(), args.stall_minutes * 60),
                         marker.stat().st_mtime if marker.is_file() else None)
+            run_duty_safely(runner, 'restart_error', 'Windows restart check', watch_restart, state, time.time())
         save_state(state)
         if not args.once:
             run_checks_safely(args.mode, runner)

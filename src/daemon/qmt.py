@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import csv
 import dataclasses
@@ -757,7 +758,7 @@ def _qmt_query_account_positions(adapter: Any, *, timeout_sec: float = 25.0) -> 
             account = adapter.query_account()
             positions = adapter.query_positions()
             try:
-                _sanitize_account_snapshot(
+                account = _sanitize_account_snapshot(
                     account,
                     positions,
                     log_inconsistent=False,
@@ -765,7 +766,7 @@ def _qmt_query_account_positions(adapter: Any, *, timeout_sec: float = 25.0) -> 
             except BrokerSnapshotInconsistentError:
                 # 资产和持仓查询本身已成功；只为识别活动买单冻结金额补查委托。
                 active_orders = adapter.query_orders()
-                _sanitize_account_snapshot(
+                account = _sanitize_account_snapshot(
                     account,
                     positions,
                     active_orders=active_orders,
@@ -864,14 +865,23 @@ def _active_buy_order_reserved_cash(active_orders: Any) -> float:
     return reserved
 
 
+def _with_total_asset(account: Any, total: float) -> Any:
+    """换掉总资产、返回新的一份账户快照（AccountSnapshot 只读，直接赋值会报错）。"""
+    if dataclasses.is_dataclass(account):
+        return dataclasses.replace(account, total_asset=total)
+    account = copy.copy(account)
+    account.total_asset = total
+    return account
+
+
 def _sanitize_account_snapshot(
     account: Any,
     positions: Any,
     *,
     active_orders: Any = None,
     log_inconsistent: bool = True,
-) -> None:
-    """总资产自洽性校验（2026-07-25 事故：非交易日QMT先返回0、后返回1亿）。
+) -> Any:
+    """总资产自洽性校验（2026-07-25 事故：非交易日QMT先返回0、后返回1亿）；返回校验后的账户，调用方必须用返回值。
 
     QMT 偶发返回脏的 total_asset，而它直接决定单票/总仓位上限：
       - total_asset=0   → 仓位上限=0 → 当日买入全部被拒（漏开仓）；
@@ -938,10 +948,10 @@ def _sanitize_account_snapshot(
                 "本轮禁止清理本地持仓或执行新买入。"
             )
         if implied <= 0:
-            return   # 两个字段都不可用，无从校正，保持原值
+            return account   # 两个字段都不可用，无从校正，保持原值
         # 容差：total 落在 implied 的 [0.5, 2] 倍内视为正常（含日内浮盈亏/冻结资金差异）
         if 0.5 * implied <= total <= 2.0 * implied:
-            return
+            return account
         today = today_beijing().strftime("%Y%m%d")
         corrected = total < implied
         action_text = (
@@ -961,11 +971,9 @@ def _sanitize_account_snapshot(
         )
         # 持仓市值已返回、但total_asset短暂为0时，可以用cash+mv保守修正。
         # 反向的total>cash+mv可能是冻结资金或持仓列表不完整，绝不再擅自把总资产改小。
+        # 2026-12-23 前这里直接给只读快照赋值，报错后静默返回：12-04 23:23 总资产读成0，既没改用重算的数也没推送。
         if corrected:
-            try:
-                setattr(account, "total_asset", implied)
-            except Exception:
-                return
+            account = _with_total_asset(account, implied)
         if _ASSET_SANITY_ALERT_DAY != today:
             _ASSET_SANITY_ALERT_DAY = today
             _notify(
@@ -983,6 +991,7 @@ def _sanitize_account_snapshot(
         raise
     except Exception as exc:  # noqa: BLE001
         logger().warning("账户资产自洽性校验异常（不影响主流程）：%s", exc)
+    return account
 
 
 _LAST_QMT_ERROR_TEXT = ""
@@ -1419,11 +1428,11 @@ ACCOUNT_DAILY_AFTER = datetime.time(15, 5)
 _account_daily_done = ""
 
 
-# 开仓定仓前的总资产核对（2026-12-23起）：仓位按总资产算，券商偶尔会返回不对的数（12-22 晚上返回过 8.19 万，实际 19.76 万）。
-# 持仓最多 99.5%、最大涨跌 30%，正常隔夜变化到不了 35%；超过多半是读数错误，或当天有大额出入金。
+# 开仓定仓前的总资产核对（2026-12-23起）：仓位按总资产算，券商偶尔会返回不对的数（12-22 晚上返回过 8.19 万，实际 19.76 万；
+# 12-04 晚上返回过 0，实际 18.34 万）。持仓最多 99.5%、最大涨跌 30%，正常隔夜变化到不了 35%；超过多半是读数错误，或当天有大额出入金。
 SIZING_EQUITY_MAX_CHANGE = 0.35
 SIZING_EQUITY_RECORD_MAX_AGE_DAYS = 15      # 比春节、国庆假期长，太旧的记录不用来比
-_sizing_equity_alert_day = ""
+_sizing_equity_alerts: set[tuple[str, str]] = set()     # （日期, 哪种情况）：每种情况一天只推一次
 
 
 def _last_close_equity(today_str: str) -> tuple[str, float]:
@@ -1440,24 +1449,60 @@ def _last_close_equity(today_str: str) -> tuple[str, float]:
     return "", 0.0
 
 
-def guard_sizing_equity(account: Any, today_str: str) -> Any:
-    """定仓前调用：总资产比最近收盘记录多出太多时，改按收盘记录定仓（宁可少买）；少太多时本来就会少买，只提醒。"""
-    global _sizing_equity_alert_day
-    total = float(getattr(account, "total_asset", 0.0) or 0.0)
+def _money(value: Any) -> float:
+    """金额字段转数字；空、负数、非有限数一律当0。"""
+    try:
+        number = float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return number if math.isfinite(number) and number > 0 else 0.0
+
+
+def guard_sizing_equity(account: Any, positions: Any, today_str: str) -> Any:
+    """定仓前调用（账户、持仓在同一把锁里先后取）：总资产和最近收盘记录差35%以上、或读成0时，不直接拿来定仓。
+
+    - 多35%以上：按收盘记录定仓（宁可少买）。
+    - 少35%以上或为0：改用“可用资金＋冻结资金＋全部持仓市值”重算（平时和总资产最多差0.55%，2026-11-18~12-23 实盘26天）。
+      重算的数和收盘记录对得上（±35%内）就用它，但不超过收盘记录；对不上时，总资产大于0照用较小的数，为0用可用资金＋持仓市值，
+      同样不超过收盘记录。
+    - 没有收盘记录可以核对时不改数：读成0就开不了仓（额度算成0），和以前一样。
+    """
+    total = _money(getattr(account, "total_asset", 0.0))
     day, last = _last_close_equity(today_str)
-    if not last or total <= 0 or abs(total / last - 1.0) <= SIZING_EQUITY_MAX_CHANGE:
+
+    def near(value: float) -> bool:
+        return last > 0 and abs(value / last - 1.0) <= SIZING_EQUITY_MAX_CHANGE
+
+    if total > 0 and (not last or near(total)):
         return account
-    higher = total > last
-    if higher:
-        account = dataclasses.replace(account, total_asset=last)   # 账户快照只读，换一份新的
-    detail = "券商返回总资产%.2f万，%s收盘是%.2f万，相差%.0f%%；" % (total / 1e4, day, last / 1e4, abs(total / last - 1) * 100)
-    detail += "今天开仓按收盘记录算仓位。" if higher else "今天开仓按较小的数算，可能买得偏少。"
+    base = _money(getattr(account, "available_cash", 0.0)) + sum(
+        _money(getattr(p, "market_value", 0.0)) for p in positions or [])
+    rebuilt = base + _money(getattr(account, "frozen_cash", 0.0))
+    record = "%s收盘是%.2f万" % (day, last / 1e4) if last else "没有最近的收盘记录可比"
+    if last and total > last:
+        kind, equity = "偏高", last
+        action = "今天开仓按收盘记录算仓位。如果是你当天入金，属于正常，收盘后自动恢复；不是的话请告诉 Claude。"
+    elif near(rebuilt):
+        kind, equity = "已重算", min(rebuilt, last)
+        action = "可用资金、冻结资金加持仓市值是%.2f万，和收盘记录对得上，今天开仓改按%.2f万算仓位，不用处理。" % (
+            rebuilt / 1e4, equity / 1e4)
+    elif total > 0:
+        kind, equity = "偏低", total
+        action = "可用资金、冻结资金加持仓市值是%.2f万，也和收盘记录对不上，今天开仓按较小的数算，可能买得偏少。" % (rebuilt / 1e4)
+        action += "如果是你当天出金，属于正常；不是的话请告诉 Claude。"
+    elif base > 0 and last:
+        kind, equity = "读成0", min(base, last)
+        action = "今天开仓改按可用资金加持仓市值%.2f万算仓位，请告诉 Claude 核对。" % (equity / 1e4)
+    else:
+        kind, equity = "开不了仓", 0.0
+        action = ("可用资金加持仓市值是%.2f万，没法核对对不对，" % (base / 1e4) if base > 0 else "可用资金和持仓也读不到，") + (
+            "暂时开不了仓。请看一眼QMT是否登录正常，再告诉 Claude。")
+    detail = "券商返回总资产%.2f万，%s；%s" % (total / 1e4, record, action)
     logger().error("⚠️ [定仓核对] %s", detail)
-    if _sizing_equity_alert_day != today_str:
-        _sizing_equity_alert_day = today_str
-        _notify_async("system_error", "⚠️ 总资产和昨天差太多", detail + "如果是你当天出入金，属于正常，收盘后自动恢复；不是的话请告诉 Claude。",
-                      level="timeSensitive")
-    return account
+    if (today_str, kind) not in _sizing_equity_alerts:
+        _sizing_equity_alerts.add((today_str, kind))
+        _notify_async("system_error", "⚠️ 开仓前总资产读数不对", detail, level="timeSensitive")
+    return account if equity == getattr(account, "total_asset", None) else _with_total_asset(account, equity)
 
 
 def _framework_is_ace_m_l() -> bool:

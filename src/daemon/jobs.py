@@ -9,6 +9,7 @@ import datetime
 from typing import Any
 
 from src.portfolio_ace_m import FRAMEWORK_ACE_M_L
+from src.trade_recovery import broker_order_aliases
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing, today_beijing
 from src.daemon.common import (
@@ -16,6 +17,7 @@ from src.daemon.common import (
     _entry_amount_text,
     _ac_auction_order,
     _notify,
+    _notify_once_per,
     _track_execution,
     is_trade_day,
     logger,
@@ -23,7 +25,11 @@ from src.daemon.common import (
 )
 from src.daemon.state import (
     _append_pending_buys,
+    _exit_account_fingerprint,
+    _l_load_state,
+    _m_load_state,
     _pov_active_today,
+    _trade_intent_store,
     load_pending_buys,
 )
 from src.daemon.plans import (
@@ -31,6 +37,7 @@ from src.daemon.plans import (
     _ac_allocation,
     _checked_ac_order_cap,
     _combined_open_action_for_current_mode,
+    _l_live_enabled,
     _select_unique_buy_order_for_action,
     _signal_day_amount,
     has_combined_action,
@@ -63,7 +70,8 @@ from src.daemon.buy import (
     confirm_pending_premarket_buys,
     resize_buy_orders_for_live_account,
 )
-from src.daemon.buy_l import _reserve_ace_auction_for_l
+from src.daemon.buy_l import _reserve_ace_auction_for_l, job_l_after_auction, l_unstarted_signal
+from src.daemon.buy_m import _m_live_enabled, job_m_after_auction, m_unstarted_signal
 from src.daemon.close import check_and_close_positions
 from src.daemon.reports import (
     OPEN_PLAN_DEFAULT_EXECUTION_CUTOFF,
@@ -522,8 +530,9 @@ def job_premarket_buy() -> None:
 
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
+        account = adapter.query_account()
         positions_live = adapter.query_positions()
+        account = guard_sizing_equity(account, positions_live, today_str)
 
     # 实盘执行层必须以券商真实持仓为准。ACE旧仓（含今日到期/待卖）尚未清空时，
     # 即使组合计划文件因缓存或旧版本仍带BUY，也要在任何委托提交前直接拦截。
@@ -739,11 +748,10 @@ def job_opening_buy(*, recovery_only: bool = False) -> None:
 
 
 def startup_catchup_opening_buy() -> None:
-    """盘中重启守护进程时，恢复竞价与开盘确认，以及开盘后仍在执行的POV。
+    """盘中重启守护进程时，恢复A/C的开盘确认，以及开盘后仍在执行的POV（L、M见 startup_catchup_ml）。
 
-    09:20-09:25 属于本系统的集合竞价预挂窗口，若守护进程在此时段重启，
-    这里会先复核再补挂计划买单；09:25之后不再补挂集合竞价单，等09:30开盘流程处理。
-    （E 2026-12-18 删除，不再有E延迟开仓。）
+    09:20-09:25 的竞价预挂窗口由调度器走和09:20定时任务同一条路（ACE→L→M）；09:25之后不再补挂集合竞价单，
+    等09:30开盘流程处理。（E 2026-12-18 删除，不再有E延迟开仓。）
     """
     now = now_beijing()
     if not is_trade_day(now.date()):
@@ -751,11 +759,6 @@ def startup_catchup_opening_buy() -> None:
     if datetime.time(9, 0) <= now.time() < datetime.time(9, 20):
         logger().info("启动补检：当前已过09:00未到09:20，先补生成今日组合计划。")
         job_preopen_plan()
-        return
-    if datetime.time(9, 20) <= now.time() < datetime.time(9, 25):
-        logger().warning("启动补检：当前位于09:20-09:25，立即复核并补执行集合竞价买入预挂。")
-        job_morning()
-        job_premarket_buy()
         return
     if datetime.time(9, 25) <= now.time() < datetime.time(9, 30):
         logger().warning("启动补检：已过09:25集合竞价申报窗口，不再补挂，等09:30开盘流程。")
@@ -784,6 +787,62 @@ def startup_catchup_opening_buy() -> None:
     if _pov_active_today():
         logger().info("启动补检：今日实际成交额POV仍在执行/待恢复，恢复POV线程。")
         _start_pov_worker()
+
+
+def startup_catchup_ml() -> None:
+    """09:26~09:35重启、09:20又没跑成时，把L、M交给09:30起的补仓线程（2026-12-23起；以前这种情况当天静默不开）。
+
+    只补没有今天记录的：有记录的，启动时已经恢复了补仓线程，两边同时写会丢成交。
+    """
+    today_str = today_beijing().strftime("%Y%m%d")
+    for leg, load_state, job in (("L", _l_load_state, job_l_after_auction), ("M", _m_load_state, job_m_after_auction)):
+        state = load_state()
+        if str(state.get("date", "")) != today_str or not state.get("items"):
+            logger().warning("启动补检：%s今天还没有执行记录，补做竞价后处理。", leg)
+            job()
+
+
+def notify_ml_not_started(source: str) -> None:
+    """L、M今天有计划，过了09:35却没有任何执行记录时推送（2026-12-23起；A/C 见 job_open_plan_fill_check）。
+
+    有记录的，收口时会推送成交和没买的原因，这里不重复。只读检查：不下单、不补开（回测按开盘价买）。
+    """
+    log = logger()
+    try:
+        config = load_json_config(PROJECT_ROOT / "config" / "config.json")
+        today_str = today_beijing().strftime("%Y%m%d")
+        missed = []
+        if _l_live_enabled(config):
+            signal = l_unstarted_signal(today_str, config)
+            if signal is not None:
+                missed.append(("L", f"{signal.get('ts_code', '')} {signal.get('name', '')}"))
+        if _m_live_enabled(config):
+            combined = read_cached_combined_decisions()
+            # ACE+M+L 下 ACE 有计划或持仓时，M 本来就不开
+            ace_busy = framework_from_config(config) == FRAMEWORK_ACE_M_L and (
+                has_open_local_position("ACE")
+                or bool(combined is not None and _combined_open_action_for_current_mode(combined[0])))
+            signal = None if ace_busy else m_unstarted_signal(today_str)
+            if signal is not None:
+                first = min(signal["candidates"], key=lambda c: int(c.get("rank", 999)))
+                missed.append(("M", f"首选{first.get('ts_code', '')} {first.get('name', '')}"))
+        for leg, text in missed:
+            body = (f"{source}：{leg}今天有开仓计划（{text}），但没有任何执行记录，竞价和开盘补仓都没跑起来，多半是程序在开盘前后"
+                    f"停过或出错。09:35以后不补开（回测按开盘价买），今天{leg}不开仓。请告诉 Claude 查原因。")
+            _notify_once_per(f"not_started:{leg}:{today_str}", 86400, f"⚠️ {leg}今天错过开仓", body, level="timeSensitive")
+            log.error("[开仓核查] %s", body)
+    except Exception as exc:
+        log.warning("L、M开仓核查异常（不影响交易）：%s", exc)
+
+
+def _own_order_ids_today() -> set[str]:
+    """委托账本里今天属于本系统的全部券商单号；读不到时返回空集，14:40撤单退回按备注认单。"""
+    try:
+        return _trade_intent_store().list_claimed_broker_order_ids(
+            account_fingerprint=_exit_account_fingerprint(), business_date=today_beijing().strftime("%Y%m%d"))
+    except Exception as exc:
+        logger().error("14:40撤买单：读委托账本失败，改按备注认单：%s", exc)
+        return set()
 
 
 def job_cancel_unfilled_buy_orders() -> None:
@@ -834,18 +893,20 @@ def job_cancel_unfilled_buy_orders() -> None:
         log.info("14:40撤买单：无委托记录")
         return
 
-    # 自家买单 remark 白名单：只撤本系统下的单。手动单、新股/新债申购
-    # (如733xxx申购代码, order_id常为0)、任何第三方委托一律不碰
+    # 只撤本系统下的单。手动单、新股/新债申购(如733xxx申购代码, order_id常为0)、任何第三方委托一律不碰
     # （2026-07-14 事故：撤买单把可转债申购单当自家买单撤，order_id=0报错）。
-    # "盘前买入"=09:20预挂单(一字板整日排队未成时必须在此撤掉,否则尾盘炸板
-    # 会变成回测口径外的买入);"POV平滑"=POV片单(片内90秒自撤,此处兜底残单)。
-    OWN_BUY_PREFIXES = ("A_SYSTEM", "盘前买入", "POV平滑")
+    # 先按委托账本的券商单号认单（2026-12-23起）：QMT重启后委托备注会变空、单号换成内部引用号，只看备注时
+    # 自家的单也会当成别人的单留着；L、M和A/C补仓单的备注原来也不在名单里。同一张委托的全部编号都比对。
+    # 账本里没有或读不到时按备注认。该撤的没撤，尾盘炸板时会变成回测口径外的买入。
+    own_ids = _own_order_ids_today()
+    OWN_BUY_PREFIXES = ("A_SYSTEM", "盘前买入", "POV平滑", "POV实际金额校准", "L竞价开仓", "L买入POV", "M竞价开仓", "M买入POV")
     _remark_names = ["order_remark", "m_strRemark", "remark"]
 
     cancelled = failed = skipped = kept_sell = kept_foreign = 0
     for o in orders:
         order_id = str(_pick(o, _id_names, "")).strip()
-        if not order_id or _as_int(order_id, 0) <= 0:
+        in_ledger = bool(own_ids.intersection(broker_order_aliases(o)))
+        if not in_ledger and (not order_id or _as_int(order_id, 0) <= 0):
             continue   # 无效order_id（申购单常为0），无法撤也不该撤
         status_code = _as_int(_pick(o, ["order_status", "m_nOrderStatus", "status"], -1))
         if status_code in TERMINAL_STATUS:
@@ -860,7 +921,7 @@ def job_cancel_unfilled_buy_orders() -> None:
             log.warning("14:40撤买单：保留不撤 %s order_id=%s [%s]", ts_code, order_id, label)
             continue
         remark = str(_pick(o, _remark_names, "")).strip()
-        if not remark.startswith(OWN_BUY_PREFIXES):
+        if not in_ledger and not remark.startswith(OWN_BUY_PREFIXES):
             kept_foreign += 1
             log.info("14:40撤买单：非本系统委托，保留不撤 %s order_id=%s remark=%r（手动/申购/第三方）",
                      ts_code, order_id, remark[:20])

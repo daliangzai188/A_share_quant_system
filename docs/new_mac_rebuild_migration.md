@@ -270,6 +270,9 @@ py -3.11 scripts\install_windows_runtime_guard.py --status
 
 安装过程只立即启动防休眠任务，不立即启动交易兜底任务或 daemon。
 不使用管理员 `Highest`，不禁用锁屏、密码认证或 Windows Update。
+Windows Update 装好更新、等着重启时，推送转发程序会推送“🔁 虚拟机Windows在等重启”，之后每周五 15:30 再提醒一次，直到重启完成
+（2026-12-23 起，`qmt_native_phase0/qmt_notify_forwarder.py` 的 `watch_restart`）。安排在周末白天、用户在场时重启：QMT 要重新输入登录密码，
+重启后核对推送转发、QMT 策略和账户都已恢复。
 旧 `configure_windows_session_stability.ps1` 是历史处理，当前安装器已取消调用，不能作为新机设置步骤。
 检查 `%LOCALAPPDATA%\A_System\runtime_tools\session_awake_status.json`：`status=AWAKE`、`execution_state=0x80000001`、API 返回非零。
 `--status` 会识别旧任务动作、权限、执行时限和旧私有代码，返回 `OUTDATED`，避免仅凭同名任务误判为已配置。

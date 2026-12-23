@@ -461,6 +461,55 @@ def _l_missing_triggers(
     return triggers
 
 
+def _m_missing_triggers(
+    m_reference: Any,
+    l_reference: Any,
+    m_buys: Mapping[str, Sequence[Mapping[str, Any]]],
+    l_buys: Mapping[str, Sequence[Mapping[str, Any]]],
+    history: Sequence[Mapping[str, Any]],
+    actual: Mapping[tuple[str, str], str],
+    ace_plan_codes: Mapping[str, Iterable[str]] | None,
+    *,
+    start: str,
+    end: str,
+    blocked_c_codes: Mapping[str, set[str]] | None = None,
+) -> list[ReviewTrigger]:
+    """M漏单（ACE+M+L，2026-12-23起）：ACE当天没有计划、买入和持仓，账户里也没有M旧仓，候选里有能买的，实盘却没买M。
+
+    候选按排名跳过ST、公告判红、L当天首选/买入/持有的、停牌和开盘封涨停的。候选单或L首选重算不出来的这天不报
+    （不能确定就不算漏单）；先看账户和ACE计划，确实该轮到M的日子才重算候选单。
+    """
+
+    days = getattr(m_reference, "buy_days", None)
+    if days is None:
+        return []
+    ace_days = {day for day, _ in actual} | {day for day, codes in (ace_plan_codes or {}).items() if codes}
+    triggers: list[ReviewTrigger] = []
+    for day in days(start, end):
+        held = _held_from_before(history, day)
+        if m_buys.get(day) or day in ace_days or any(b["leg"] != L_LEG for b in held):
+            continue
+        candidates, error = _m_reference_for(m_reference, day)
+        l_first, l_error = _l_reference_for(l_reference, day)
+        if error or l_error:
+            continue
+        avoid = {b["code"] for b in (*held, *l_buys.get(day, ()))} | {_text((l_first or {}).get("ts_code"))}
+        for candidate in candidates:
+            code = _text(candidate.get("ts_code"))
+            open_price, limit_up = _positive(candidate.get("buy_open")), _positive(candidate.get("buy_limit_up"))
+            if (not code or code in avoid or is_st_name(_text(candidate.get("name")))
+                    or _c_forbidden(blocked_c_codes or {}, day, code)
+                    or open_price is None or limit_up is None or open_price >= limit_up - 1e-6):
+                continue
+            triggers.append(ReviewTrigger(
+                f"alignment:m_missing:{day}:{code}", "实盘执行",
+                f"{day}方案甲空闲，M候选{code}开盘没封涨停，实盘没有买M（漏单、没成交、可用额度不够买一手，"
+                f"或收盘数据没核对通过）；{_RECOMPUTED_NOTE}",
+            ))
+            break
+    return triggers
+
+
 def alignment_triggers(
     replay: pd.DataFrame,
     live: pd.DataFrame,
@@ -481,7 +530,7 @@ def alignment_triggers(
     ace_m_l_start有值：从这个行动日起按ACE+M+L口径（2026-11-26），在ACE+M的检查上另加：
     - L：不买ST；只买l_reference(买入日)给出的首选、买不到不递补；不买ACE当天计划/买入/持有或M仍持有的股票；
       前一笔L没卖完不买；一天最多一只；首选开盘没封涨停却没买报漏单（参照能列出买入日时）。
-    - M：ACE当天有计划或持有ACE时M不开仓；不买L当天买入或持有的股票。
+    - M：ACE当天有计划或持有ACE时M不开仓；不买L当天买入或持有的股票；轮到M、候选里也有能买的却没买，报漏单（2026-12-23起）。
     l_reference(买入日)返回 {"status": "OK"或"ERROR", "error": 原因, "first": {"ts_code", "buy_open",
     "buy_limit_up"}或None}（src.strategy_l_reference.LReference）；拿不到首选时相关的那一笔报“没有被检查”。
     逐笔对账只在QMT外的每日检查里做（QMT里收盘流水线⑬的对账起始日留空），L的历史首选也只在QMT外读得到。
@@ -497,7 +546,7 @@ def alignment_triggers(
     - M：不买ST；买的必须在m_reference(买入日)给出的候选单里，且排在它前面的候选
       都有不买的理由（ACE的股票、开盘就涨停、停牌、钱不够一手）；不买ACE当天买入或
       持有的股票；前一笔M没卖完不买；一天最多买一只。M停手日照常买，不算违规。
-      M“该买没买”不检查。
+      ACE+M时期M“该买没买”不检查。
     m_reference(买入日)返回 {"status": "OK"或"ERROR", "error": 原因,
     "candidates": [{"ts_code", "name", "buy_open", "buy_limit_up"}, ...按排名先后]}；
     拿不到候选单时，相关的那一笔报“没有被检查”，不当成没问题。
@@ -628,6 +677,9 @@ def alignment_triggers(
     if l_start:
         triggers.extend(_l_missing_triggers(
             l_reference, l_buys, history, actual, ace_plan_codes,
+            start=max(str(start), l_start), end=str(end), blocked_c_codes=blocked))
+        triggers.extend(_m_missing_triggers(
+            m_reference, l_reference, m_buys, l_buys, history, actual, ace_plan_codes,
             start=max(str(start), l_start), end=str(end), blocked_c_codes=blocked))
     return triggers
 

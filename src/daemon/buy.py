@@ -373,7 +373,7 @@ def _execute_orders_inprocess(
     with _qmt_lock:
       try:
         adapter = _qmt_get(broker_cfg)
-        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
+        account = adapter.query_account()
         if "side" in planned_orders.columns:
             _sell_codes = set(
                 planned_orders.loc[planned_orders["side"].astype(str).str.upper() == "SELL", "ts_code"]
@@ -384,6 +384,7 @@ def _execute_orders_inprocess(
                 # 否则可用股数不足与重复单校验都会拒掉平仓单
                 _cancel_own_takeprofit_orders(adapter, _sell_codes)
         positions = adapter.query_positions()
+        account = guard_sizing_equity(account, positions, today_beijing().strftime("%Y%m%d"))
         open_orders = adapter.query_orders()
         ts_codes = sorted(
             planned_orders.get("ts_code", pd.Series(dtype=str))
@@ -899,8 +900,9 @@ def _enqueue_opening_pov_from_plan(
         ts_codes = buy_orders["ts_code"].dropna().astype(str).tolist()
         with _qmt_lock:
             adapter = _qmt_get(broker_cfg)
-            account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
+            account = adapter.query_account()
             positions_live = adapter.query_positions()
+            account = guard_sizing_equity(account, positions_live, today_beijing().strftime("%Y%m%d"))
             quote_map = adapter.get_full_tick(ts_codes) if ts_codes else {}
         if _broker_has_preexisting_strategy_position(positions_live):
             log.warning("🚫 [09:30 POV恢复] 券商仍有本系统旧策略仓，全部新开仓取消。")
@@ -1316,6 +1318,8 @@ def _read_ac_pov_snapshot(broker_cfg, ts_code, deadline):
             return adapter.get_full_tick([ts_code]), account, positions
 
     quotes, account, positions = _read_pov_snapshot(read_slice, deadline)
+    # 每片的硬顶按当时总资产算：读错偏低会误停补仓、误报“超过硬顶”，同样先核对（2026-12-23）。
+    account = guard_sizing_equity(account, positions, today_beijing().strftime("%Y%m%d"))
     return quotes.get(ts_code), account, positions
 
 
@@ -1871,8 +1875,9 @@ def _resubmit_premarket_buy(s: dict[str, Any], broker_cfg: dict, config: dict) -
 
     with _qmt_lock:
         adapter = _qmt_get(broker_cfg)
-        account = guard_sizing_equity(adapter.query_account(), today_beijing().strftime("%Y%m%d"))
+        account = adapter.query_account()
         positions_live = adapter.query_positions()
+        account = guard_sizing_equity(account, positions_live, today_beijing().strftime("%Y%m%d"))
         quote = adapter.get_full_tick([ts_code]).get(ts_code)
 
     if _broker_has_preexisting_strategy_position(positions_live):

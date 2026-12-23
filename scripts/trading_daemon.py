@@ -561,6 +561,8 @@ from src.daemon.jobs import (  # noqa: F401
     job_morning,
     job_opening_buy,
     startup_catchup_opening_buy,
+    startup_catchup_ml,
+    notify_ml_not_started,
     job_cancel_unfilled_buy_orders,
 )
 from src.daemon.scheduler import (  # noqa: F401

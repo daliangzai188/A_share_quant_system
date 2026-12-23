@@ -7,14 +7,15 @@ from __future__ import annotations
 import datetime
 import math
 import time
-from typing import Any
+from typing import Any, Callable
 
 from src.utils.config import load_json_config
 from src.utils.time_utils import now_beijing
 from src.market_rules import order_cancel_allowed
+from src.quote_freshness import OPEN_QUOTE_WAIT_END
 from src.portfolio_ace_m import M_LEG
 from src.daemon.common import PROJECT_ROOT, _fmt_wan, _notify, logger
-from src.daemon.state import _record_live_buy
+from src.daemon.state import _exit_account_fingerprint, _record_live_buy, _trade_intent_store
 from src.daemon.qmt import _qmt_get, _qmt_lock
 
 
@@ -215,3 +216,62 @@ def _settle_ml_auction(item: dict[str, Any], broker_cfg: dict, today_str: str, l
         item["tried"] = []  # 未涨停仍可选中原票，涨停才递补
     item["stage"] = "pov" if filled else "select"
     return True
+
+
+def _adopt_submitted_auction(leg: str, today_str: str) -> dict[str, Any] | None:
+    """报出竞价单之后、存状态之前程序重启：按账本里的原单接回今天的记录，不重报、不重复买（2026-12-23起）。
+
+    没有这一步，09:26 会当成“还没买”重新选股补满目标，竞价单成交后就买了两遍。目标金额只认原单冻结的金额
+    （不超过原来的预算），竞价没成交时照常回到开盘选股、重新定仓。
+    """
+    rows = [row for row in _trade_intent_store().list_active_intents(account_fingerprint=_exit_account_fingerprint(), side="BUY")
+            if row["business_date"] == today_str and row["strategy_leg"] == leg
+            and str(row["source_key"]).startswith(leg + "_AUCTION|") and row["broker_order_id"]]
+    if not rows:
+        return None
+    row = rows[-1]
+    qty, price, order_id = int(row["target_qty"]), float(row["limit_price"]), str(row["broker_order_id"])
+    logger().warning("[%s] 程序重启前已报出竞价单 %s %s %d股 限价%.2f，接回原单，不重复报。", leg, order_id, row["ts_code"], qty, price)
+    return {"ts_code": str(row["ts_code"]), "name": str(row["metadata"].get("name", "")), "signal_date": str(row["signal_date"]),
+            "exit_date": str(row["planned_exit_date"]), "target_amount": qty * price, "stage": "auction",
+            "order_ids": [order_id], "auction_order_id": order_id, "auction_qty": qty, "auction_price": price,
+            "filled_qty": 0, "cost_amt": 0.0, "tried": [], "slice_no": 0, "open_price": 0.0, "done": False}
+
+
+# L、M 补仓单撤单后最多再等多久拿最终成交数：撤单请求受理不代表已撤（同 A/C 补仓）。
+# 开盘阶梯挂单在下一片前15秒撤（LADDER_HOLD_MARGIN_SECONDS），12秒内等完，不耽误 09:35:10 那一片。
+REFILL_CANCEL_CONFIRM_SECONDS = 12
+
+
+def _refill_slice_failed(leg: str, item: dict[str, Any], exc: Exception, orders_before: int) -> bool:
+    """L、M 补仓某一片出错：只放弃这一片，单号、片数、已成交照常保存，下一片继续（2026-12-23起，同 A/C）。
+
+    以前整个补仓线程直接停掉，只写一行日志：剩余买入没了没人知道，已成交的部分也要等重启才记账。
+    返回 True：开盘头一分钟、这一片还没报出委托，几秒后就重试，不算一片。连续两片出错才推送。
+    """
+    retry = len(item.get("order_ids") or []) == orders_before and now_beijing().time() < OPEN_QUOTE_WAIT_END
+    logger().error("[%s POV] %s 这一片执行出错，进度已保留，%s：%s", leg, item.get("ts_code", ""),
+                   "几秒后重试" if retry else "下一片继续", exc)
+    if retry:
+        item["open_quote_pending"] = True
+        return True
+    item["slice_errors"] = int(item.get("slice_errors", 0) or 0) + 1
+    item["error_streak"] = int(item.get("error_streak", 0) or 0) + 1
+    if item["error_streak"] == 2:
+        _notify("system_error", f"⚠️ {leg}开盘补仓连续两片出错",
+                f"{item.get('ts_code', '')} {item.get('name', '')}：{exc}。系统每5分钟继续试，10:30收口；已成交的部分照常记账。",
+                level="timeSensitive")
+    return False
+
+
+def _refill_thread_stopped(leg: str, exc: Exception, finalize: Callable[[str], None]) -> None:
+    """L、M 补仓线程意外停止：按已确认的成交收口（只记账，不再下单），推送并打电话（同 A/C）。"""
+    logger().error("[%s POV] 线程异常退出：%s", leg, exc)
+    try:
+        finalize("补仓线程异常退出，按已成交收口")
+        tail = "已成交的部分已记账，按计划卖出。"
+    except Exception as again:
+        logger().error("[%s POV] 异常退出后收口也失败，重启后会按已成交补记：%s", leg, again)
+        tail = "已成交的部分还没记账，程序重启后会自动补记，请告诉 Claude 核对。"
+    _notify("system_error", f"❌ {leg}开盘补仓线程异常", f"{leg}补仓线程出错停止：{exc}。剩余买入已停止，今天仓位可能不满。{tail}",
+            level="critical", call=True)

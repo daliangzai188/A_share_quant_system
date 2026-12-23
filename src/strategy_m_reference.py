@@ -97,6 +97,10 @@ class MReference:
             self._days = sorted(set(d for d in days if len(d) == 8))
         return self._days
 
+    def buy_days(self, start: str, end: str) -> list[str]:
+        """start~end 的交易日，供“M该买没买”逐日核对（2026-12-23起）。"""
+        return [day for day in self.open_days() if str(start) <= day <= str(end)]
+
     def _daily_frame(self, day: str) -> pd.DataFrame:
         if day in self._daily:
             self._daily.move_to_end(day)
