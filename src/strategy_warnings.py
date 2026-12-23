@@ -17,6 +17,8 @@ M早期提醒（初级，2026-11-24用户要求，src.review_triggers.m_early_tr
 M单独按规则（初级，2026-12-10用户同意，src.review_triggers.m_solo_early_triggers）：新框架里M只在ACE空闲时开，
 组合回放里的M常常几个月一笔不开，上面的M早期提醒跟着停住、看不到M信号本身变差；这里另按M自己的规则单独走一遍
 （不管ACE、L占不占用），同样两条线（strategy_warnings.ace_m_l.m_solo_early），只推送，不影响交易、不改M规则。
+2026-12-23年度复核（用户同意）起，新框架M的中级警告（最近12个月转负）和日报“策略体检”的M也看这份单独回放：组合内的
+“最近12个月”以最后一笔为终点，M几个月不开仓时停在旧数字上，既会误报也会漏报。旧框架ACE+M仍看组合内。
 """
 from __future__ import annotations
 
@@ -329,8 +331,12 @@ def compute_metrics(
     ace_equity: pd.Series,
     live_trades: pd.DataFrame,
     settings: WarningSettings,
+    m_solo: Sequence[tuple[str, float]] = (),
 ) -> dict[str, Any]:
-    """三级警告用到的全部数值（也写进状态文件和周报）。"""
+    """三级警告用到的全部数值（也写进状态文件和周报）。
+
+    m_solo：M单独按规则的逐笔（m_solo_trades），只有新框架用：M的“最近12个月”看它，不看组合内的M。
+    """
 
     legs = leg_trades(shadow["legs"], cost=settings.trade_cost)
     metrics: dict[str, Any] = {"legs": {}}
@@ -347,7 +353,8 @@ def compute_metrics(
         return sorted(zip(part["action_date"].astype(str), part["ret"].astype(float)))
 
     m_rows = family_rows("M")
-    metrics["legs"]["M"] = trailing_return(m_rows, window_days=settings.window_days, min_trades=settings.min_trades)
+    metrics["legs"]["M"] = trailing_return(m_solo if new else m_rows, window_days=settings.window_days,
+                                           min_trades=settings.min_trades)
     m_recent = m_recent_stats(m_rows, settings.m_early, replay_name)
     if m_recent is not None:
         metrics["m_recent"] = m_recent
@@ -431,6 +438,8 @@ def warning_triggers(metrics: Mapping[str, Any], settings: WarningSettings) -> l
         if value is None:
             continue
         label = "%s腿单独按规则" % leg if leg not in ("M", L_LEG) else "%s按规则" % leg
+        if leg == "M" and settings.framework == FRAMEWORK_ACE_M_L:
+            label = "M单独按规则（不管ACE、L占不占用）"
         if leg in final and below_historical_line(value, final[leg]):
             final_scopes.append(leg)
             triggers.append(_trigger(TIER_FINAL, leg, "warn3:leg:%s" % leg,
@@ -699,13 +708,14 @@ def run_strategy_warnings(
     ace_equity, _ace_trades = replay_ace_m(days, plans, ace_allowed, {}, outcome, use_m=False,
                                            ace_halted_weight=0.0, **fees)
     solo = None
-    if settings.m_solo_early:   # 在save()之前算，单独走M用到的买卖结果也进缓存
-        solo = m_recent_stats(m_solo_trades(days, candidates, outcome, commission_rate=fees["commission_rate"],
-                                            transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"]),
-                              settings.m_solo_early, "M单独")
+    solo_rows: list[tuple[str, float]] = []
+    if settings.m_solo_early or l_picks is not None:   # 在save()之前算，单独走M用到的买卖结果也进缓存
+        solo_rows = m_solo_trades(days, candidates, outcome, commission_rate=fees["commission_rate"],
+                                  transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"])
+        solo = m_recent_stats(solo_rows, settings.m_solo_early, "M单独")
     save()
     report_shadow = warning_shadow_as_of(shadow, str(today)) if l_picks is not None else shadow
-    metrics = compute_metrics(report_shadow, health, live_equity, ace_equity, live_trades, settings)
+    metrics = compute_metrics(report_shadow, health, live_equity, ace_equity, live_trades, settings, solo_rows)
     metrics["signals"] = dict(signal_activity(shadow["legs"], candidates, days, l_picks), line=settings.signal_gap_days)
     if solo is not None:
         metrics["m_solo_recent"] = solo

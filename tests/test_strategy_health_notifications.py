@@ -347,7 +347,7 @@ def test_new_framework_l_missing_is_unknown_and_joins_the_existing_review_report
     assert "L：样本数据缺失，健康状态未知" in triggers[0].detail
     report = daily_report.build_daily_report(DAY, triggers, {}, {}, {}, daily_report.value_lines(values))
     assert report["level"] == "review" and "一切正常" not in report["title"]
-    assert "M、L为ACE+M+L组合内回放" in report["body"]
+    assert "M单独按规则回放（不管ACE、L占不占用），L为ACE+M+L组合内回放" in report["body"]
 
 
 def test_new_framework_valid_l_is_reported_without_creating_a_failure(monkeypatch):
@@ -357,7 +357,7 @@ def test_new_framework_valid_l_is_reported_without_creating_a_failure(monkeypatc
     values["strategy_health_context"] = helper(_context_config(framework=FRAMEWORK_ACE_M_L), DAY,
                                                values["warnings"], "", triggers)
     assert triggers == [] and "规则复利+12.5%" in _leg_line(values, "L")
-    assert "M、L为ACE+M+L组合内回放" in "\n".join(_details(values))
+    assert "M单独按规则回放（不管ACE、L占不占用），L为ACE+M+L组合内回放" in "\n".join(_details(values))
     factory.assert_not_called()
 
 

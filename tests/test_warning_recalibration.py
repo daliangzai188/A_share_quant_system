@@ -55,6 +55,16 @@ def test_thresholds_match_frozen_production_replay(reference):
     assert (~flags.loc[flags.date.between(*reference["window"]), "allowed"]).sum() == reference["stop_days"]
 
 
+def test_m_middle_reference_describes_the_solo_replay(reference):
+    """2026-12-23 起新框架 M 的中级线看单独回放：历史上从没转负，配置里的说明要和冻结结果是同一组数字。"""
+    solo, combo = reference["m_solo"], reference["family_M"]
+    day, lowest = solo["min_12m"]
+    assert solo["negative_windows"] == 0 and lowest > 0 and solo["windows"] > combo["windows"]
+    text = CONFIG["strategy_warnings"]["ace_m_l"]["reference"]["middle_M"]
+    assert "M 单独按规则历史 %d 个有效窗口没有一个为负" % solo["windows"] in text
+    assert "最低 %+.2f%%（%s-%s-%s）" % (lowest * 100, day[:4], day[4:6], day[6:]) in text
+
+
 def test_individual_legs_reproduce_frozen_extremes_from_plan_files(reference):
     assert "leg_E" not in reference
     assert not (GOLDEN / "plans_E.csv").exists()

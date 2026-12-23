@@ -286,15 +286,18 @@ def test_rule_metrics_keep_m_and_l_separate_and_daily_health_labels_the_new_repl
                            for leg, ret in (("M", 0.01), ("L", -0.02)) for day in days])
     nav = pd.Series([1.0, 1.05], index=[days[0], DAY])
     shadow = {"legs": {leg: pd.DataFrame() for leg in ("A", "C")}, "nav": nav}
-    metrics = compute_metrics(shadow, None, nav, nav, trades, settings)
-    assert metrics["legs"]["M"]["value"] == pytest.approx(1.01 ** 10 - 1)
+    solo = [(day, 0.03) for day in days]
+    metrics = compute_metrics(shadow, None, nav, nav, trades, settings, solo)
+    # 2026-12-23年度复核起，M的最近12个月看单独按规则；组合内M的近况（m_recent）照旧
+    assert metrics["legs"]["M"]["value"] == pytest.approx(1.03 ** 10 - 1)
+    assert metrics["m_recent"]["window_return"] == pytest.approx(1.01 ** 10 - 1)
     assert metrics["legs"]["L"]["value"] == pytest.approx(0.98 ** 10 - 1)
     assert metrics["m_recent"]["streak"] == 0 and metrics["l_recent"]["streak"] == 10
     assert metrics["l_recent"]["replay"] == "ACE+M+L"
     details = strategy_health_details({"warnings": metrics, "strategy_health_context": {
         "signal_date": DAY, "enabled": True, "min_trades": 10, "window_days": 365}})
     assert any(line.startswith("L：") and "有效收益10笔" in line for line in details)
-    assert "M、L为ACE+M+L组合内回放" in details[-1]
+    assert "M单独按规则回放（不管ACE、L占不占用），L为ACE+M+L组合内回放" in details[-1]
 
 
 @pytest.mark.parametrize("leg,trigger_fn", [("M", m_early_triggers), ("L", l_early_triggers)])

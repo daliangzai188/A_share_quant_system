@@ -12,10 +12,11 @@
 计算内容（全部用生产函数，不另写一套规则）：
 - A/C 各腿单独按规则（每笔扣 0.2%）最近 12 个月收益：以每一笔为终点逐个算，取最差（终极线）和 5% 分位（参考）；
   E 于 2026-12-18 删除，不再有 E 的中级、终极线；
-- M、L：组合回放里按规则最近 12 个月收益的最低值（M 中级线固定为 0，L 中级线取第 5 百分位）；
+- L：组合回放里按规则最近 12 个月收益的第 5 百分位（中级线）；组合回放里的 M 也一并给出，只作参考；
 - 早期提醒：M、L 按规则最长连亏笔数、最近 10 笔逐笔连乘的最差值；
 - M 单独按规则（2026-12-10 加）：不管 ACE、L 占不占用、按 M 自己的规则单独走（src.strategy_warnings.m_solo_trades），
-  同样取最长连亏笔数和最近 10 笔逐笔连乘的最差值（strategy_warnings.ace_m_l.m_solo_early）；
+  同样取最长连亏笔数和最近 10 笔逐笔连乘的最差值（strategy_warnings.ace_m_l.m_solo_early）；2026-12-23 起新框架 M 的
+  中级线（固定为 0）也看这份单独回放的最近 12 个月收益，这里给出它的历史最低值；
 - 组合（按成本记账）历史最深回撤（中级线）；影子账（A/C，不停手）历史最深回撤（终极线）；
 - 组合最近 12 个月比只用 ACE 落后的最长连续交易日数（参考）；信号断流：2020-04-21 以后最长连续没有任何信号的行动日数；
 - 新框架另核对：生产算出的方案甲停手日与研究回放输入（--research-inputs，可选）逐日对照。
@@ -346,8 +347,12 @@ def compute(args, root: Path, tmp: Path) -> dict:
     solo = m_solo_trades(days, candidates, outcome, commission_rate=fees["commission_rate"],
                          transfer_rate=fees["transfer_rate"], stamp_schedule=fees["stamp_schedule"])
     save()
+    # 2026-12-23年度复核起，新框架M的中级线（最近12个月转负）看这份单独回放；线固定为0，这里给出历史最低和窗口数
+    solo_series = trailing_series(solo, **window)
     out["m_solo"] = dict(early_stats(solo, int(warning.m_solo_early.get("window_trades", 10))),
-                         last_trade=solo[-1] if solo else None)
+                         last_trade=solo[-1] if solo else None,
+                         min_12m=min(solo_series, key=lambda x: x[1]) if solo_series else None,
+                         negative_windows=sum(1 for _d, v in solo_series if v < 0), windows=len(solo_series))
     out["combo_drawdown"] = deepest_drawdown(live)
     out["shadow_drawdown"] = deepest_drawdown(nav[[str(d) >= warning.replay_start for d in nav.index]])
     out["longest_behind_ace_only"] = longest_behind(live, ace_only, warning.relative_window)

@@ -245,9 +245,11 @@ def strategy_health_details(values: Mapping[str, Any]) -> list[str]:
             if gap:
                 line = line.rstrip("。") + "；" + gap + "，健康状态未知。"
         lines.append(line)
+    # 2026-12-23年度复核起，新框架的M看单独按规则（组合里M常几个月不开，数字会停住）
     lines.append("口径：A/C各腿独立规则回放，%s，均非实盘成交收益。"
                  "本项供复核，不自动调整仓位。" % (
-                     "M、L为ACE+M+L组合内回放" if _new_framework(warnings) else "M为ACE+M组合内回放"))
+                     "M单独按规则回放（不管ACE、L占不占用），L为ACE+M+L组合内回放" if _new_framework(warnings)
+                     else "M为ACE+M组合内回放"))
     return lines
 
 

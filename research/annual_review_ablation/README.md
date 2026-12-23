@@ -53,5 +53,7 @@ PYTHONDONTWRITEBYTECODE=1 ~/A_System_Rebuild/main_venv/bin/python research/annua
 ## 下次用之前要注意
 
 - 逐个去掉的条件清单（`ablate_ace.py`、`ablate_m.py`、`audit_*.py` 里）是按 2026-11-13 的现行规则写的；规则改过，先改清单。
+- 2026-12-23 年度复核按当时的现行规则（A/C、M、L，删除 E，含 A 缩量限仓和公告红色排除）另写了一套，判定规则不变，在 git 外
+  `~/A_System_复核/2026-12-23_年度复核提前/脚本/`（`5_逐个去掉.py`、`6_规律性.py`、`7_L检验.py`、`8_M检验.py`），下次复核优先从那一套改。
 - M 的两项检验和 `research_inputs.pkl` 用的是 M 研究面板（行情截至 2026-11-10）。要用新数据，得先重建面板和 ACE 输入，
   脚本和步骤见 `research/ace_m_benchmark/README.md`“用新数据重跑”（2026-11-23 移入 git，用 11-10 数据重建与原输入核对一致）。

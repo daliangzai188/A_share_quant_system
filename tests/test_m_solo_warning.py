@@ -1,5 +1,6 @@
 """M单独按规则（2026-12-10用户同意，初级=临时复核，只推送）：新框架里M只在ACE空闲时开，组合内的M早期提醒常停住；
-另按M自己的规则单独走（不管ACE、L占不占用），连亏超过上线前最长、最近10笔低于上线前最差就提醒。"""
+另按M自己的规则单独走（不管ACE、L占不占用），连亏超过上线前最长、最近10笔低于上线前最差就提醒。
+2026-12-23年度复核起，新框架M的中级警告（最近12个月转负）和日报“策略体检”的M也看这份单独回放。"""
 from __future__ import annotations
 
 import json
@@ -12,9 +13,15 @@ import pytest
 import src.ace_m_replay as replay_module
 import src.strategy_m_reference as reference_module
 import src.strategy_warnings as warnings_module
-from src.daily_report import value_lines
+from src.daily_report import strategy_health_details, value_lines
 from src.review_triggers import REVIEW_ACTION, m_early_triggers, m_solo_early_triggers
-from src.strategy_warnings import load_warning_settings, m_recent_stats, m_solo_trades
+from src.strategy_warnings import (
+    compute_metrics,
+    load_warning_settings,
+    m_recent_stats,
+    m_solo_trades,
+    warning_triggers,
+)
 from src.trading_fees import stamp_tax_rate_for_date
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -169,7 +176,54 @@ def test_run_strategy_warnings_reports_solo_m_and_caches_its_outcomes(monkeypatc
     assert solo["trades"] == 6 and solo["streak"] == 6 and solo["replay"] == "M单独"
     assert solo["as_of"] == DAYS[10] and solo["max_loss_streak"] == 5
     assert metrics["m_recent"]["trades"] == 0   # 组合内M一笔没开，原来的M早期提醒看不到
+    # M的“最近12个月”也是单独回放的6笔（不足10笔不判断），不是组合内的0笔
+    assert metrics["legs"]["M"] == {"value": None, "trades": 6, "as_of": DAYS[10]}
     keys = [t.key for t in triggers]
     assert "m_solo_early:streak" in keys and not any(k.startswith("m_early:") for k in keys)
     cache = json.loads((tmp_path / "warn_ret5.json").read_text(encoding="utf-8"))
     assert cache["outcomes"]["DOWN.SZ|%s" % DAYS[2]] == [DAYS[3], 10.0, -0.02]
+
+
+def _m_metrics(framework, combo_ret, solo_ret):
+    config = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
+    settings = load_warning_settings(dict(config, portfolio_framework=framework))
+    days = pd.bdate_range("2026-11-02", periods=12).strftime("%Y%m%d").tolist()
+    trades = pd.DataFrame({"action_date": days[:10], "family": ["M"] * 10, "ret": [combo_ret] * 10})
+    nav = pd.Series([1.0, 1.0], index=[days[0], days[-1]])
+    shadow = {"legs": {leg: pd.DataFrame() for leg in ("A", "C")}, "nav": nav}
+    metrics = compute_metrics(shadow, None, nav, nav, trades, settings, [(d, solo_ret) for d in days])
+    return metrics, [t for t in warning_triggers(metrics, settings) if t.scope == "M"]
+
+
+def test_new_framework_m_middle_line_follows_solo_replay():
+    """组合内M亏、单独赚：不报；组合内M赚、单独亏：照报。组合内的数字停在最后一笔，不能再拿来判断M。"""
+    metrics, found = _m_metrics("ace_m_l", -0.02, 0.01)
+    assert found == [] and metrics["legs"]["M"]["trades"] == 12
+    assert metrics["legs"]["M"]["value"] == pytest.approx(1.01 ** 12 - 1)
+    metrics, found = _m_metrics("ace_m_l", 0.02, -0.01)
+    assert [t.key for t in found] == ["warn2:leg:M"] and found[0].tier == 2
+    assert found[0].detail.startswith("M单独按规则（不管ACE、L占不占用）最近12个月收益-11.4%（12笔")
+    assert "低于中级线+0.0%" in found[0].detail
+    details = strategy_health_details({"warnings": metrics, "strategy_health_context": {
+        "signal_date": metrics["legs"]["M"]["as_of"], "enabled": True, "min_trades": 10, "window_days": 365}})
+    assert any(line.startswith("M：规则复利-11.4%，有效收益12笔") for line in details)
+    assert "M单独按规则回放（不管ACE、L占不占用），L为ACE+M+L组合内回放" in details[-1]
+
+
+def test_old_framework_m_middle_line_still_uses_combo_replay():
+    metrics, found = _m_metrics("ace_m", -0.02, 0.01)
+    assert metrics["legs"]["M"]["trades"] == 10 and [t.key for t in found] == ["warn2:leg:M"]
+    assert found[0].detail.startswith("M按规则最近12个月收益")
+    metrics, found = _m_metrics("ace_m", 0.02, -0.01)
+    assert found == [] and metrics["legs"]["M"]["value"] == pytest.approx(1.02 ** 10 - 1)
+
+
+def test_new_framework_without_solo_rows_reports_no_sample_instead_of_combo_numbers():
+    """没传单独回放时不许悄悄拿组合内的数字顶上：按0笔显示，日报写暂无法评估。"""
+    config = json.loads((ROOT / "config/config.json").read_text(encoding="utf-8"))
+    settings = load_warning_settings(dict(config, portfolio_framework="ace_m_l"))
+    nav = pd.Series([1.0, 1.0], index=DAYS[:2])
+    trades = pd.DataFrame({"action_date": DAYS[:10], "family": ["M"] * 10, "ret": [-0.02] * 10})
+    shadow = {"legs": {leg: pd.DataFrame() for leg in ("A", "C")}, "nav": nav}
+    metrics = compute_metrics(shadow, None, nav, nav, trades, settings)
+    assert metrics["legs"]["M"] == {"value": None, "trades": 0, "as_of": ""}
