@@ -50,6 +50,13 @@ def main():
     for d in (root, local, logs):
         os.makedirs(d)
     open(os.path.join(root, '.env'), 'w').write('BARK_URL=http://127.0.0.1:%d/KEY\n' % server.server_port)
+    # 12-23 起交易日历剩得不多会推送一次提醒：给临时目录放一份够用的日历（从明天起，今天不算交易日，
+    # 停摆报警就固定用平时的10分钟，不受跑测试的时刻影响）
+    calendar_dir = os.path.join(root, 'data', 'raw')
+    os.makedirs(calendar_dir)
+    days = [(datetime.date.today() + datetime.timedelta(days=i)).strftime('%Y%m%d') for i in range(1, 121)]
+    with open(os.path.join(calendar_dir, 'trade_calendar.csv'), 'w', encoding='utf-8') as f:
+        f.write('exchange,cal_date,is_open,pretrade_date\n' + ''.join('SSE,%s,1,\n' % d for d in days))
     env = dict(os.environ, A_SYSTEM_ROOT=root, LOCALAPPDATA=local)
     day1 = os.path.join(logs, 'XtClient_FormulaOutput_20261022.log')
 

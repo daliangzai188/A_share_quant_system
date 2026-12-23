@@ -19,6 +19,7 @@ Python 里全自动运行。切换步骤见 `切换上线手册_QMT原生版.md`
 | `inqmt/qn_native.py`、`native_limit_reconstruct.py` | QMT 原生行情：日线、涨停池、连板 |
 | `inqmt/replacements/` | 替换的流水线步骤：①原生采集、⑤跳过、⑬增量停手 |
 | `inqmt/test_*.py`、`inqmt/run_regression.sh` | 回归测试（Python 3.6 + 模拟 QMT） |
+| `inqmt/run_vday.py`、`inqmt/run_sellday.py` | 虚拟时钟下的整日演练（选股、买入）和卖出日演练（止盈、14:55平仓、跌停、混仓、隔夜接着卖） |
 
 ## 不在 Git 里的东西
 

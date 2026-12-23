@@ -165,11 +165,15 @@ def close_ref_feeds(start, end):
     return days, feeds
 
 
-def main():
-    path, start, end, speed, out = sys.argv[1], sys.argv[2], sys.argv[3], float(sys.argv[4]), sys.argv[5]
-    clock = qn_vclock.QnVirtualClock(bj_epoch(start), speed)
-    kv = {}
-    C = VMarket(clock)
+def main(argv=None, kv=None, market=VMarket, prepare=None, paper=None, finish=None, speed_at=None, precise=False):
+    """卖出日演练（run_sellday.py，2026-12-23）共用这里的虚拟时钟、守卫和主循环，差别从参数传入；都不传时和原来一样：
+    kv 上一段演练留下的状态，market 行情，prepare(ns) 启动前装种子，paper(模拟券商类, 时钟) 换模拟券商，finish(ns, host) 停止前核对，
+    speed_at('HHMMSS') 按虚拟时刻给倍速，precise 等待按虚拟时间精确换算（见 qn_vclock 的 slices）。"""
+    argv = argv or sys.argv[1:]
+    path, start, end, speed, out = argv[0], argv[1], argv[2], float(argv[3]), argv[4]
+    clock = qn_vclock.QnVirtualClock(bj_epoch(start), speed, precise)
+    kv = {} if kv is None else kv
+    C = market(clock)
     if os.environ.get('QN_TEST_GUARD_READ_CSV'):
         # QMT 2.1.33: the name pandas.read_csv refuses every call, even on an in-memory buffer.
         class _guard_funcwrap(object):
@@ -205,6 +209,8 @@ def main():
         return ref_feeds[ready[-1]] if name == 'CloseRef' else '%s 16:00:00' % ready[-1]
     ns['QN_CLOSE_REF_READER'][0] = close_ref_reader
     print('drill: Tushare close references for %s' % ','.join(sorted(ref_feeds)), flush=True)
+    if prepare is not None:
+        prepare(ns)
     blocked = []
     if os.environ.get('QN_TEST_GUARD_FILES'):
         # QMT 2.1.33 replaces open / io.open / os.open / os.remove with guards (_guard_filefunc). Refuse
@@ -242,7 +248,7 @@ def main():
         rec.created = clock.now()
         return rec
     logging.setLogRecordFactory(factory)
-    real_paper = ns['QnPaperBroker']
+    real_paper = ns['QnPaperBroker'] if paper is None else paper(ns['QnPaperBroker'], clock)
 
     fault = os.environ.get('QN_TEST_PASSORDER_FAULT', '')  # raise | silent: the first order only
     faults = []
@@ -312,6 +318,8 @@ def main():
     while clock.now() < end_epoch:
         # real time while any pipeline script runs (their production timeouts are wall-clock budgets)
         busy = any(p.poll() is None for p in list(ns['QN_PROCESSES'].values()))
+        if speed_at is not None:
+            fast = speed_at(dt.datetime.fromtimestamp(clock.now(), BJ).strftime('%H%M%S'))
         with speed_lock:
             clock.set_speed(1.0 if busy or bridge_calls[0] else fast)
         ns['a_system_pump'](C)
@@ -328,6 +336,8 @@ def main():
         for line in sorted(set(blocked))[:20]:
             print('  ', line)
     print('broker', host.broker.snapshot()['cash'], host.broker.positions)
+    if finish is not None:
+        finish(ns, host)
     ns['stop'](C)
 
 

@@ -69,8 +69,20 @@ echo "== close ref collect"; (cd inqmt && PYTHONIOENCODING=utf-8 $PY test_close_
 echo "== read_csv guard";  PYTHONIOENCODING=utf-8 $PY inqmt/test_read_csv_guard.py "$S" > "$O/read_csv_guard.txt" 2>&1; grep -E "^[0-9]\. |^RESULT" "$O/read_csv_guard.txt"
 echo "== tracebacks";     grep -c Traceback "$O"/*.txt
 [ -n "$SKIP_DRILL" ] && exit 0
+# 2026-12-23：卖出日演练，原来的整日演练买了不卖，到期卖出这条链路从没在回归里走过。第一段10-16：止盈、14:55平仓、
+# 部分成交、封死跌停、手动混仓；第二段10-19：隔夜跌停的开盘接着卖。和整日演练同时跑，不多花时间
+rm -rf "$O/sellday"; mkdir -p "$O/sellday"
+(for stage in 1 2; do
+  QN_TEST_GUARD_READ_CSV=1 QN_TEST_GUARD_FILES=1 PYTHONIOENCODING=utf-8 $PY inqmt/run_sellday.py "$S" "$O/sellday" $stage > "$O/sellday_$stage.txt" 2>&1
+  echo "sell day stage $stage exit $?" >> "$O/sellday_$stage.txt"
+done) &
+sellday_pid=$!
 echo "== drill 10-13 15:25 -> 10-15 15:15"
 rm -rf "$O/vday"; mkdir -p "$O/vday"
 QN_TEST_GUARD_READ_CSV=1 QN_TEST_GUARD_FILES=1 $PY inqmt/run_vday.py "$S" 202610131525 202610151515 60 "$O/vday" > "$O/vday.log" 2>&1  # QMT 2.1.33 read_csv + file guards on
 echo "drill exit $?"; tail -2 "$O/vday.log"
 echo "drill tracebacks $(grep -c Traceback "$O/vday.log")"
+wait $sellday_pid
+echo "== sell day"
+cat "$O/sellday_1.txt" "$O/sellday_2.txt" | grep -E "^FAIL|^stage|^sell day|^RESULT"
+[ "$(cat "$O/sellday_1.txt" "$O/sellday_2.txt" | grep -c Traceback)" = 0 ] || echo "RESULT FAIL: 卖出日演练里有异常"

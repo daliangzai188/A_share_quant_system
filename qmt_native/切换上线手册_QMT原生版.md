@@ -37,7 +37,7 @@
 
 1. 在主仓库同步工作区：`sh tools/release.sh 导出副本路径 --qmt-check`（只检查），再 `sh tools/release.sh 导出副本路径 --qmt`。
    依次自动：导出副本全量测试和生产链对照标准 → 代码落到同步工作区并推送 → 本目录 `sh deploy.sh auto`：按同步工作区打核心包、
-   生成影子版和实盘版、完整回归（约1.5小时）→ 核对回归是这个核心包、各节通过、整日演练没有异常 → Python 3.6 编译导入 →
+   生成影子版和实盘版、完整回归（约1.5小时，含整日演练和卖出日演练）→ 核对回归是这个核心包、各节通过、两个演练都没有异常 → Python 3.6 编译导入 →
    生成实盘版、接管测试 → 旧实盘文件存进 `qmt_native_phase0/rollback/`、新文件放进 `qmt_native_phase0/` → 核心包提交并发布。
 2. 虚拟机 QMT 里按脚本最后打印的步骤换上新文件（■ → 粘贴 → 编译 → ▶），验收日志和推送；回滚就粘贴 `rollback/` 里的旧文件。
 
@@ -66,7 +66,7 @@
   - 断线类失败（`200000 未建立连接`、`10060`、等待超时、`End of file`）后，下次定时保存等 30 分钟，再失败等 1 小时、2 小时（10-24 是 1、2、4、8 分钟就重试，第 5 次卡死）；只是慢的调用仍按原来的 1 分钟起退避。
   - 引擎每分钟本来就查一次资金账号；宿主顺带读账号对象里名字含 status 的字段（不多调用 QMT），变化时记日志 `trade account status: …`。状态存储能读写时出现过的状态视为“交易服务器可用”；账号显示其他状态时，定时保存一次键值调用都不做（日志 `periodic state saves wait`），恢复后继续（`periodic state saves resume`）。下单前的保存不受影响（失败照旧不下单）。真实断线时字段取什么值还要等下一次断线确认，确认前若字段不变化，这一层不起作用，仍有上面的长退避。
 - 券商限制生效核查（10-27 00:05 QMT 重启登录后弹出《关于QMT系统内置Python部分功能调整的通知》，10-24 发布）：重启后 QMT 的 `XtClient_Formula_YYYYMMDD.log` 逐条记录内置 Python 打开的文件（`python open file: …`），账户权限多了 `m_nPythonOpFile` / `m_nPythonConnectNet`；10-22 起一直运行的旧 QMT 进程没有这些记录。我们的程序没有联网记录、没有“非法IP”提示，但每 20 秒的状态行（取后台线程调用栈）经 linecache 读源码，打开了 `C:/A_System/scripts/trading_daemon.py`（虚拟机上旧系统的同名文件），出错信息和警告也会这样读。修复（release 202610262343 起）：源码行一律取策略文件内嵌的源码（`QN_SOURCE_LINES`），其他文件不再从磁盘读源码行；状态行直接读调用栈帧。测试 `inqmt/test_no_disk_reads.py`（模拟虚拟机上存在 `C:\A_System`）：旧版 45 秒读 9 次文件，新版 0 次。部署后核查方法：`XtClient_Formula_YYYYMMDD.log` 里策略启动后不再出现 `python open file: C:/A_System/…`。`rzrkModuleCheckError: py.path` 是 pandas 0.22 每次读写表格时试探可选模块 `py.path`（未安装）被 QMT 模块检查记下，10-24 旧进程里就有，不涉及文件或网络。
-- 停摆报警（QMT 外）：`qmt_notify_forwarder.py` 监视实盘副本（策略文件 `A_SYSTEM_QMT_INNER`）每 20 秒一行的状态行，10 分钟没有就自己推送“🛑 A_System策略已停止输出”，之后每小时提醒一次（23:00–07:00 不提醒），恢复输出时推送“✅ A_System策略已恢复输出”。其他推送都从 QMT 里发出，QMT 卡死时原本完全没有提示。更新转发程序后执行 `Stop-ScheduledTask A_System_QmtNotifyForwarder; Start-ScheduledTask A_System_QmtNotifyForwarder`。
+- 停摆报警（QMT 外）：`qmt_notify_forwarder.py` 监视实盘副本（策略文件 `A_SYSTEM_QMT_INNER`）每 20 秒一行的状态行，10 分钟没有就自己推送“🛑 A_System策略已停止输出”（12-23 起交易日 09:10～09:36、14:50～15:01 两个时段改成 3 分钟），之后每小时提醒一次（23:00–07:00 不提醒），恢复输出时推送“✅ A_System策略已恢复输出”。其他推送都从 QMT 里发出，QMT 卡死时原本完全没有提示。同一个程序还盯两件事（12-23 起）：L 计划生成超过 40 分钟没结束就停掉重来并推送；Windows 装好更新等重启时提前推送。更新转发程序后执行 `Stop-ScheduledTask A_System_QmtNotifyForwarder; Start-ScheduledTask A_System_QmtNotifyForwarder`。
 - 交易开关与 Windows 启停（10-27 起，用户的决定）：用户要求 stop/start 只是“暂停/开始”，QMT 程序保持打开，且打开 QMT 不等于开始交易。QMT 里的策略不能读文件、不能联网，外部指令只能经 Windows 注册表传递：`HKCU\Software\A_System\QmtNative` 的 `Trading` = `run` / `pause`。这属于外部程序控制 QMT 内策略，可能被券商视为绕开限制（也与 AGENTS.md 第 9 条有冲突），合规风险由用户确认承担。
   - QMT 里的 A_SYSTEM 随 QMT 加载，每 2 秒读一次开关：为 `run` 才运行交易守护线程（查账户、跑流水线、下单、推送）；不在 / `pause` / 读不到时只待命。`run`→`pause` 时结束交易守护线程（它启动的流水线脚本随之结束），不做 keeper 式自动重启；QMT、引擎、状态保存、推送转发照常。状态行带 `trading=run|pause`。测试 `inqmt/test_trading_switch.py`。
   - `py -3.11 start_windows.py`：开关设为 `run`（一直有效：QMT 卡住、断线、电脑重启后重新登录也继续，直到 stop），清除 `.manual_stop.json`；QMT 没打开或没登录（看有没有标题含“QMT交易端”的窗口）就提示先打开并登录；登录着就等 QMT 日志里出现 `trading=run` 且交易线程在运行（最多 90 秒），再显示状态、账户/持仓、推送转发。
