@@ -1994,6 +1994,7 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
     buy = plan.get("final_buy") or plan.get("pending_candidate")
     reason = _candidate_notice(buy, plan.get("signal_date"), plan.get("action_date"), preview=occasion == "收盘")
     original = dict(plan, final_buy=buy)
+    announcement_waiting = False
     if reason:
         leg = buy["strategy"]
         plan = dict(plan, final_buy=None, live_sizing=None,
@@ -2014,6 +2015,7 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
             and ace_notice_executable(original, gate_mode)
             and not (original.get("live_sizing") or {}).get("blocked_by_existing_position")
             and _c_candidate_status(buy, plan.get("signal_date"), action)[0] not in ("BLOCK", "UNKNOWN")):
+        announcement_waiting = reason == ANNOUNCEMENT_PENDING
         # 核验恰好在决策链与渲染之间完成时，下一轮重算定仓，不能把旧空计划发出去。
         review_reason = ANNOUNCEMENT_PENDING if not reason and not plan.get("final_buy") else reason
         detail = close_review_reason(plan, buy["strategy"], buy, review_reason)
@@ -2129,6 +2131,9 @@ def _render_open_plan_notice(plan: dict[str, Any], occasion: str, *, recovered: 
                                    plan=budget_plan, framework_kwargs=l_kwargs)
     if cl_preference is not None:
         title = combined_plan_title(title, label, notice_plan, gate_mode, m_first, l_first)
+    if occasion == "早盘" and announcement_waiting:
+        title = title.replace(f"📋 {label}无新开仓计划", f"⚠️ {label}候选公告还没核完，核完才开仓")
+        body = body.replace("本轮未通过开仓核验", "公告还没核完，核完才开仓")
     if m_first and gate_mode == ACE_GATE_FULL and "等晚上龙虎榜" in l_line:
         m_line += "若晚间满足M、L分仓条件，M仓位和金额将重新核定。"
     recovery_title = title

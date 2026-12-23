@@ -99,7 +99,7 @@ def test_rejected_code_fill_is_explicit_even_in_other_legs_and_split_commits(tmp
     buy = _buy(leg, C)
     found = _run(tmp_path, _shadow(), buy, buy, l_first=C)
     assert [t.key for t in found] == [f"alignment:c_blocked:{DAY}:{C}:{leg}"]
-    assert "C公告风险" in found[0].detail
+    assert "公告风险" in found[0].detail
     assert found[0].requires_review
 
 
@@ -131,3 +131,49 @@ def test_risk_cannot_hide_duplicate_plans(tmp_path):
     _archive(tmp_path)
     with pytest.raises(ValueError, match="多个未裁决计划"):
         _run(tmp_path, _shadow(c=[_order(C), _order(OTHER)]))
+
+
+def _red_archive(root, codes, *, stage="PREOPEN", buy=DAY, signal=None, body=None):
+    """盘前公告凭据归档，和转发程序写的 latest.json 同一结构（只留对账用到的字段）。"""
+    from src.candidate_risk import VERSION
+    signal = signal or SIGNAL
+    folder = root / "reports" / "candidate_risk" / signal
+    folder.mkdir(parents=True)
+    receipt = dict(version=VERSION, signal=signal, buy=buy, stage=stage, red={c: ["明确的股票停牌"] for c in codes})
+    (folder / "latest.json").write_text(body or json.dumps({"receipt": receipt}, ensure_ascii=False), encoding="utf-8")
+
+
+def test_red_first_choice_is_not_a_missed_trade_and_frees_the_next_day(tmp_path):
+    shadow = _shadow(a=[_order(C), _order(OTHER, NEXT, LAST)], c=[])
+    assert any(t.key == f"alignment:missing:{DAY}:{C}" for t in _run(tmp_path, shadow))
+    _red_archive(tmp_path, [C])
+    with patch("src.live_alignment.alignment_triggers", return_value=[]) as final:
+        _run(tmp_path, shadow)
+    replay = final.call_args.args[0]
+    assert list(replay[replay.position_opened.eq(True)].ts_code) == [OTHER]
+    assert not any(t.key.startswith(f"alignment:missing:{DAY}") for t in _run(tmp_path, shadow))
+
+
+def test_red_a_does_not_expect_c_and_red_c_behind_a_changes_nothing(tmp_path):
+    shadow = _shadow(a=[_order(OTHER)])       # 同日 A 是 OTHER、C 是 C
+    _red_archive(tmp_path, [OTHER])
+    assert not any("missing" in t.key for t in _run(tmp_path, shadow))  # A 判红后不改选 C
+    second = tmp_path / "second"
+    _red_archive(second, [C])
+    assert [t.key for t in _run(second, shadow)] == [f"alignment:missing:{DAY}:{OTHER}"]
+
+
+def test_buying_a_red_stock_is_reported_and_l_first_choice_is_excused(tmp_path):
+    _red_archive(tmp_path, [OTHER])
+    later = _shadow(c=[_order(C, NEXT, LAST)])
+    assert not any("l_missing" in t.key or OTHER in t.key for t in _run(tmp_path, later, l_first=OTHER))
+    keys = [t.key for t in _run(tmp_path, later, _buy("L", OTHER), l_first=OTHER)]
+    assert f"alignment:c_blocked:{DAY}:{OTHER}:L" in keys
+
+
+@pytest.mark.parametrize("stage,body", [("NIGHT", None), ("PREOPEN", "{坏档")])
+def test_unfinished_or_broken_archive_never_excuses_a_missed_trade(tmp_path, stage, body):
+    _red_archive(tmp_path, [C], stage=stage, body=body)
+    triggers = _run(tmp_path, _shadow(a=[_order(C)], c=[]))
+    assert any(t.key == f"alignment:missing:{DAY}:{C}" for t in triggers)
+    assert any("候选公告风险凭据" in t.detail for t in triggers) == (body is not None)

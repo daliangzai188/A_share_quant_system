@@ -143,7 +143,7 @@ class DataCollector:
         raw = self.limit_list_dir.parent
         if not refresh:
             try:
-                checked_local_pool(raw, day, frame)
+                checked_local_pool(raw, day, frame, strict=True)
                 return
             except (OSError, KeyError, ValueError, TypeError, OverflowError) as exc:
                 self.logger.warning("%s 停复牌证据待补，重新取交易日行情表（%s）", day, type(exc).__name__)

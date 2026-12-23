@@ -858,10 +858,11 @@ def review_candidates(mode: str, runner: dict) -> None:
         return
     stamp = time.time()
     runner['risk_check_at'] = stamp + 60
-    if '0912' <= dt.datetime.fromtimestamp(stamp, BJ).strftime('%H%M') < '1500':
+    # 09:12 后不再取证，只留到 09:30 说明公告没核完、当天不开仓。
+    if '0930' <= dt.datetime.fromtimestamp(stamp, BJ).strftime('%H%M') < '1500':
         return
     from qmt_native_phase0.qn_candidate_review import tick
-    tick(ROOT, BASE, runner, open_dates(), log)
+    tick(ROOT, BASE, runner, open_dates(), log, push=l_push)
 
 
 def run_candidate_risk(mode: str, runner: dict) -> None:

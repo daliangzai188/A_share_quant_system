@@ -41,7 +41,7 @@
 3. `src/limit_source_quality.py` 的 `confirmed_placeholders` 要求同日有唯一的全天停牌记录，无日线及每日指标，无有效封单、涨停或开板记录，价格为零或符合昨收。零价且缺该股限价时，限价表还须覆盖所有有日线的股票。盘中临停、复牌、日期冲突或证据不全均不能据此删行。
 4. 只从 Tushare 的对照副本剔除已证实的占位，原始行情及 QMT 独立数据不动。排除依据随 `suspended_placeholders` 留档并参与连续两次一致性校验。盘后复核使用 `qmt_native_phase0/qn_market_review.py` 的 `_review_limit_copy` 复用同一判定。正常交易股票缺行情时，保留原有拦截和重试。
 5. 对原始 CSV 里沿用昨收价的异常行，`src/data_collector.py` 的 `_collect_halt_evidence` 在采集时把当日限价表、停复牌表和校验值另存到 `data/raw/limit_evidence/YYYYMMDD.json`。已采集的日期也能补证。普通交易日不增加接口请求。取证失败时记录警告并继续采集下一日，不使用失效证据。
-6. `src/data_cleaner.py` 的 `clean_limit_up_by_date`、`scripts/run_strategy_m_signal.py` 的 `run` 和 `src/strategy_m_reference.py` 的 `_signal_candidates` 都调用 `checked_local_pool`。它用当日日线及每日指标重核证据，M 同时检查信号日与前一交易日。缺少证据、校验值不符或发现成交均不能凭该记录排除股票。历史零价占位沿用原有清洗规则。
+6. `src/data_cleaner.py` 的 `clean_limit_up_by_date`、`scripts/run_strategy_m_signal.py` 的 `run` 和 `src/strategy_m_reference.py` 的 `_signal_candidates` 都调用 `checked_local_pool`。它用当日日线及每日指标重核证据，M 同时检查信号日与前一交易日。缺少证据、校验值不符或发现成交均不能凭该记录排除股票。历史零价占位沿用原有清洗规则。 2026-12-23 起，停复牌证据没取到时不再让整天的计算报错：当日日线和每日指标完整、又都没有这只股票，就只剔除这一行并记警告，其余照算；证明不了的仍报错。采集端照样继续补取证据。
 
 在同步目录外的导出副本运行 `python -m pytest -q tests/test_close_placeholder_isolation.py`。测试通过模拟接收器核对发布次数、被剔除的代码和保留的记录，并检查不同候选的核验结果互不干扰。
 
@@ -72,6 +72,9 @@
 换版重启时流水线已经走完的，不再推已解决的“行情快照落后”。
 
 ### 盘中行情落后检查（2026-12-10 起，`src/daemon/quote_watch.py`）
+
+行情时间比收到时间早（超前）时，原地等到该时间再重新取一次价，最多等 3 秒（2026-12-23 起；沪深快照每 3 秒一笔，当天实测最大超前 1.985 秒，
+原来的 2 秒没有余量）。重新取到的仍超前就不用，买入等下一次，平仓交给看门狗。
 
 12-07~12-10 QMT 行情线路连续几天下午落后（12-10 约 14:25 起，收盘后两个小时行情才走了 6 分钟），盘中没人知道。
 现在交易时间（09:31~11:29、13:01~14:57）每分钟取 4 只成交连续的大票的实时行情。连续两次超过 2 分钟或没有可信时间时告警，

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import re
 
@@ -142,13 +143,35 @@ def archive_halt_evidence(raw, day, frame, prices, stops):
     tmp.replace(path)
 
 
-def checked_local_pool(raw, day, frame):
-    """正价占位必须能用当日日线、每日指标与留存的停复牌和限价表再次证明。"""
+def _without_evidence(raw, day, frame):
+    """停复牌证据没取到时，不让一只停牌股拖垮整天的计算：本地日线和每日指标都完整、又都没有这只股票，
+    只剔除这一行并记警告（和零价占位的旧规则同一标准）。证明不了的仍然报错。"""
+    def codes(folder):
+        return checked_day_codes(pd.read_csv(raw / folder / (day + ".csv"), dtype=str,
+                                             usecols=["ts_code", "trade_date"]).to_dict("records"), day)
+
+    traded, basic = codes("daily"), codes("daily_basic")
+    suspects = {str(row["ts_code"]) for row in frame.to_dict("records") if possible_placeholder(row)}
+    if len(traded) < MIN_DAILY_ROWS or not traded.issubset(basic) or suspects & basic:
+        raise ValueError(day + " 涨停源异常，缺少停复牌证据，本地行情也不能证明是停牌占位")
+    remaining = frame.loc[~frame.ts_code.astype(str).isin(suspects)].copy()
+    if remaining.empty:
+        raise ValueError(day + " 排除占位后涨停池为空")
+    logging.getLogger(__name__).warning(
+        "%s 停复牌证据还没取到，只剔除当天没有行情的占位 %s，其余照常计算；下次采集会补取证据",
+        day, "、".join(sorted(suspects)))
+    return remaining
+
+
+def checked_local_pool(raw, day, frame, *, strict=False):
+    """正价占位必须能用当日日线、每日指标与留存的停复牌和限价表再次证明。strict 供采集端判断证据要不要补取。"""
     if not needs_halt_evidence(frame):
         return frame
     path = raw / "limit_evidence" / (day + ".json")
     if not path.is_file():
-        raise ValueError(day + " 涨停源异常，缺少停复牌证据")
+        if strict:
+            raise ValueError(day + " 涨停源异常，缺少停复牌证据")
+        return _without_evidence(raw, day, frame)
     payload = json.loads(path.read_bytes())
     if payload["sha256"] != _evidence_digest(payload["evidence"]):
         raise ValueError(day + " 停复牌行情依据损坏")

@@ -2514,7 +2514,8 @@ def wait_for_trade_recovery_gate() -> None:
 
 
 # 仅限制重新取价的等待时间，任何超前量都不能直接放行。按整批最多等待一次。
-QUOTE_RECHECK_MAX_SECONDS = 2.0
+# 沪深行情快照每 3 秒一笔，时间戳最多比收到时间早约 3 秒。2026-12-23 实测最大 1.985 秒，原来的 2 秒没有余量。
+QUOTE_RECHECK_MAX_SECONDS = 3.0
 
 
 class _QuoteRecheck:

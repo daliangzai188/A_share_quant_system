@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -115,6 +116,49 @@ def _c_archive_inputs(shadow, project_root):
     return shadow, {"blocked_c_codes": blocked, "excluded_c_dates": days}, []
 
 
+def candidate_red_codes(project_root: Path | str) -> dict[str, set[str]]:
+    """买入日 -> 当天盘前凭据判红的股票。只认实盘开仓前用的那份盘前凭据；没核成不算排除，照常报漏单。"""
+
+    from src.candidate_risk import VERSION
+
+    result: dict[str, set[str]] = {}
+    for path in sorted((Path(project_root) / "reports" / "candidate_risk").glob("[0-9]*/latest.json")):
+        receipt = json.loads(path.read_text(encoding="utf-8")).get("receipt")
+        if not receipt or receipt["stage"] != "PREOPEN":
+            continue
+        if receipt["version"] != VERSION or receipt["signal"] != path.parent.name or receipt["signal"] >= receipt["buy"]:
+            raise ValueError("候选公告凭据版本或日期不符 " + path.parent.name)
+        codes = {str(code) for code, reasons in receipt["red"].items() if reasons}
+        if codes:
+            result.setdefault(receipt["buy"], set()).update(codes)
+    return result
+
+
+def _candidate_red_inputs(shadow, project_root):
+    """返回（去掉受阻计划的影子账，逐日判红股票，ACE 受阻日期，检查失效提醒）。
+
+    七类红色风险：ACE 首选判红时当天 ACE 不开仓，也不改选另一腿，和实盘一致。只用于对账，不改影子账和停手判定。"""
+
+    if project_root is None:
+        return shadow, {}, set(), []
+    try:
+        blocked = candidate_red_codes(project_root)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        # 坏档不能当作不买的依据。另报检查失效，照常对账并保留漏单告警。
+        return shadow, {}, set(), [check_failure_trigger("候选公告风险凭据", exc)]
+    days: set[str] = set()
+    settled: set[str] = set()
+    for leg in ACE_LEG_PRIORITY:
+        frame = shadow["legs"].get(leg)
+        if frame is None or frame.empty:
+            continue
+        for day, code in zip(frame["action_date"].astype(str), frame["ts_code"].astype(str)):
+            if day in blocked and day not in settled and code in blocked[day]:
+                days.add(day)
+        settled |= set(frame["action_date"].astype(str))
+    return _without_plans_on(shadow, days), blocked, days, []
+
+
 def run_alignment(
     shadow: Mapping[str, Any],
     live: pd.DataFrame,
@@ -136,7 +180,7 @@ def run_alignment(
     ace_m_start：ACE+M生效的第一个行动日（配置 review_triggers.ace_m_start_date），
     留空则全程按ACE+M之前的口径；raw_dir：原始数据目录，用来重算M候选单。
     ace_m_l_start：ACE+M+L生效的第一个行动日（配置 review_triggers.ace_m_l_start_date，2026-11-26），
-    留空不做L的检查。project_root 用于读取 L 历史首选和 reports/c_risk 下逐日实盘凭据。
+    留空不做L的检查。project_root 用于读取 L 历史首选、reports/c_risk 和 reports/candidate_risk 下逐日实盘凭据。
     ac_start：删除 E 后第一个行动日（配置 review_triggers.ac_start_date，见 ``alignment_window_start``），
     对账从 start 与它较晚的一天开始。实盘开盘时还拿着E、D旧仓的日子，回放里的A/C计划一并去掉
     （``_without_plans_on``），和实盘“ACE旧仓清空前不开新仓”一致。
@@ -147,7 +191,15 @@ def run_alignment(
     start = alignment_window_start(start, ac_start, transition)
     aligned_shadow, stops = _alignment_inputs(shadow, ma_window=ma_window, lag=lag)
     retired_days = retired_leg_held_dates(live, aligned_shadow["action_dates"])
-    replay_shadow, risk_options, failed = _c_archive_inputs(_without_plans_on(aligned_shadow, retired_days), project_root)
+    ready, red_codes, red_days, red_failed = _candidate_red_inputs(_without_plans_on(aligned_shadow, retired_days), project_root)
+    replay_shadow, risk_options, failed = _c_archive_inputs(ready, project_root)
+    failed = red_failed + failed
+    if red_codes:
+        merged = {day: set(codes) for day, codes in risk_options.get("blocked_c_codes", {}).items()}
+        for day, codes in red_codes.items():
+            merged.setdefault(day, set()).update(codes)
+        risk_options = {"blocked_c_codes": merged,
+                        "excluded_c_dates": set(risk_options.get("excluded_c_dates", ())) | red_days}
     replay = gated_replay(replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start)
     if ((risk_options.get("excluded_c_dates") or retired_days) and "position_opened" not in replay
             and replay["status"].isin(["NO_PLAN", "SKIP_OCCUPIED"]).all()):

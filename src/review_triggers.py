@@ -502,8 +502,8 @@ def alignment_triggers(
     "candidates": [{"ts_code", "name", "buy_open", "buy_limit_up"}, ...按排名先后]}；
     拿不到候选单时，相关的那一笔报“没有被检查”，不当成没问题。
     ace_plan_codes：每个行动日A/C各腿计划过的全部股票（M会回避，不能据此说M买错了顺序）。
-    blocked_c_codes：实盘逐日凭据禁止的 C 同票，M/L 也不能买。excluded_c_dates 为首选 C 受阻
-    的日期，其他股票按无新 ACE 计划核对，旧仓和真实买入仍然约束 M/L。
+    blocked_c_codes：实盘逐日凭据禁止的同票（C 专项，以及 A/C/M/L 共用的七类红色风险），各策略都不能买。
+    excluded_c_dates 为 ACE 首选受阻的日期，其他股票按无新 ACE 计划核对，旧仓和真实买入仍然约束 M/L。
     """
 
     stops = {str(date) for date in stop_dates}
@@ -546,7 +546,7 @@ def alignment_triggers(
     for date, code, leg in sorted(violations):
         triggers.append(ReviewTrigger(
             f"alignment:c_blocked:{date}:{code}:{leg}", "实盘执行",
-            f"{date}C公告风险凭据要求排除或待核验，实盘却买入了{leg}腿{code}，M、L也应回避同票",
+            f"{date}公告风险凭据要求排除或待核验，实盘却买入了{leg}腿{code}，其他策略也应回避同票",
         ))
     for (date, code), leg in sorted(planned.items()):
         if (date, code) not in actual:

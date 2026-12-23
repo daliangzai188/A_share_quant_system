@@ -671,3 +671,32 @@ def test_a_turnover_does_not_give_the_remainder_to_l(notice, occasion):
     assert "A 相对同类缩量" in body and "不超过30%" in body
     assert "计划实际开仓5.40万" in body and "规则仓位上限为总资产59.7%" in body
     assert "A规则目标39.8%" not in body and "82.5%" not in body
+
+
+@pytest.mark.parametrize("waiting", [True, False])
+def test_morning_notice_says_announcement_check_is_unfinished(notice, monkeypatch, waiting):
+    """公告没核完时，早盘标题不能写成“今日无新开仓计划”，否则看起来像本来就没有计划。"""
+    from src.candidate_risk import PENDING, RED
+    reason = PENDING if waiting else RED + "，明确的股票停牌"
+    monkeypatch.setattr(reports, "_candidate_notice", lambda *a, **k: reason)
+    notice.signal = None
+    notice.plan["final_buy"].update(strategy="A")
+    title, body = notice.push("早盘")
+    assert ("公告还没核完" in title) == waiting and ("今日无新开仓计划" in title) != waiting
+    assert "扬子新材" in body and ("公告还没核完，核完才开仓" in body) == waiting
+    if not waiting:  # 收盘时没核完本来就先等首轮结果，不发这条
+        assert "公告还没核完" not in "".join(notice.push("收盘"))
+
+
+def test_morning_notice_l_waiting_for_announcement(notice, monkeypatch):
+    import src.candidate_risk as risk
+    from src.strategy_l import L_VERSION
+    notice.config["portfolio_framework"] = "ace_m_l"
+    notice.signal = None
+    notice.plan["final_buy"] = notice.plan["live_sizing"] = None
+    notice.l_signal = {"strategy_leg": "L", "l_version": L_VERSION, "status": "SIGNAL_READY", "signal_date": "20261117",
+                       "planned_buy_date": "20261118", "ts_code": "301268.SZ", "name": "铭利达",
+                       "l_allowed": True, "l_scale": 1.0}
+    for reason, text in ((risk.PENDING, "公告还没核完，核完才开仓"), (risk.RED + "，明确的股票停牌", "首选未通过开仓核验")):
+        monkeypatch.setattr(risk, "candidate_reason", lambda *a, _r=reason, **k: _r)
+        assert text in notice.push("早盘")[1]

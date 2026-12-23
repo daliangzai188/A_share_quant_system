@@ -212,7 +212,7 @@ def local_inputs(raw):
 def test_evidence_rechecked_on_local_replay(tmp_path, changed):
     frame, collector = local_inputs(tmp_path)
     with pytest.raises(ValueError, match="缺少停复牌证据"):
-        checked_local_pool(tmp_path, S, frame)
+        checked_local_pool(tmp_path, S, frame, strict=True)
     before = {f: f.read_bytes() for f in tmp_path.rglob("*.csv")}
     for _ in range(2):
         collector.collect_limit_data(S, A, overwrite=False)
@@ -246,7 +246,30 @@ def test_network_failure_keeps_collecting_and_cannot_reuse_stale_evidence(tmp_pa
     assert collector.collect_limit_by_date.call_count == 2
     assert "不打印请求内容" not in str(collector.logger.warning.call_args_list)
     with pytest.raises(ValueError):
-        checked_local_pool(tmp_path, S, frame)
+        checked_local_pool(tmp_path, S, frame, strict=True)
+
+
+@pytest.mark.parametrize("broken", ["", "日线不全", "有日线", "只有指标"])
+def test_missing_evidence_only_drops_the_halted_row(tmp_path, caplog, broken):
+    """一只停牌股取证失败不能让整天算不出来；本地行情证明不了的仍然报错。"""
+    frame, collector = local_inputs(tmp_path)
+    if broken == "日线不全":
+        path = tmp_path / "daily" / (S + ".csv")
+        pd.read_csv(path).iloc[:100].to_csv(path, index=False)
+    elif broken:
+        for folder in ("daily", "daily_basic") if broken == "有日线" else ("daily_basic",):
+            path = tmp_path / folder / (S + ".csv")
+            table = pd.read_csv(path)
+            pd.concat([table, table.iloc[:1].assign(ts_code=HALT)]).to_csv(path, index=False)
+    if broken:
+        with pytest.raises(ValueError, match="不能证明"):
+            checked_local_pool(tmp_path, S, frame)
+        return
+    assert checked_local_pool(tmp_path, S, frame).ts_code.tolist() == [LIVE]
+    assert HALT in caplog.text
+    # 证据文件没有时，采集端仍要继续补取，不能因为读取端放过而不再取证。
+    collector.collect_limit_data(S, A, overwrite=False)
+    assert (tmp_path / "limit_evidence" / (S + ".json")).is_file()
 
 
 @pytest.mark.parametrize("mode", ["超时", "红色"])

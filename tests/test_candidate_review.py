@@ -366,7 +366,8 @@ class ObservationTests(unittest.TestCase):
             dates.assert_not_called()
             forwarder.review_candidates("live", runner)
             forwarder.review_candidates("live", runner)
-            tick.assert_called_once_with(forwarder.ROOT, forwarder.BASE, runner, [S, B], forwarder.log)
+            tick.assert_called_once_with(forwarder.ROOT, forwarder.BASE, runner, [S, B], forwarder.log,
+                                         push=forwarder.l_push)
             self.assertFalse(hasattr(forwarder, "candidate_push"))
 
     def test_public_warning_survives_missing_token(self):

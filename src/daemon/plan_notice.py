@@ -105,7 +105,8 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
             if first:
                 record_exclusion(plan, "L", signal, reason)
                 text = ("L：" + _format_candidate_stock(signal) + " " + detail + "不递补。"
-                        if detail else "L：首选未通过开仓核验，不开仓、不递补。")
+                        if detail else "L：首选公告还没核完，核完才开仓，不递补。" if reason == PENDING and occasion == "早盘"
+                        else "L：首选未通过开仓核验，不开仓、不递补。")
             return text, "", {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak}
         return text, first, {"framework": FRAMEWORK_ACE_M_L, "l_reserve_pct": reserve, "streak_mult": streak,
                              "al_joint": joint, "cl_preference": cl_preference,

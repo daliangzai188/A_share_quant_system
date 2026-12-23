@@ -31,6 +31,10 @@ WARM_STOP = "082700"
 WARM_SECONDS = 90
 LIMIT = 180
 MAX_TRIES = 3
+# 盘前到 09:00 还有票没核完就提醒；09:12 截止仍没核完再说明当天不开仓。
+ALERT_FROM, ALERT_FINAL, ALERT_UNTIL = "0900", "0912", "0930"
+CLEARED_HINT = re.compile("结案|终止调查|行政处罚决定|会计差错更正|追溯调整|撤销[^，。]{0,12}风险警示|"
+                          "重整[^，。]{0,12}执行完毕|影响已消除")
 CODE = re.compile(r"\d{6}\.(?:SH|SZ|BJ)")
 HEADER = re.compile(r"┃ 信号日：(\d{8})(?:；操作日：(\d{8}))?$")
 LABELS = {"┃ ① A主策略：": "A", "┃ ② C强势龙头：": "C"}
@@ -345,6 +349,12 @@ def collect(root, names, signal, buy, stage, prior, clock, batch=None):
     return stocks
 
 
+def unfinished(report, picks):
+    """整票没有凭据的候选。正文或附件待核但已有凭据的不算，不影响开仓。"""
+    covered = (report.get("receipt") or {}).get("covered") or {}
+    return [code for code in picks if code not in covered]
+
+
 def _notice_l_result(root, signal, buy, stamp):
     """只供第二轮通知。只承接当日已完成对账的正式首选，空字符串表示明确无候选。"""
     try:
@@ -388,7 +398,9 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
     same = (old.get("rules") == REVIEW_RULES and old.get("stage") == stage
             and old.get("picks") == picks and old.get("missing") == missing)
     attempts = old.get("attempt", 1) if same else 0
-    if same and (attempts >= MAX_TRIES or not any(v["issues"] for v in old["stocks"].values())
+    # 盘前整票没核成时当天不能开仓，所以不受次数限制，一直重试到 09:12 截止。
+    left = unfinished(old, picks) if same and stage == "PREOPEN" and attempts >= MAX_TRIES else []
+    if same and ((attempts >= MAX_TRIES and not left) or not any(v["issues"] for v in old["stocks"].values())
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
         if stamp.timestamp() - cache.get("retry", 0) >= 60:
             cache["retry"] = stamp.timestamp()
@@ -399,10 +411,14 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
         return
     # 规则升级不能跳过新核验。旧凭据仍交给 receipt 逐项承接。
     prior = old if old.get("rules") == REVIEW_RULES else {}
+    # 加试只查没核成的票，已核成的沿用本时段结果，不占用取证时间，也不会因一次断网丢掉凭据。
+    names = {code: picks[code] for code in left} if left else picks
     if gather is None:
-        stocks = collect(root, picks, signal, buy, stage, prior, clock, batch)
+        stocks = collect(root, names, signal, buy, stage, prior, clock, batch)
     else:
-        stocks = gather(root, picks, signal, buy, stage, prior, clock)
+        stocks = gather(root, names, signal, buy, stage, prior, clock)
+    if left:
+        stocks = {code: stocks.get(code) or old["stocks"][code] for code in picks}
     end = clock()
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。
@@ -421,20 +437,109 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
     cache["retry"] = end.timestamp()
 
 
-def tick(root, base, runner, dates, log, clock=now, thread=threading.Thread):
+def _opening(picks):
+    """今天真会用到的票。M 递补不算；ACE 有计划时 M 不开仓，也不算。"""
+    ace = any(set(item["legs"]) & set(AC_LEGS) for item in picks.values())
+    result = {}
+    for code, item in picks.items():
+        legs = [leg for leg in item["legs"] if leg in ALL_LEGS and not (leg == M_LEG and ace)]
+        if legs:
+            result[code] = "%s %s（%s）" % ("/".join(legs), item.get("name") or code, code)
+    return result
+
+
+def _push_once(path, state, key, push, title, body):
+    if not state.get(key) and push(title, body, True):
+        state.update({key: True, "format": FORMAT})
+        save(path, state)
+
+
+def alert_unfinished(root, dates, stamp, push):
+    """公告没核完会让当天不开仓，必须单独提醒。每种情况一天一次，推送失败下一分钟再试。"""
+    day, hhmm = stamp.strftime("%Y%m%d"), stamp.strftime("%H%M")
+    past = [d for d in dates if d < day]
+    if day not in dates or not past or not ALERT_FROM <= hhmm < ALERT_UNTIL:
+        return
+    folder = root / "reports/candidate_risk" / past[-1]
+    report, path = load(folder / "latest.json"), folder / "unfinished_alert.json"
+    state, final = load(path), hhmm >= ALERT_FINAL
+    if (report.get("signal"), report.get("buy")) != (past[-1], day):
+        names, reason = ["今天的候选"], "核验没有运行"
+    else:
+        picks = report.get("picks") or {}
+        opening = _opening(picks)
+        done = report.get("stage") == "PREOPEN"
+        left = [code for code in (unfinished(report, picks) if done else picks) if code in opening]
+        if not left:
+            if state.get("late") and not state.get("final"):
+                red = report["receipt"]["red"]
+                text = "；".join(opening[c] + ("核出风险，不开仓" if c in red else "已核完，按原计划执行") for c in opening)
+                _push_once(path, state, "recovered", push, "✅ 候选公告已核完", (text or "今天没有待开仓的候选") + "。")
+            return
+        names = [opening[code] for code in left]
+        issues = (report["stocks"].get(left[0]) or {}).get("issues") or ["盘前核验没有完成"]
+        reason = "已试%d次，%s" % (report.get("attempt", 0), issues[0]) if done else "盘前核验没有完成"
+    text = "、".join(names) + "：" + reason + "。"
+    if final:
+        _push_once(path, state, "final", push, "⛔ 公告没核完，今天不开仓",
+                   text + "到 09:12 截止仍没核完，按规则不买；卖出不受影响。")
+    else:
+        _push_once(path, state, "late", push, "⚠️ 公告还没核完，今天可能不开仓",
+                   text + "系统会一直重试到 09:12，核完照常开仓。")
+
+
+def cleared_hints(stock):
+    """红色原因之后，公司又发过可能表示风险已解除的公告。只提示去核对原件，不据此放行。"""
+    red = [e for e in stock.get("events", []) if e.get("red") and e.get("active")]
+    if not red or not stock.get("red"):
+        return []
+    first = min(e["date"] for e in red)
+    known = {e["art"] for e in red}
+    later = [e for e in stock["events"] if e["date"] > first and e["art"] not in known
+             and e.get("actor") == "公司" and CLEARED_HINT.search(e["title"])]
+    return [e["title"] for e in sorted(later, key=lambda e: e["date"], reverse=True)[:2]]
+
+
+def alert_cleared(root, dates, stamp, push):
+    """收盘后、夜间提示一次，留出时间在次日盘前核对原件并登记解除依据。"""
+    period = window(stamp, dates)
+    if not period or period[2] == "PREOPEN":
+        return
+    folder = root / "reports/candidate_risk" / period[0]
+    report, path = load(folder / "latest.json"), folder / "cleared_hint.json"
+    if (report.get("signal"), report.get("buy")) != period[:2]:
+        return
+    state = load(path)
+    for code, name in _opening(report.get("picks") or {}).items():
+        stock = report["stocks"].get(code) or {}
+        titles = cleared_hints(stock)
+        if titles:
+            _push_once(path, state, code, push, "🔎 候选被公告风险排除，可能已解除",
+                       "%s：%s。之后又有《%s》。请发给 Claude 核对原件，次日 08:30 前登记解除依据才能开仓；不处理就不开仓。"
+                       % (name, "、".join(stock["red"]), "》《".join(titles)))
+
+
+def tick(root, base, runner, dates, log, clock=now, thread=threading.Thread, push=None):
     """沿用原有轮询，无常驻线程。单轮网络和通知失败不会卡住转发主循环。"""
     previous = runner.get("risk_worker")
     if previous is not None and previous.is_alive():
         return
-    period = window(clock(), dates)
-    if not period:
+    stamp = clock()
+    period = window(stamp, dates)
+    if not period and not (push and ALERT_FROM <= stamp.strftime("%H%M") < ALERT_UNTIL):
         return
 
     def task():
-        try:
-            run(root, base, period, dates, runner.setdefault("risk_cache", {}), clock, writer=publish)
-        except Exception as exc:
-            log("候选风险核验或凭据写入异常 " + type(exc).__name__)
+        if period:
+            try:
+                run(root, base, period, dates, runner.setdefault("risk_cache", {}), clock, writer=publish)
+            except Exception as exc:
+                log("候选风险核验或凭据写入异常 " + type(exc).__name__)
+        for alert in (alert_unfinished, alert_cleared) if push else ():
+            try:
+                alert(root, dates, clock(), push)
+            except Exception as exc:
+                log("候选公告提醒异常 " + type(exc).__name__)
 
     worker = thread(target=task, name="candidate-review", daemon=True)
     runner["risk_worker"] = worker

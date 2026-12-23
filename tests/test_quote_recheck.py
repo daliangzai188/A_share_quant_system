@@ -111,7 +111,7 @@ def test_watch_persistent_ahead_and_missing_then_stale_are_distinct(run):
     assert len(run.sent) == 3
 
 
-@pytest.mark.parametrize("offset", [None, -300, -86400, 0, 2.001, 86400])
+@pytest.mark.parametrize("offset", [None, -300, -86400, 0, 3.001, 86400])
 def test_no_retry_for_missing_old_current_or_large_skew(run, offset):
     stamp = None if offset is None else run.now + dt.timedelta(seconds=offset)
     read = Mock(return_value=({A: tick(stamp)},))
