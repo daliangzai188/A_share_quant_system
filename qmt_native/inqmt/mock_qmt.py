@@ -20,12 +20,16 @@ EXPORTS = [os.path.join(BASE, 'export_a'), os.path.join(BASE, 'export_b')]
 class MockMarket(object):
     def __init__(self, today=None):
         frames = [pd.read_csv(os.path.join(e, 'daily_bars.csv'), dtype={'code': str, 'date': str}) for e in EXPORTS]
-        bars = pd.concat(frames, ignore_index=True).drop_duplicates(['code', 'date'], keep='last')
+        bars = self.complete_bars(pd.concat(frames, ignore_index=True).drop_duplicates(['code', 'date'], keep='last'))
         self.bars = dict((code, g.sort_values('date')) for code, g in bars.groupby('code'))
         det = pd.read_csv(os.path.join(EXPORTS[1], 'instrument_details.csv'), dtype={'code': str, 'OpenDate': str})
         self.details = dict((r['code'], r) for r in det.to_dict('records'))
         self.today = today
         self.calls = {'1d': 0, 'tick': 0, 'detail': 0, 'full_tick': 0}
+
+    def complete_bars(self, bars):
+        """演练用的子类在这里补导出里缺的日线；单项测试照导出原样。"""
+        return bars
 
     # ContextInfo API --------------------------------------------------------
     def get_stock_list_in_sector(self, sector):

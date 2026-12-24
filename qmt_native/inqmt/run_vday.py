@@ -3,9 +3,13 @@
 the mock QMT (date-aware quotes + synthetic minute bars) and the paper broker.
 
 Usage: python run_vday.py STRATEGY_FILE START_BJ(YYYYmmddHHMM) END_BJ SPEED OUT_DIR
+
+结尾核对（2026-12-24）：每晚收盘流水线各步都成功、收盘数据核对通过，10-14 按计划买入、10-15 收盘前卖完，打印 RESULT。
+以前只看退出码和有没有异常：行情缺一只票，M 那一步一直失败、10-14 的计划被收盘数据核对拦住，一股没买也算通过。
 """
 import calendar
 import datetime as dt
+import json
 import logging
 import os
 import sys
@@ -26,11 +30,32 @@ def bj_epoch(text):
     return dt.datetime.strptime(text, '%Y%m%d%H%M').replace(tzinfo=BJ).timestamp()
 
 
+TUSHARE_DAILY = os.path.join(os.path.dirname(HERE), 'vm_raw/data/raw/daily')
+BARS_COMPLETE_UNTIL = '20261009'
+
+
 class VMarket(MockMarket):
     def __init__(self, clock):
         MockMarket.__init__(self)
         self.clock = clock
         self.subs = {}
+
+    def complete_bars(self, bars):
+        """QMT 导出的日线从 10-12 起每天缺 10～87 只（其中 001231.SZ 在涨停池里），M 选股因此一直失败、整晚重跑；
+        缺的行用同一天 Tushare 的日线补上，导出里有的一行不动。"""
+        parts, columns = [bars], list(bars.columns)
+        for name in sorted(os.listdir(TUSHARE_DAILY)):
+            day = name[:8]
+            if day <= BARS_COMPLETE_UNTIL:
+                continue
+            have = set(bars.loc[bars['date'] == day, 'code'])
+            rows = pd.read_csv(os.path.join(TUSHARE_DAILY, name), dtype={'ts_code': str, 'trade_date': str})
+            rows = rows[~rows['ts_code'].isin(have)] if have else rows[:0]
+            parts.append(pd.DataFrame({
+                'code': rows['ts_code'], 'date': day, 'open': rows['open'], 'high': rows['high'], 'low': rows['low'],
+                'close': rows['close'], 'preClose': rows['pre_close'], 'volume': rows['vol'].round().astype('int64'),
+                'amount': (rows['amount'] * 1000).round().astype('int64')})[columns])
+        return pd.concat(parts, ignore_index=True)
 
     def vnow(self):
         return dt.datetime.fromtimestamp(self.clock.now(), BJ)
@@ -337,9 +362,87 @@ def main(argv=None, kv=None, market=VMarket, prepare=None, paper=None, finish=No
             print('  ', line)
     print('broker', host.broker.snapshot()['cash'], host.broker.positions)
     if finish is not None:
+        clock.set_speed(1.0)
         finish(ns, host)
     ns['stop'](C)
 
 
+def same_scores(ns, days):
+    """实盘第④步给这几天打的成交分，和影子账、回测的算法逐只比：返回（比了多少只，不同的例子）。
+    整日演练关着⑬（不管停不停手都要开仓），这里照⑬的做法现算：全部历史样本接上实盘那张涨停表，从头逐日打分。"""
+    import csv as _csv
+    import io as _io
+    vfs, seed = ns['QN_VFS'], 'qn_state/equity_stop_ace_m_l_ac/'
+    loader = ns['QnLoader'](ns['QnCodeBase'](ns['QN_MODULES']))
+    columns = loader.load('src.fill_model').FillProbabilityEstimator.SCORE_COLUMNS
+
+    def rows(rel):
+        return list(_csv.DictReader(_io.StringIO(vfs.get_text(rel))))
+
+    def same(a, b):
+        try:
+            return abs(float(a) - float(b)) <= 1e-9 * max(1.0, abs(float(a)))
+        except ValueError:
+            return a == b
+    live, kinds = rows('data/processed/live_limit_up_fill_scored.csv'), json.loads(vfs.get_text(seed + 'asof_dtypes.json'))
+    first, fields = min(r['trade_date'] for r in live), [c for c in live[0] if c not in columns]
+    # 历史样本只有分组用的几列，其余列按类型补值，免得整数列变成小数（⑬也这样补）
+    blank = dict((c, {'int': '0', 'bool': 'False'}.get(kinds.get(c), '')) for c in fields)
+    text = _io.StringIO()
+    writer = _csv.DictWriter(text, fields, extrasaction='ignore')
+    writer.writeheader()
+    writer.writerows(dict(blank, **r) for r in rows(seed + 'asof_base.csv') if r['trade_date'] < first)
+    writer.writerows(live)
+    vfs.put_text('qn_state/drill_asof.csv', text.getvalue())
+    loader.run_main('scripts.score_limit_up_fill_probability', [
+        '--historical-asof', '--input-path', 'qn_state/drill_asof.csv', '--output-path', 'qn_state/drill_asof_scored.csv',
+        '--market-sentiment-path', 'data/processed/live_market_sentiment.csv'])
+    shadow = dict(((r['trade_date'], r['ts_code']), r) for r in rows('qn_state/drill_asof_scored.csv'))
+    mine = [r for r in live if r['trade_date'] in days]
+    return len(mine), [(r['trade_date'], r['ts_code'], c, r[c], shadow[r['trade_date'], r['ts_code']][c])
+                       for r in mine for c in columns if not same(r[c], shadow[r['trade_date'], r['ts_code']][c])][:5]
+
+
+def check_drill(ns, host):
+    """整日演练的结尾核对。选股规则改了、10-14 不再有计划时，这里会失败：换一个有计划的日子，不要删核对。"""
+    from run_sellday import Checks, open_intents
+    check, vfs, root = Checks(), ns['QN_VFS'], ns['QN_ROOT']
+    buy_day, sell_day = '20261014', '20261015'
+
+    def read(rel):
+        path = root + '/' + rel
+        return json.loads(vfs.read(path).decode('utf-8')) if vfs.exists(path) else {}
+    runs = dict((r.get('signal_date'), r) for r in read('reports/strategy_m/m_signal_runs_recent.json').get('runs', []))
+    for day in ('20261013', buy_day):
+        run = runs.get(day, {})
+        check(run.get('status') in ('SIGNAL_READY', 'NO_CANDIDATE'), 'M 选股 %s 正常完成：%s %s' % (
+            day, run.get('status', '没有记录'), run.get('error', '')))
+    checked = read('data/state/close_data_check.json').get('days', {})
+    check([checked.get(day, {}).get('status') in ('confirmed', 'corrected') for day in ('20261013', buy_day)] == [True, True],
+          '两晚收盘数据核对都通过 %s' % sorted((day, row.get('status')) for day, row in checked.items()))
+    failed = [line for line in ns['QN_LOG_LINES'] if '不采用已有旧计划' in line]
+    check(not failed, '收盘流水线没有关键步骤失败 %s' % (failed[:2] or ''))
+    deals = host.broker.deals
+    bought = [d for d in deals if d['m_strTradeDate'] == buy_day and d['m_nOpType'] == 23]
+    check(bought, '10-14 按计划买入：%s' % sorted(set((d['m_strInstrumentID'], d['m_strTradeTime'], d['m_nVolume'])
+                                                 for d in bought)))
+    for code in sorted(set(d['m_strInstrumentID'] for d in bought)):
+        qty = sum(d['m_nVolume'] for d in bought if d['m_strInstrumentID'] == code)
+        sold = [d for d in deals if d['m_strInstrumentID'] == code and d['m_nOpType'] == 24]
+        check(sum(d['m_nVolume'] for d in sold) == qty and set(d['m_strTradeDate'] for d in sold) == {sell_day},
+              '%s 买入%d股，10-15 全部卖出：%s' % (code, qty, [(d['m_strTradeDate'], d['m_strTradeTime'], d['m_nVolume'])
+                                                       for d in sold]))
+    for side in ('BUY', 'SELL'):
+        stuck = [text for _day, _code, text in open_intents(ns, side)]
+        check(not stuck, '没有卡住的%s委托 %s' % ('买入' if side == 'BUY' else '卖出', stuck or ''))
+    check(host.daemon_thread.is_alive() and host.daemon_restarts == 0, '守护进程一直在跑，没有重启过')
+    count, different = same_scores(ns, ('20261013', buy_day))
+    check(count >= 60 and not different, '成交打分：实盘和影子账 %d 只逐项相同 %s' % (count, different or ''))
+    print('RESULT PASS' if check.bad == 0 else 'RESULT FAIL: %d checks' % check.bad, flush=True)
+
+
 if __name__ == '__main__':
-    main()
+    # 等待按虚拟时间精确换算，开盘、收盘前后走慢一点（和卖出日演练一样）。2026-12-24 以前按调用那一刻的倍速换算：
+    # 撤一张止盈单拖了1分钟、看门狗睡过了14:57～14:59，到期的票留在手里，那时没有结尾核对，没被发现
+    from run_sellday import speed_at as slow_windows
+    main(finish=check_drill, speed_at=lambda t: min(float(sys.argv[4]), slow_windows(t)), precise=True)

@@ -65,10 +65,10 @@ passed=$(grep -c "^RESULT PASS" "$LOG" | tr -d ' ')
 others=$(grep "^RESULT" "$LOG" | grep -vc "^RESULT PASS" | tr -d ' ')
 echo "回归：RESULT PASS $passed 节，其它结果 $others 节"
 [ "$others" = "0" ] && [ "$passed" -ge 34 ] || { echo "回归没有全部通过"; cleanup; exit 1; }
-# 2026-12-02：每一节测试都要有 RESULT PASS（只有核心包/代码摘要/种子这几行记录、异常计数和整日演练不是测试节，
-# 演练另有下面的检查）。原来只数通过的节数，导出测试从 11-30 起导入就失败、一行 RESULT 都没打，没被发现。
+# 2026-12-02：每一节测试都要有 RESULT PASS（只有核心包/代码摘要/种子这几行记录和异常计数不是测试节；2026-12-24起整日演练
+# 也有自己的结尾核对，同样要求）。原来只数通过的节数，导出测试从 11-30 起导入就失败、一行 RESULT 都没打，没被发现。
 missing=$(awk '/^== /{ if (need && !ok) printf "%s；", name; name = substr($0, 4); ok = 0;
-                  need = !(name ~ /^(core|artifact|eq_ace_m_l_seed|drill)( |$)/ || name == "tracebacks"); next }
+                  need = !(name ~ /^(core|artifact|eq_ace_m_l_seed)( |$)/ || name == "tracebacks"); next }
               /^RESULT PASS/ { ok = 1 } END { if (need && !ok) printf "%s；", name }' "$LOG")
 [ -z "$missing" ] || { echo "回归里这些节没有 RESULT PASS：$missing"; cleanup; exit 1; }
 if [ "$NEW_FRAMEWORK" = "1" ]; then

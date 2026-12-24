@@ -77,12 +77,24 @@ rm -rf "$O/sellday"; mkdir -p "$O/sellday"
   echo "sell day stage $stage exit $?" >> "$O/sellday_$stage.txt"
 done) &
 sellday_pid=$!
+# 2026-12-24：买入日演练，专看 M、L 下单（整日演练那几天 ACE 都有计划，M 一次也没开过）。情形1只有 M：开盘涨停换票、
+# 价格笼子拒单、部分成交、超过开盘价+2%不追；情形2 L、M 同一天不同票。两种情形各自独立，也和整日演练同时跑
+rm -rf "$O/buyday1" "$O/buyday2"; buyday_pids=""
+for stage in 1 2; do
+  (QN_TEST_GUARD_READ_CSV=1 QN_TEST_GUARD_FILES=1 PYTHONIOENCODING=utf-8 $PY inqmt/run_buyday.py "$S" "$O/buyday$stage" $stage > "$O/buyday_$stage.txt" 2>&1
+   echo "buy day stage $stage exit $?" >> "$O/buyday_$stage.txt") &
+  buyday_pids="$buyday_pids $!"
+done
 echo "== drill 10-13 15:25 -> 10-15 15:15"
 rm -rf "$O/vday"; mkdir -p "$O/vday"
-QN_TEST_GUARD_READ_CSV=1 QN_TEST_GUARD_FILES=1 $PY inqmt/run_vday.py "$S" 202610131525 202610151515 60 "$O/vday" > "$O/vday.log" 2>&1  # QMT 2.1.33 read_csv + file guards on
-echo "drill exit $?"; tail -2 "$O/vday.log"
+QN_TEST_GUARD_READ_CSV=1 QN_TEST_GUARD_FILES=1 PYTHONIOENCODING=utf-8 $PY inqmt/run_vday.py "$S" 202610131525 202610151515 60 "$O/vday" > "$O/vday.log" 2>&1  # QMT 2.1.33 read_csv + file guards on
+echo "drill exit $?"; grep -aE "^FAIL|^RESULT" "$O/vday.log" || echo "RESULT FAIL: 整日演练没有走到结尾核对"
 echo "drill tracebacks $(grep -c Traceback "$O/vday.log")"
-wait $sellday_pid
+wait $sellday_pid $buyday_pids
 echo "== sell day"
 cat "$O/sellday_1.txt" "$O/sellday_2.txt" | grep -E "^FAIL|^stage|^sell day|^RESULT"
 [ "$(cat "$O/sellday_1.txt" "$O/sellday_2.txt" | grep -c Traceback)" = 0 ] || echo "RESULT FAIL: 卖出日演练里有异常"
+echo "== buy day"
+cat "$O/buyday_1.txt" "$O/buyday_2.txt" | grep -aE "^FAIL|^buy day|^RESULT"
+[ "$(grep -ac '^RESULT PASS' "$O/buyday_1.txt")$(grep -ac '^RESULT PASS' "$O/buyday_2.txt")" = 11 ] || echo "RESULT FAIL: 买入日演练两种情形没有都通过"
+[ "$(cat "$O/buyday_1.txt" "$O/buyday_2.txt" | grep -c Traceback)" = 0 ] || echo "RESULT FAIL: 买入日演练里有异常"

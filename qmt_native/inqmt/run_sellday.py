@@ -84,12 +84,12 @@ def seconds(hhmmss):
     return int(hhmmss[:2]) * 3600 + int(hhmmss[2:4]) * 60 + int(hhmmss[4:6] or 0)
 
 
-def limits(pre):
-    return round(pre * 1.1 + 1e-9, 2), round(pre * 0.9 + 1e-9, 2)
+def limits(pre, pct=0.1):
+    return round(pre * (1 + pct) + 1e-9, 2), round(pre * (1 - pct) + 1e-9, 2)
 
 
-def price_at(points, pre, hhmmss):
-    upper, lower = limits(pre)
+def price_at(points, pre, hhmmss, pct=0.1):
+    upper, lower = limits(pre, pct)
 
     def value(v):
         return upper if v == 'U' else lower if v == 'D' else round(pre * v, 2)
@@ -136,11 +136,52 @@ class SellDayMarket(run_vday.VMarket):
         return q
 
 
+def capped(base, clock):
+    """在模拟券商上加“这张单现在最多还能成交多少股”（部分成交、封死、收盘竞价没撮合），买入日演练也用。"""
+    class CappedPaper(base):
+        def vnow(self):
+            return dt.datetime.fromtimestamp(clock.now(), run_vday.BJ)
+
+        def allowed(self, order, now):
+            """这张单现在最多还能成交多少股；None=按原规则成交。"""
+            return None
+
+        def match(self, auction_open=False):
+            with self.lock:
+                now = self.vnow()
+                held, part = [], []
+                for o in self.orders:
+                    if o['status'] not in (50, 55):
+                        continue
+                    cap = self.allowed(o, now)
+                    if cap is None:
+                        continue
+                    if cap <= 0:
+                        held.append((o, o['status']))
+                        o['status'] = -1   # 这一轮不参加撮合
+                    elif cap < o['volume'] - o['traded']:
+                        part.append((o, o['volume']))
+                        o['volume'] = o['traded'] + cap
+                fills = base.match(self, auction_open)
+                for o, status in held:
+                    o['status'] = status
+                for o, volume in part:
+                    o['volume'] = volume
+                    if o['status'] == 56:
+                        o['status'] = o['row']['m_nOrderStatus'] = 55
+                for d in fills:
+                    print('DRILL fill %s-%s %s %s %s.%s %d @ %.3f %s' % (
+                        d['m_strTradeDate'][4:6], d['m_strTradeDate'][6:], d['m_strTradeTime'],
+                        'BUY' if d['m_nOpType'] == 23 else 'SELL', d['m_strInstrumentID'], d['m_strExchangeID'],
+                        d['m_nVolume'], d['m_dPrice'], d['m_strRemark']), flush=True)
+                return fills
+    return CappedPaper
+
+
 def sellday_paper(state):
     """返回给 run_vday.main(paper=...) 用的函数：在模拟券商上加隔夜持仓、可卖股数占用、跌停封死和部分成交。"""
-    def make(base, clock):
-        def vnow():
-            return dt.datetime.fromtimestamp(clock.now(), run_vday.BJ)
+    def make(real, clock):
+        base = capped(real, clock)
 
         class SellDayPaper(base):
             def __init__(self, *a, **k):
@@ -165,7 +206,7 @@ def sellday_paper(state):
 
             def passorder(self, op_type, order_type, account, code, price_type, price, volume, *rest, **k):
                 with self.lock:
-                    now = vnow()
+                    now = self.vnow()
                     side = 'BUY' if int(op_type) == 23 else 'SELL'
                     held = self.positions.get(code) or dict(volume=0, today_buy=0)
                     free = held['volume'] - held['today_buy'] - self.outstanding(code)
@@ -194,35 +235,6 @@ def sellday_paper(state):
                     return max(PARTIAL_FILL - done, 0)
                 return None
 
-            def match(self, auction_open=False):
-                with self.lock:
-                    now = vnow()
-                    held, part = [], []
-                    for o in self.orders:
-                        if o['status'] not in (50, 55):
-                            continue
-                        cap = self.allowed(o, now)
-                        if cap is None:
-                            continue
-                        if cap <= 0:
-                            held.append((o, o['status']))
-                            o['status'] = -1   # 这一轮不参加撮合
-                        elif cap < o['volume'] - o['traded']:
-                            part.append((o, o['volume']))
-                            o['volume'] = o['traded'] + cap
-                    fills = base.match(self, auction_open)
-                    for o, status in held:
-                        o['status'] = status
-                    for o, volume in part:
-                        o['volume'] = volume
-                        if o['status'] == 56:
-                            o['status'] = o['row']['m_nOrderStatus'] = 55
-                    for d in fills:
-                        print('DRILL fill %s-%s %s %s %s.%s %d @ %.3f %s' % (
-                            d['m_strTradeDate'][4:6], d['m_strTradeDate'][6:], d['m_strTradeTime'],
-                            'BUY' if d['m_nOpType'] == 23 else 'SELL', d['m_strInstrumentID'], d['m_strExchangeID'],
-                            d['m_nVolume'], d['m_dPrice'], d['m_strRemark']), flush=True)
-                    return fills
         return SellDayPaper
     return make
 
@@ -259,15 +271,19 @@ class Checks(object):
         print('%s %s' % ('OK  ' if ok else 'FAIL', text), flush=True)
 
 
-def unresolved(ns):
-    """还没结束的卖出：统一意图账本里非终态的，加上平仓执行状态里没结案的。"""
-    vfs, out = ns['QN_VFS'], []
+def open_intents(ns, side):
+    """统一意图账本里这个方向还没到终态的委托。"""
     terminal = ns['QnLoader'](ns['QnCodeBase'](ns['QN_MODULES'])).load('src.trade_intent_store').TERMINAL_STATUSES
     db = ns['QN_SQLITE_DATABASES'][ns['QN_ROOT'] + '/data/state/execution_events.sqlite3']
-    for code, status, qty, filled, day in db.real.execute(
-            "SELECT ts_code, status, target_qty, filled_qty, business_date FROM trade_intents WHERE side='SELL'"):
-        if status not in terminal:
-            out.append((day, code, '%s %s %s %d/%d' % (day, code, status, filled, qty)))
+    return [(day, code, '%s %s %s %d/%d' % (day, code, status, filled, qty))
+            for code, status, qty, filled, day in db.real.execute(
+                "SELECT ts_code, status, target_qty, filled_qty, business_date FROM trade_intents WHERE side=?", (side,))
+            if status not in terminal]
+
+
+def unresolved(ns):
+    """还没结束的卖出：统一意图账本里非终态的，加上平仓执行状态里没结案的。"""
+    vfs, out = ns['QN_VFS'], open_intents(ns, 'SELL')
     path = ns['QN_ROOT'] + '/data/processed/exit_execution_state.json'
     if vfs.exists(path):
         for row in json.loads(vfs.read(path).decode('utf-8')).get('intents', []):
