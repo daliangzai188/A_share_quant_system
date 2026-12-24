@@ -86,6 +86,12 @@ def _carry(red, ledger, alias, stock):
         ledger.setdefault(alias, {}).setdefault(reason, set()).update(_sources(stock, reason))
 
 
+def blocked(stock, code):
+    """报告的可用性与风险分开。部分资料不全保留提示，整次查询失败则没有本票凭据。"""
+    return any(s.startswith(("本轮取证时间不足", "取证异常", "公告未核全", "公告索引待核 " + code))
+               for s in stock["issues"])
+
+
 def receipt(report, old):
     signal, buy = report["signal"], report["buy"]
     end = dt.datetime.fromisoformat(report["checked_at"]).astimezone(BJ)
@@ -144,11 +150,7 @@ def receipt(report, old):
                 articles[alias] = source["art"]
             if risk:
                 red[alias] = sorted(set(red.get(alias, [])) | set(risk))
-        # 报告的可用性与风险分开。部分资料不全保留提示，整次查询失败则没有本票凭据。
-        if any(
-            s.startswith(("本轮取证时间不足", "取证异常", "公告未核全", "公告索引待核 " + code))
-            for s in stock["issues"]
-        ):
+        if blocked(stock, code):
             continue
         legs = {M_LEG if leg.startswith("M递补") else leg for leg in stock["legs"]}
         covered[code] = sorted(legs.intersection(ALL_LEGS) - set(report["missing"]))

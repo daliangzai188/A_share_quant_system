@@ -14,7 +14,8 @@ from copy import deepcopy
 from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candidate, summarize
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
-from qmt_native_phase0.qn_candidate_gate import held_at_close, publish, read_with_positions, receipt
+from qmt_native_phase0.qn_candidate_backup import recheck
+from qmt_native_phase0.qn_candidate_gate import blocked, held_at_close, publish, read_with_positions, receipt
 from qmt_native_phase0.qn_candidate_documents import DocumentBatch
 from qmt_native_phase0.qn_candidate_rules import need_text
 from qmt_native_phase0.qn_disclosures import available, classify
@@ -25,7 +26,7 @@ M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 8
+REVIEW_RULES = 9
 WARM_START = "081500"
 WARM_STOP = "082700"
 WARM_SECONDS = 90
@@ -349,6 +350,25 @@ def collect(root, names, signal, buy, stage, prior, clock, batch=None):
     return stocks
 
 
+def rescue(folder, stocks, old, picks, signal, buy, clock):
+    """盘前东方财富没核成的票：先沿用本时段已经拿到的许可，再用巨潮资讯核对。都不满足就照旧待核、继续重试。"""
+    kept = old.get("stocks", {}) if old.get("stage") == "PREOPEN" and old.get("picks") == picks else {}
+    for code, item in picks.items():
+        stock = stocks[code]
+        # “公告未核全”是证据互相矛盾，不是断网，不走备用来源。
+        if not blocked(stock, code) or stock["red"] or any(s.startswith("公告未核全") for s in stock["issues"]):
+            continue
+        before = kept.get(code)
+        if before and not blocked(before, code) and not before["red"]:
+            stocks[code] = before
+            continue
+        result, note = recheck(folder, code, item, signal, buy, clock(), stock, REVIEW_RULES)
+        if result:
+            stocks[code] = result
+        else:
+            stock["backup_note"] = note
+
+
 def unfinished(report, picks):
     """整票没有凭据的候选。正文或附件待核但已有凭据的不算，不影响开仓。"""
     covered = (report.get("receipt") or {}).get("covered") or {}
@@ -398,8 +418,8 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
     same = (old.get("rules") == REVIEW_RULES and old.get("stage") == stage
             and old.get("picks") == picks and old.get("missing") == missing)
     attempts = old.get("attempt", 1) if same else 0
-    # 盘前整票没核成时当天不能开仓，所以不受次数限制，一直重试到 09:12 截止。
-    left = unfinished(old, picks) if same and stage == "PREOPEN" and attempts >= MAX_TRIES else []
+    # 整票没核成就没有许可，所以不受次数限制：盘后、夜间每 10 分钟，盘前每 90 秒，盘前一直试到 09:12 截止。
+    left = unfinished(old, picks) if same and attempts >= MAX_TRIES else []
     if same and ((attempts >= MAX_TRIES and not left) or not any(v["issues"] for v in old["stocks"].values())
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
         if stamp.timestamp() - cache.get("retry", 0) >= 60:
@@ -419,6 +439,8 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
         stocks = gather(root, names, signal, buy, stage, prior, clock)
     if left:
         stocks = {code: stocks.get(code) or old["stocks"][code] for code in picks}
+    if stage == "PREOPEN":
+        rescue(folder, stocks, prior, picks, signal, buy, clock)
     end = clock()
     if window(end, dates) != period or read(root, base, signal, buy, end, cache) != (picks, missing):
         return  # 换批或数据源更正，下一轮按新输入核实。
@@ -477,8 +499,12 @@ def alert_unfinished(root, dates, stamp, push):
                 _push_once(path, state, "recovered", push, "✅ 候选公告已核完", (text or "今天没有待开仓的候选") + "。")
             return
         names = [opening[code] for code in left]
-        issues = (report["stocks"].get(left[0]) or {}).get("issues") or ["盘前核验没有完成"]
-        reason = "已试%d次，%s" % (report.get("attempt", 0), issues[0]) if done else "盘前核验没有完成"
+        stock = report["stocks"].get(left[0]) or {}
+        reason = "盘前核验没有完成"
+        if done:
+            reason = "已试%d次，%s" % (report.get("attempt", 0), (stock.get("issues") or [reason])[0])
+            if stock.get("backup_note"):
+                reason += "；备用来源也没放行，" + stock["backup_note"]
     text = "、".join(names) + "：" + reason + "。"
     if final:
         _push_once(path, state, "final", push, "⛔ 公告没核完，今天不开仓",

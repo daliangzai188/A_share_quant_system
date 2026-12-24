@@ -93,6 +93,10 @@ def collect(root, req, build, now=_now):
     result = build(req["code"], req["signal_date"], root, req["planned_buy_date"])
     if result.get("code") != req["code"] or result.get("signal_date") != req["signal_date"]:
         raise ValueError("C risk: different evidence")
+    if stage == "PREOPEN" and result.get("fetched") is False:
+        from qmt_native_phase0.qn_candidate_backup import recheck_c
+        backup, note = recheck_c(path.parent, req, now(), result)
+        result = backup or dict(result, reason=result["reason"] + "；备用来源也没放行，" + note)
     finished = now()
     if _stage(req, finished) != stage:
         raise ValueError("C risk: evidence crosses review windows")

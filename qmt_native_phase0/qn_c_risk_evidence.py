@@ -11,6 +11,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 from pathlib import Path
 
 BJ = dt.timezone(dt.timedelta(hours=8))
@@ -19,6 +20,7 @@ INDEX_URL = "https://np-anotice-stock.eastmoney.com/api/security/ann"
 PRO_URL = "https://api.tushare.pro"
 HISTORY_TITLES = ("立案", "行政处罚", "结案", "终止调查")
 YEAR_DAYS = 365
+SEEN_DAYS = 10
 MIN_HALT_DAYS = 5
 AUDIT_COUNT = 2
 AUDIT_OK = "标准无保留意见"
@@ -381,6 +383,31 @@ def _index_time(raw):
     return value.astimezone(BJ) if value.tzinfo else value.replace(tzinfo=BJ)
 
 
+def title_key(title):
+    """去掉代码和简称前缀、日期后缀、标点、全半角差别的标题，供两个网站的公告目录互相比对。"""
+    t = unicodedata.normalize("NFKC", re.sub(r"<[^>]*>|\s", "", title))
+    for _ in range(2):  # 有的写成“代码:简称:标题”。
+        if ":" in t[:12]:
+            t = t.split(":", 1)[1]
+    t = re.sub(r"\(\d{4}/\d\d?/\d\d?\)$", "", t)  # 有的在末尾带公告日期，日期另外比对。
+    return re.sub(r"[^0-9A-Za-z*\u4e00-\u9fff]", "", t)
+
+
+def seen_titles(rows, signal, observed):
+    """本轮已经公开、已经核过的近期公告，按“日期 标题”记录。备用来源据此判断之后有没有新公告。"""
+    first, titles = (_date(signal) - dt.timedelta(days=SEEN_DAYS)).strftime("%Y%m%d"), set()
+    for row in rows:
+        if row["date"] < first:
+            continue
+        try:
+            times = [_index_time(row[key]) for key in ("indexed", "displayed") if row.get(key)]
+        except EvidenceError:
+            continue  # 时刻不可靠的不算核过，备用来源会把它当成新公告。
+        if max(times) <= observed if times else row["date"] < observed.astimezone(BJ).strftime("%Y%m%d"):
+            titles.add(row["date"] + " " + title_key(row["title"]))
+    return sorted(titles)
+
+
 def _fresh_kind(title):
     """沿用既有主体判断，补充只在候选复查时使用的风险标题。"""
     kind = _classify(title)
@@ -588,6 +615,7 @@ def _judge(code, day, fundamentals, records, registry, observed_at=None, notice_
 
 def build_evidence(code, signal_date, project_root, planned_buy_date=None):
     """只读核验，异常一律待核。不得将服务器错误正文或鉴权信息传入计划。"""
+    fetched = False
     try:
         _need(isinstance(code, str) and re.fullmatch(r"[0-9]{6}\.(?:SH|SZ|BJ)", code), "证券代码无效")
         today = dt.datetime.now(BJ).date()
@@ -606,10 +634,13 @@ def build_evidence(code, signal_date, project_root, planned_buy_date=None):
             observed = dt.datetime.now(BJ)
             _need(observed.date() == today and observed.strftime("%Y%m%d") <= through, "核验跨日，需重试")
             records = source.announcement_file(code, signal_date, through)
-        return _judge(code, signal_date, fundamentals, records, registry, observed, through)
+        fetched = True
+        result = _judge(code, signal_date, fundamentals, records, registry, observed, through)
+        result["facts"]["recent_titles"] = seen_titles(records, signal_date, observed)
+        return result
     except EvidenceError as exc:
         reason = str(exc)
     except Exception as exc:
         reason = "风险证据采集或核验失败（%s）" % type(exc).__name__
     return dict(code=code, signal_date=signal_date, decision="UNKNOWN", reason=reason,
-                facts={}, same_day_alerts=[])
+                facts={}, same_day_alerts=[], fetched=fetched)

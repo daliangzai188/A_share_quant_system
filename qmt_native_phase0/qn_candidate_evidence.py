@@ -8,7 +8,7 @@ import time
 
 from qmt_native_phase0.qn_c_risk_evidence import (
     AUDIT_BLOCK, AUDIT_OK, BJ, HISTORY_START, HISTORY_TITLES, MIN_HALT_DAYS, EvidenceError, Source, TemporaryFetchError, interrupted,
-    _audit_history, _date, _halt_streak, _index_time, _name_status, _need, _registry, _start,
+    _audit_history, _date, _halt_streak, _index_time, _name_status, _need, _registry, _start, seen_titles,
 )
 from qmt_native_phase0.qn_disclosures import (
     CASE_TITLE, LEVELS, VERIFIED, annual_update, available, classify, event, observations, resolve,
@@ -189,6 +189,8 @@ def filings(source, code, signal, buy, observed, issues, aliases=(), releases=No
                 rows.extend(extra.values())
         except (EvidenceError, ValueError, TypeError, KeyError):
             issues.append("公告索引待核 " + alias)
+    if "公告索引待核 " + code not in issues:
+        source.recent_titles = seen_titles(rows, signal, observed)
     table = _registry()
     batch = getattr(source, "batch", None)
     seen, groups = set(), {}
@@ -419,6 +421,8 @@ def inspect_candidate(source, code, signal, buy, observed, *, index_job=None):
     except (EvidenceError, ValueError, KeyError, TypeError, OverflowError):
         issues.append("补充财务证据待核")
     result = summarize(code, signal, buy, observed, info, notices, events, issues, source)
+    if isinstance(getattr(source, "recent_titles", None), list):
+        result["recent_titles"] = source.recent_titles
     if getattr(source, "reused", None):
         result["reused_documents"] = source.reused.copy()
         result["issues"].append("原件临时不可用，已复核同批原件，仍按原时点重试")
