@@ -489,7 +489,7 @@ def _post_market_finish(offline, target_str, failed_steps, target_date, live_fil
     report_next_day_candidates()
     # 决策链 summary 必须先于收盘推送：它设置 _last_final_plan（推送的唯一数据源）。
     # 原顺序 push 在前、summary 在后，push 会读到上一次旧计划；必须先生成本次
-    # 串行单仓结论，再推送“82.5%开仓”或“旧仓未清空不买”的准确结果。
+    # 串行单仓结论，再推送“按目标仓位开仓”或“旧仓未清空不买”的准确结果。
     _log_decision_chain_summary(target_str)
     if not (verified_run and load_stale_snapshot_note(PROJECT_ROOT, target_str)):
         push_open_plan_notification("收盘")  # 快照落后的批次由数据核对完成通知附正式计划。

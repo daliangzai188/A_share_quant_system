@@ -292,10 +292,10 @@
   },
   "position": {
     "initial_cash": 500000,
-    "target_position_pct": 0.825,
+    "target_position_pct": 0.70,
     "max_holding_count": 1,
-    "max_total_position_pct": 0.825,
-    "cash_buffer_pct": 0.175
+    "max_total_position_pct": 0.70,
+    "cash_buffer_pct": 0.30
   },
   "execution_assumption": {
     "buy_price_model": "T+1 open with dynamic slippage",

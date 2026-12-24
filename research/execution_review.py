@@ -20,7 +20,7 @@ from qmt_native_phase0.qn_review_evidence import number, shares
 from research.causality.auction import Order, match, minute_rows
 from src.daemon import buy_l, buy_m, common
 from src.market_data_quality import OPENING_SOURCES, digest, trading_date
-from src.portfolio_ace_m import ACE_HARD_MARGIN_PCT
+from src.portfolio_ace_m import ACE_HARD_MARGIN_PCT, SINGLE_STOCK_CAP_PCT
 
 
 def align(trades, reference, start, end):
@@ -80,7 +80,8 @@ def auction(t, bar, room, asset, cfg):
     base, up = bar["base"], bar["up"]
     if leg in ("A", "C"):
         hard = min(
-            budget + asset * ACE_HARD_MARGIN_PCT, room, bar["prev_amt"] * cfg["total_liquidity_cap_pct"]
+            budget + asset * ACE_HARD_MARGIN_PCT, max(budget, asset * SINGLE_STOCK_CAP_PCT), room,
+            bar["prev_amt"] * cfg["total_liquidity_cap_pct"],
         )
         price, _, qty, _, _ = common._ac_auction_order(
             upper_limit=up,

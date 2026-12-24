@@ -32,7 +32,7 @@ from src.broker_execution_service import IntentBrokerExecutionService
 from src.qmt_adapter import ACTIVE_ORDER_STATUSES, BrokerPositionsUnknownError
 from src.trade_recovery import RecoveryOutcome, TradeRecoveryCoordinator, normalize_broker_positions
 from qmt_inner.protocol import link_down_status
-from src.portfolio_ace_m import L_LEG, M_LEG
+from src.portfolio_ace_m import ACE_FULL_TARGET_PCT, L_LEG, M_LEG
 from src.daemon.common import (
     PROJECT_ROOT,
     _ACCOUNT_STATUS_DAILY_CACHE,
@@ -1223,10 +1223,10 @@ CAPACITY_WALL_STATE = PROJECT_ROOT / "data" / "state" / "capacity_wall_milestone
 
 
 def _check_capacity_wall_milestone(total_asset: float, config: dict, log: Any) -> None:
-    """容量墙里程碑提醒：82.5%目标仓位下账户总资产约达到1700万时推送。
+    """容量墙里程碑提醒：70%目标仓位下账户总资产约达到2000万时推送。
 
-    背景:历史两年全链重放(docs/capital_roadmap_2026.md)的80%口径阈值为1750万；
-    当前82.5%目标仓位达到同一1400万容量约需1700万，之后容量渐进摊薄。
+    背景:历史两年全链重放(docs/capital_roadmap_2026.md)的80%口径阈值为1750万，对应单笔1400万容量；
+    2026-12-25单票封顶改为70%后，达到同一1400万约需2000万，之后容量渐进摊薄。
     达标时提醒用户启动扩容研究：
     用届时积累的实盘逐片执行数据,扩大票域开发大容量新腿。
     每周最多提醒一次,直到用户处理(关闭=config.live_trade.capacity_wall_alert_enabled=false)。
@@ -1235,7 +1235,7 @@ def _check_capacity_wall_milestone(total_asset: float, config: dict, log: Any) -
         lt = config.get("live_trade", {})
         if not bool(lt.get("capacity_wall_alert_enabled", True)):
             return
-        threshold = float(lt.get("capacity_wall_alert_threshold", 17_000_000))
+        threshold = float(lt.get("capacity_wall_alert_threshold", 20_000_000))
         if total_asset < threshold:
             return
         today_s = today_beijing().strftime("%Y%m%d")
@@ -1253,7 +1253,7 @@ def _check_capacity_wall_milestone(total_asset: float, config: dict, log: Any) -
                     total_asset / 1e4, threshold / 1e4)
         _notify("system_error", "🏁 里程碑:账户达到当前容量墙",
                 f"总资产{total_asset / 1e4:.0f}万。当前小票策略池的满速复利区已跑完"
-                f"(82.5%目标仓位开始超过中位票2%容量),此后每笔收益率将随资金增长摊薄"
+                f"({ACE_FULL_TARGET_PCT:.0%}目标仓位开始超过中位票2%容量),此后每笔收益率将随资金增长摊薄"
                 f"(渐近线约1亿,见docs/capital_roadmap_2026.md)。是时候启动新阶段研究:"
                 f"用这段时间积累的实盘逐片执行数据,研究容量墙之后的扩容策略"
                 f"(扩大票域/大容量新腿)。请找Claude开工。",
@@ -1268,6 +1268,7 @@ def _strategy_only_market_value(
     exclude_due_today: bool = False,
     as_of_date: str = "",
     family: str | None = None,
+    occupying: bool | None = None,
 ) -> float:
     """QMT持仓中仅属于本策略系统的市值(2026-07-17 用户拍板:打新中签的
     债券/股票、人工买入等一切非策略持仓,不进入交易系统逻辑)。
@@ -1277,14 +1278,16 @@ def _strategy_only_market_value(
     total_position_cap 的策略额度。本地持仓文件只由策略成交写入(record_buy),
     因此"在本地"是策略身份的唯一判据，覆盖 A/C/M/L，并保留历史持仓（含退役的E、D）的身份识别。
 
-    exclude_due_today/as_of_date 仅为兼容旧调用签名保留，现已不再排除到期仓。
+    occupying：True=只计仍占名额的仓，False=只计停牌锁住、不占名额的旧仓，按 as_of_date（默认当天）判断；None=全部。
+    exclude_due_today 仅为兼容旧调用签名保留，现已不再排除到期仓。
     新口径要求旧策略仓实际清空前禁止新开仓，因此今日到期、逾期、sell_pending
     与普通未到期仓都必须计入策略市值。
     """
     # 近期被自动幽灵清理误关、但券商又返回的持仓仍属于策略仓。
     # 在恢复写盘完成前也要计入市值，不允许短暂降级成外部仓而腾出仓位。
     # family="ACE"/"M" 只计对应策略族（ACE与M资金分开计算仓位上限）。
-    local_aliases = _strategy_identity_aliases(include_recent_ghost=True, family=family)
+    local_aliases = _strategy_identity_aliases(
+        include_recent_ghost=True, family=family, occupying=occupying, slot_day=as_of_date)
     total = 0.0
     for p in (broker_positions or []):
         if int(getattr(p, "volume", 0) or 0) <= 0:
@@ -1294,14 +1297,13 @@ def _strategy_only_market_value(
     return total
 
 
-def _non_ace_market_value(broker_positions: Any) -> float:
-    """与 ACE 资金分开的并行策略仓市值：M，ACE+M+L 新框架再加 L（2026-11-26）。ACE 开仓上限按 99.5% 减去它。
-
-    现行框架没有 L 仓，返回值就是 M 市值本身（与原来逐位相同）。
+def _non_ace_market_value(broker_positions: Any, day: str = "") -> float:
+    """与 ACE 当日开仓分开的并行占用：M，ACE+M+L 新框架再加 L（2026-11-26），再加停牌锁住、不占名额的 ACE 旧仓
+    （2026-12-25）。ACE 开仓上限按 99.5% 减去它。没有 L 仓和停牌旧仓时，返回值就是 M 市值本身。
     """
-    m_value = _strategy_only_market_value(broker_positions, family=M_LEG)
-    l_value = _strategy_only_market_value(broker_positions, family=L_LEG)
-    return m_value + l_value if l_value else m_value
+    return (_strategy_only_market_value(broker_positions, family=M_LEG)
+            + _strategy_only_market_value(broker_positions, family=L_LEG)
+            + _strategy_only_market_value(broker_positions, family="ACE", occupying=False, as_of_date=day))
 
 
 def _broker_has_strategy_position(broker_positions: Any) -> bool:
@@ -1327,8 +1329,12 @@ def _broker_has_preexisting_strategy_position(
     broker_positions: Any,
     as_of_date: str = "",
     family: str | None = "ACE",
+    *,
+    include_locked: bool = False,
 ) -> bool:
-    """券商是否仍实际持有“本次开仓日前已存在”的系统策略仓。
+    """券商是否仍实际持有“本次开仓日前已存在”、并且还占着名额的系统策略仓。
+
+    停牌锁住的旧仓不再占名额（见 _slot_released）；include_locked=True 时照样算进来，给“有任何旧仓都不行”的同日分仓用。
 
     本地 open/sell_pending 记录提供策略身份，券商 volume>0 提供实际持仓事实；
     两者必须同时匹配才阻断，因此打新中签、债券和人工仓不会误触发。
@@ -1344,6 +1350,7 @@ def _broker_has_preexisting_strategy_position(
         include_recent_ghost=True,
         preexisting_on=check_date,
         family=family,
+        occupying=None if include_locked else True,
     )
     if not preexisting_aliases:
         return False

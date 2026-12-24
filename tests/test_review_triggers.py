@@ -346,7 +346,7 @@ class DailyCheckTests(unittest.TestCase):
         warnings = config["strategy_warnings"]
         self.assertTrue(warnings["enabled"])
         # ACE+M框架（回滚用）的冻结线；E 2026-12-18删除后按A/C重算（见docs/warning_baselines_20261218.md）。
-        self.assertEqual(warnings["middle"], {"M": 0.0, "combo_drawdown": -0.322})
+        self.assertEqual(warnings["middle"], {"M": 0.0, "combo_drawdown": -0.275})
         self.assertEqual(warnings["final"], {"A": -0.507, "C": -0.709, "shadow_drawdown": -0.538,
                                              "combo_drawdown": -0.5})
         self.assertEqual((warnings["factor_health_months"], warnings["relative_days"], warnings["escalate_open_days"]),

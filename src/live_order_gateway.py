@@ -184,12 +184,13 @@ class LiveOrderGateway:
         transition_full_cash: bool = False,
     ) -> pd.DataFrame:
         rows: list[dict[str, Any]] = []
-        # 0=取消固定金额限额，改由82.5%目标总仓位和85%单票硬顶接管。
+        # 0=取消固定金额限额，改由目标总仓位和单票封顶（2026-12-25起都是70%）接管。
         # transition_full_cash 参数仅为兼容旧计划文件保留，不再具有放宽仓位的能力；
         # 否则历史调用传 True 会重新打开已经取消的“旧仓未卖先买”衔接口径。
         max_order_amount = float(self.live_config.get("max_single_order_amount", 0) or 0)
-        max_position_pct = float(self.live_config.get("max_position_pct", ACE_FULL_HARD_CAP_PCT))
-        max_total_position_pct = float(self.live_config.get("max_total_position_pct", ACE_FULL_TARGET_PCT))
+        max_position_pct = min(float(self.live_config.get("max_position_pct", ACE_FULL_HARD_CAP_PCT)), ACE_FULL_HARD_CAP_PCT)
+        max_total_position_pct = min(
+            float(self.live_config.get("max_total_position_pct", ACE_FULL_TARGET_PCT)), ACE_FULL_TARGET_PCT)
         effective_total_position_pct = max_total_position_pct
         round_lot_size = int(self.live_config.get("round_lot_size", 100))
         limit_tolerance = float(self.live_config.get("limit_price_tolerance", 0.001))

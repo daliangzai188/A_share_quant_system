@@ -7,6 +7,9 @@
 > config.live_trade.pov_* 六键,pov_enabled=true。逐片执行记录 reports/pov_execution_log.csv,
 > 用于上线后滚动校准竞价占比/首片占比参数。
 
+> **2026-12-25 起**：本文的 82.5% 目标和 85% 单票硬顶都改为单票封顶 70%，配置里的 `max_position_pct`、`max_total_position_pct`、
+> `entry_min_acceptable_position_pct` 已去掉，数字只看 `src/portfolio_ace_m.py`；停牌锁住的旧仓不再挡新仓，见 `docs/single_stock_cap.md`。
+
 ## 一、三层限额结构
 
 ```

@@ -272,7 +272,7 @@ class RunAlignmentTests(unittest.TestCase):
                   "legs": {"A": pd.DataFrame({"action_date": [cut], "ts_code": ["000001.SZ"]})}}
         seen = []
 
-        def fake_gated(_shadow, *, ma_window, lag, ungated_from=""):
+        def fake_gated(_shadow, *, ma_window, lag, ungated_from="", slot_end=None):
             seen.append(ungated_from)
             return _replay([])
 

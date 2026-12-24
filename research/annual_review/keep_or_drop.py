@@ -6,7 +6,7 @@
 """
 import sys
 
-from _common import SPANS, load, market_nav, read_bans, replay, span_stats
+from _common import SPANS, SUSPENDED, load, market_nav, read_bans, replay, span_stats
 import pandas as pd
 import src.ace_m_replay as engine
 
@@ -38,8 +38,9 @@ def row(name, equity, trades):
 
 
 args = (base["days"], base["plans"], base["ace_allowed"])
-rows = [row("只用ACE（停手日不开仓，没有M、L）", *engine.replay_ace_m(*args, {}, base["m_outcome"], use_m=False, ace_halted_weight=0.0, **base["fees"]))[0],
-        row("ACE+M（旧框架，没有L）", *engine.replay_ace_m(*args, base["m_candidates"], base["m_outcome"], **base["fees"]))[0]]
+rows = [row("只用ACE（停手日不开仓，没有M、L）", *engine.replay_ace_m(*args, {}, base["m_outcome"], use_m=False, ace_halted_weight=0.0,
+                                                       suspended=SUSPENDED, **base["fees"]))[0],
+        row("ACE+M（旧框架，没有L）", *engine.replay_ace_m(*args, base["m_candidates"], base["m_outcome"], suspended=SUSPENDED, **base["fees"]))[0]]
 for name, change in (("现行 ACE+M+L", {}), ("现行框架去掉M", {"m_candidates": {}}), ("现行框架去掉L", {"l_picks": {}})):
     for label, use in (("", frozenset()), ("（含红色排除）", bans)):
         rows.append(row(name + label, *replay(base, bans=use, **change))[0])

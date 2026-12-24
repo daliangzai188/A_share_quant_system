@@ -16,6 +16,7 @@ from src.equity_curve_stop import allowed_flags, gated_replay
 from src.portfolio_ace_m import ACE_LEG_PRIORITY
 from src.review_triggers import ReviewTrigger, alignment_triggers, check_failure_trigger, retired_leg_held_dates
 from src.strategy_m_reference import MReference
+from src.suspended_holding import DailySuspensions, slot_end
 
 
 def plan_codes_by_date(legs: Mapping[str, pd.DataFrame], start: str, end: str) -> dict[str, set[str]]:
@@ -200,7 +201,10 @@ def run_alignment(
             merged.setdefault(day, set()).update(codes)
         risk_options = {"blocked_c_codes": merged,
                         "excluded_c_dates": set(risk_options.get("excluded_c_dates", ())) | red_days}
-    replay = gated_replay(replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start)
+    suspended = None if raw_dir is None else DailySuspensions(raw_dir)   # 停牌锁住的旧仓不占名额（2026-12-25），和实盘一致
+    replay = gated_replay(
+        replay_shadow, ma_window=ma_window, lag=lag, ungated_from=rule_start,
+        slot_end=None if suspended is None else lambda plan, until, dates: slot_end(plan, until, dates, suspended))
     if ((risk_options.get("excluded_c_dates") or retired_days) and "position_opened" not in replay
             and replay["status"].isin(["NO_PLAN", "SKIP_OCCUPIED"]).all()):
         # 全窗口仅有的计划被排除时（C受阻，或退役腿旧仓占着），现金账不会生成 position_opened 列。
@@ -216,6 +220,7 @@ def run_alignment(
         ace_plan_codes=plan_codes_by_date(aligned_shadow["legs"], rule_start, str(end)) if rule_start else None,
         ace_m_l_start=transition,
         l_reference=_l_reference(ace_m_l_start, project_root, raw_dir),
+        suspended=suspended,
         **risk_options,
     )
 

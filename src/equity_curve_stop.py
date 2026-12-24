@@ -21,7 +21,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
@@ -345,6 +345,7 @@ def build_shadow_nav(
 def gated_replay(
     shadow: Mapping[str, Any], *, ma_window: int, lag: int, ungated_from: str = "",
     allowed_dates_override: Iterable[str] | None = None,
+    slot_end: Callable[..., str] | None = None,
 ) -> pd.DataFrame:
     """按停手判定剔除停手日计划后重放，即实盘账户按正式规则应有的逐笔开平仓。
 
@@ -352,6 +353,7 @@ def gated_replay(
     （只是仓位变小，哪天开哪一笔不变），所以这天及之后的计划不再剔除；
     留空则全程剔除停手日计划（ACE+M之前的口径）。
     allowed_dates_override：仅供实盘历史分段对账传入各版本独立计算的允许日；默认仍使用本影子净值。
+    slot_end：仅供实盘逐笔对账传入，停牌锁住的旧仓提前放开名额（src.suspended_holding）；默认不放开。
     """
 
     from src.acde_rolling_framework import FIXED_PRIORITY, replay_action_date_cash_portfolio
@@ -365,6 +367,7 @@ def gated_replay(
         filter_plans_to_allowed_dates(shadow["legs"], allowed),
         action_dates=shadow["action_dates"],
         priority=FIXED_PRIORITY,
+        slot_end=slot_end,
         **shadow["execution"],
     )
 

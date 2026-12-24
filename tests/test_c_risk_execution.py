@@ -81,7 +81,7 @@ def test_c_proof_bound_to_date_and_stock_does_not_block_a(session, evidence):
 @pytest.mark.parametrize("mode,streak,pref,c_pct,hard,l_pct", [
     ("FULL", 1., "C", .10, .10, .398),
     ("FULL", .3, "L", .10, .10, .597 * .3),
-    ("FULL", 1., "", .10, .10, .17),
+    ("FULL", 1., "", .10, .10, .25),
     ("REDUCED", .3, "C", .06, .085, .18),
 ])
 def test_limit_from_first_order_no_redistribution_to_l(session, evidence, mode, streak, pref, c_pct, hard, l_pct):
@@ -154,7 +154,7 @@ def test_retry_and_pov_revalidate_before_ordering(session, evidence, problem):
     elif problem == "block":
         evidence("BLOCK")
     elif problem == "cap":
-        pending["entry_hard_cap_amount"] = item["hard_cap_amount"] = ASSET * .85
+        pending["entry_hard_cap_amount"] = item["hard_cap_amount"] = ASSET * .70
     elif problem == "snapshot":
         pending["entry_equity_snapshot"] = item["equity_snapshot"] = 0.
     elif problem == "stale":
@@ -191,7 +191,7 @@ def test_cancelled_c_same_stock_avoided_by_l_and_m(market, evidence, decision):
     case._run(buy_m.job_m_premarket_buy, adapter, now=AUCTION)
     assert [order.ts_code for order in adapter.orders] == [M]
     assert not m_item(case).get("ml_l_code")
-    assert m_item(case)["target_amount"] == pytest.approx(82_500.)
+    assert m_item(case)["target_amount"] == pytest.approx(70_000.)
     case._run(buy_l.job_l_after_auction, adapter, now=RESULT)
     assert not case.l_state.exists()
 
@@ -282,7 +282,7 @@ def test_blocked_decision_still_excludes_same_l_m_when_request_is_lost(market, e
         assert not adapter.orders
         case._run(buy_m.job_m_premarket_buy, adapter, now=AUCTION, decisions=decisions)
         assert [order.ts_code for order in adapter.orders] == [M]
-        assert m_item(case)["target_amount"] == pytest.approx(82_500.)
+        assert m_item(case)["target_amount"] == pytest.approx(70_000.)
         blocked = case._run(lambda: plans._blocked_c_aliases(DAY, case.config), adapter, now=AUCTION, decisions=decisions)
         assert L.split(".")[0] in blocked
         if damage == "mismatch":

@@ -90,7 +90,7 @@ def test_missing_liquidity_when_blocked_is_not_a_cash_shortfall():
 
 @pytest.mark.parametrize("mode, phase, rule", [
     ("REDUCED", "方案甲停手期", "ACE规则目标20%"),
-    ("FULL", "方案甲正常期", "ACE规则目标82.5%"),
+    ("FULL", "方案甲正常期", "ACE规则目标70%"),
     ("BLOCKED", "方案甲判定无效", "ACE禁止新开仓"),
 ])
 def test_morning_notification_puts_gate_state_first(mode, phase, rule, tmp_path):
@@ -163,7 +163,7 @@ def test_m_plan_reserves_ace_holdings_even_without_a_new_ace_candidate():
          patch.object(reports, "load_json_config", return_value={}), \
          patch.object(reports, "_ace_gate_mode_for", return_value="REDUCED"), \
          patch.object(reports, "now_beijing", return_value=datetime(2026, 11, 16, 8, 50)), \
-         patch.object(reports, "has_open_local_position", side_effect=lambda family: family == "ACE"):
+         patch.object(reports, "has_open_local_position", side_effect=lambda family, day="": family == "ACE"):
         message, _ = reports._m_plan_line("20261116", ace_active=False)
     assert "规则仓位上限为总资产17.5%" in message and "仅用闲置资金" in message
     assert "82.5%" not in message

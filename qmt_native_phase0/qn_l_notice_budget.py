@@ -120,6 +120,8 @@ def l_budget_text(plan, signal_date, *, config, state_dir, log_dir, held):
     )
 
     buy_date = str(plan['planned_buy_date'])
+    if any(p.get('locked') for p in held or ()):
+        return '预计开仓比例和金额待盘前核定（账户里有停牌锁住的旧仓，占用的资金要先扣）。'
     saved_at, files = read_committed_snapshot(state_dir / 'live', (DECISION, ACCOUNT, TRADES, POSITIONS, C_REQ, C_CHECK))
     close = signal_date + '1505'
     if not close <= re.sub(r'\D', '', saved_at)[:12] < buy_date + '0920':

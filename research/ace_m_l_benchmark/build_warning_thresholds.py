@@ -188,7 +188,7 @@ def check_baselines(config, result):
             "regime_min_months": 5, "regime_stall_min_limit_up": 40, "regime_stall_months": 3}},
         "drawdown_alert": {"enabled": True, "threshold": -0.30},
         "review_triggers": {"enabled": True, "pool_coverage_min_ratio": 0.30, "pool_coverage_min_limit_up": 10,
-                            "ace_slippage_limit_pct": health["ace_slippage"]["limit_pct"],
+                            "ace_slippage_limit_pct": min(1.0, health["ace_slippage"]["limit_pct"]),   # 只收紧不放宽（2026-12-25）
                             "m_slippage_limit_pct": 1.5, "l_slippage_limit_pct": 1.5, "live_loss_months": 3,
                             "m_slippage_trades": 10, "l_slippage_trades": 10, "ace_slippage_trades": 10},
     }
@@ -275,6 +275,7 @@ def compute(args, root: Path, tmp: Path) -> dict:
     from src.equity_curve_stop import ace_confirmed_flags, allowed_flags, load_settings
     from src.strategy_m import m_sort_for_config
     from src.strategy_m_reference import MReference
+    from src.suspended_holding import DailySuspensions
     from src.strategy_warnings import _cached_m_inputs, _l_replay_inputs, leg_trades, load_warning_settings, m_solo_trades
     from src.utils.config import load_json_config
 
@@ -308,7 +309,7 @@ def compute(args, root: Path, tmp: Path) -> dict:
     fees = {"commission_rate": float(analysis.get("commission_rate", 0.0003)),
             "minimum_commission": float(analysis.get("minimum_commission", 5.0)),
             "transfer_rate": float(analysis.get("transfer_fee_rate", 0.00001)),
-            "stamp_schedule": analysis.get("stamp_tax_schedule")}
+            "stamp_schedule": analysis.get("stamp_tax_schedule"), "suspended": DailySuspensions(raw)}
     plans = ace_plans_by_day(shadow["legs"])
     l_picks = None
     if args.framework == "ace_m_l":

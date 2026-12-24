@@ -52,7 +52,7 @@ def cl_history(c_losses=False):
 @pytest.mark.parametrize("c_losses, normal, l_allowed, weights", [
     (False, True, True, [0.597, 0.398]),
     (True, True, True, [0.398, 0.597]),
-    (False, True, False, [0.825, 0.170]),
+    (False, True, False, [0.70, 0.25]),
     (False, False, True, [0.200, 0.600]),
     (True, False, False, [0.200, 0.250]),
 ])
@@ -62,7 +62,7 @@ def test_cl_split_only_after_three_closed_per_leg_and_both_normal(c_losses, norm
     trades = replay(ace=ace, l=picks, l_fill=lambda c, day: outcomes[day], book=book,
                     gates={OPEN: normal}, l_ok={OPEN: l_allowed}, m={OPEN: [M]})
     assert trades.leg.tolist() == ["C", "L"] * 4
-    assert trades.weight.tolist() == pytest.approx([0.825, 0.17] * 3 + weights, abs=0.00005)
+    assert trades.weight.tolist() == pytest.approx([0.70, 0.25] * 3 + weights, abs=0.00005)
     ref = cl_reference_payload(book, SIGNAL, OPEN)
     assert ref["C_count"] == ref["L_count"] == 3
     assert ref["preference"] == ("L" if c_losses else "C")
@@ -71,7 +71,7 @@ def test_cl_split_only_after_three_closed_per_leg_and_both_normal(c_losses, norm
 @pytest.mark.parametrize("c_opened, l_fills, same_code, legs, weights", [
     (True, False, False, ["C"], [0.597]),
     (False, True, False, ["L"], [0.398]),
-    (True, True, True, ["C"], [0.825]),
+    (True, True, True, ["C"], [0.70]),
     (False, True, True, [], []),
 ])
 def test_cl_no_reallocation_or_same_stock_fallback(c_opened, l_fills, same_code, legs, weights):
@@ -112,9 +112,9 @@ def test_reference_net_returns_include_fees():
 
 @pytest.mark.parametrize("normal, l_allowed, weights", [
     (True, True, [0.25, 0.44775]),
-    (True, False, [0.25, 0.745]),
+    (True, False, [0.25, 0.70]),
     (False, True, [0.60, 0.395]),
-    (False, False, [0.25, 0.745]),
+    (False, False, [0.25, 0.70]),
 ])
 def test_ml_gate_states_and_m_skips_first_l_ticker(normal, l_allowed, weights):
     trades = replay(m={OPEN: ["300002", M]}, l={OPEN: [L]}, gates={OPEN: normal}, l_ok={OPEN: l_allowed})
@@ -145,7 +145,7 @@ def test_existing_l_does_not_trigger_joint_rule_or_reenter_on_exit_day():
     trades = replay(l={DAYS[0]: [L], DAYS[1]: [L], DAYS[2]: [L]}, m={DAYS[1]: [M]})
     assert trades.action_date.tolist() == list(DAYS[:3])
     assert trades.leg.tolist() == ["L", "M", "L"]
-    assert trades.weight.tolist() == pytest.approx([0.25, 0.745, 0.25])
+    assert trades.weight.tolist() == pytest.approx([0.25, 0.70, 0.25])
 
 
 def test_unresolved_l_and_m_hold_without_future_proceeds_or_reentry():
@@ -224,14 +224,16 @@ def test_bad_or_missing_reference_cannot_silently_fall_back(corrupt):
         cl_preference_from_plan(plan, SIGNAL, OPEN)
 
 
-def test_unsettled_l_reserves_old_position_after_other_joint_order_closes():
-    # 第一次 M 限 44.775%，退出后 L 仍未结算，第二次 M 仅扣旧仓 25%。
+@pytest.mark.parametrize("gates,weights", [({}, [0.44775, 0.70]), ({OPEN: False}, [0.395, 0.395])])
+def test_unsettled_l_reserves_old_position_after_other_joint_order_closes(gates, weights):
+    # 第一次 M 限 44.775%，退出后 L 仍未结算，第二次 M 扣旧仓 25% 后仍够 70%。
+    # 停手期买的 L 占 60%，不走 M、L 分仓，前后两次 M 都只剩 99.5% − 60%。
     unsettled = Mock(return_value=UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0))
     trades = replay(l={OPEN: [L], DAYS[8]: [C]}, m={OPEN: [L, M], DAYS[8]: [L, M]},
-                    l_fill=unsettled)
+                    l_fill=unsettled, gates=gates)
     assert unsettled.call_count == 1
     assert trades.ts_code.tolist() == [M, M]
-    assert trades.weight.tolist() == pytest.approx([0.44775, 0.745])
+    assert trades.weight.tolist() == pytest.approx(weights)
 
 
 @pytest.mark.parametrize("bad_date", [SIGNAL, DAYS[4], "2026xxxx", "", None])

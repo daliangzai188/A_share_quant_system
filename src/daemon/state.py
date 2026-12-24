@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import threading
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from src.utils.time_utils import BEIJING_TZ, now_beijing, today_beijing
 from src.trade_intent_store import TradeIntentStore
 from src.strategy_identity import normalize_strategy_record
 from src.portfolio_ace_m import ALL_LEGS, EXIT_ONLY_LEGS, position_in_family
+from src.suspended_holding import DailySuspensions, slot_released
 from src.daemon.common import (
     EXIT_EXECUTION_STATE_FILE,
     PENDING_BUY_FILE,
@@ -143,15 +145,36 @@ def _is_recent_auto_ghost_clear(
     return 0 <= age <= max(int(max_age_days), 0)
 
 
+@lru_cache(maxsize=4)
+def _daily_suspensions(raw_dir: str) -> DailySuspensions:
+    return DailySuspensions(raw_dir)
+
+
+def _slot_released(position: dict[str, Any], day: str = "") -> bool:
+    """停牌锁住、过了计划卖出日还没卖掉的旧仓，不再占本策略名额（2026-12-25，规则见 src.suspended_holding）。
+
+    只影响“还能不能开新仓”：市值照旧计入合计 99.5%，同票照旧不买，平仓链路照旧每天卖。判断出错时照旧占名额。
+    """
+    try:
+        return slot_released(position, day or today_beijing().strftime("%Y%m%d"),
+                             _daily_suspensions(str(PROJECT_ROOT / "data" / "raw")))
+    except Exception as exc:
+        logger().error("停牌旧仓 %s 是否占名额没核清，按仍占名额处理：%s", position.get("ts_code", ""), exc)
+        return False
+
+
 def _strategy_identity_aliases(
     *,
     include_recent_ghost: bool = False,
     preexisting_on: str = "",
     family: str | None = None,
+    occupying: bool | None = None,
+    slot_day: str = "",
 ) -> set[str]:
     """返回本系统策略持仓的代码身份集。
 
     family：None=全部策略；"ACE"=A/C（含退役E等历史仓，不含M/L）；"M"=只看M（2026-11-12 ACE+M 并行持仓）。
+    occupying：None=全部；True=只要仍占名额的；False=只要停牌锁住、不占名额的（按 slot_day 这个交易日算，默认当天）。
     """
 
     check_date = str(preexisting_on or "").replace("-", "")[:8]
@@ -173,6 +196,8 @@ def _strategy_identity_aliases(
             )[:8]
             if buy_date == check_date:
                 continue
+        if occupying is not None and _slot_released(position, slot_day or check_date) is occupying:
+            continue
         aliases.update(_ts_code_aliases(position.get("ts_code", "")))
     return aliases
 
@@ -837,7 +862,7 @@ def _pov_active_today() -> bool:
 
 
 def _has_pending_buy_for_code(ts_code: str) -> bool:
-    """竞价残单未确认终态时禁止POV叠加，避免两路委托合计越过85%硬顶。"""
+    """竞价残单未确认终态时禁止POV叠加，避免两路委托合计越过单票硬顶。"""
     aliases = _ts_code_aliases(ts_code)
     return any(
         any(alias in aliases for alias in _ts_code_aliases(order.get("ts_code", "")))

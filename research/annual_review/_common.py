@@ -13,8 +13,10 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 from src.ace_m_replay import RawPrices, UnsettledReplayOutcome, make_l_outcome, make_m_outcome, replay_ace_m_l  # noqa: E402
 from src.strategy_l_reference import load_name_history  # noqa: E402
+from src.suspended_holding import DailySuspensions  # noqa: E402
 
 RAW = CODE / "data/raw"
+SUSPENDED = DailySuspensions(RAW)   # 停牌锁住的旧仓不占名额，和实盘同一判断；传 suspended=None 就是旧规则
 # docs/equity_curve_stop.md 第九节现行收益口径的分段：早两年样本外、三年样本内、2026-08 起
 SPANS = {"五年": ("20210801", "20260731"), "早两年": ("20210801", "20230731"), "后三年": ("20230801", "20260731"),
          "8月以来": ("20260801", "20991231")}
@@ -60,7 +62,8 @@ def replay(base, *, bans=frozenset(), limit=True, **changes):
         cands = {d: [c for c in codes if (d, c) not in bans] for d, codes in cands.items()}
     limited = changes.get("a_limited", base["a_limited"])
     return replay_ace_m_l(v["days"], plans, v["ace_allowed"], cands, v["m_outcome"], picks, v["l_outcome"], v["l_allowed"],
-                          c_risks=v["c_risks"], a_turnover=(lambda d, p: limited.get(d, False)) if limit else None, **base["fees"])
+                          c_risks=v["c_risks"], a_turnover=(lambda d, p: limited.get(d, False)) if limit else None,
+                          suspended=changes.get("suspended", SUSPENDED), **base["fees"])
 
 
 def use_panel(folder):

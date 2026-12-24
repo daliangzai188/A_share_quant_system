@@ -49,6 +49,7 @@ from src.daemon.common import (
 from src.daemon.state import (
     _is_recent_auto_ghost_clear,
     _position_manual_exit_only,
+    _slot_released,
     _pov_active_today,
     _pov_load_state,
     load_pending_buys,
@@ -85,7 +86,7 @@ from src.daemon.buy import (
 )
 from src.daemon.buy_m import M_POV_END_TIME, M_SIGNAL_RECENT_PATH
 from src.daemon.plan_notice import (
-    _ace_no_open_plan_reason, _format_candidate_stock, _format_strategy_candidate,
+    _ace_no_open_plan_reason, _format_candidate_stock, _format_strategy_candidate, _marked_positions,
     close_review_reason, closing_budget_inputs, deliver_open_plan_notice, l_plan_line, plan_holding_line,
     read_open_plan_push, record_exclusion, review_quality,
 )
@@ -549,8 +550,11 @@ def _log_close_pipeline_candidate_summary(signal_date: str, *, render_only=False
             "┃ 口径：只读取当日产物；不重算、不参与下单；执行层按A>C真实开仓日互斥",
         ]
         try:
-            held = {family for position in load_positions() if position.get("status") in ("open", "sell_pending")
-                    for family in ("ACE", "M", "L") if position_in_family(position, family)}
+            held = [position for position in load_positions() if position.get("status") in ("open", "sell_pending")]
+            if held:
+                buy_day = next_n_trade_days(datetime.datetime.strptime(signal_date, "%Y%m%d").date(), 1).strftime("%Y%m%d")
+                held = [position for position in held if not _slot_released(position, buy_day)]
+            held = {family for position in held for family in ("ACE", "M", "L") if position_in_family(position, family)}
         except (OSError, RuntimeError, ValueError, TypeError, AttributeError) as exc:
             # 统计本身不依赖持仓。读不到时只展示原始候选，不能推断“持仓阻断”。
             logger().warning("收盘持仓暂无法确认，继续显示候选统计：%s", type(exc).__name__)
@@ -988,15 +992,16 @@ def _live_plan_sizing_uncached(
                 "blocked_by_existing_position": True,
                 "available_cash": float(getattr(account, "available_cash", 0.0) or 0.0),
                 "total_asset": float(getattr(account, "total_asset", 0.0) or 0.0),
-                "ace_market_value": _strategy_only_market_value(positions_live, family="ACE"),
-                "m_market_value": _strategy_only_market_value(positions_live, family=M_LEG),
+                "ace_market_value": _strategy_only_market_value(
+                    positions_live, family="ACE", occupying=True, as_of_date=action_date),
+                "m_market_value": _non_ace_market_value(positions_live, action_date),
                 "transition": False,
                 "risk_flags": "EXISTING_STRATEGY_POSITION_BLOCK",
             }
         market_value = _strategy_only_market_value(
-            positions_live, exclude_due_today=False, as_of_date=action_date, family="ACE"
+            positions_live, exclude_due_today=False, as_of_date=action_date, family="ACE", occupying=True
         )
-        m_market_value = _non_ace_market_value(positions_live)
+        m_market_value = _non_ace_market_value(positions_live, action_date)
         sizing_mode = _ace_gate_mode_for(action_date)
         sized = resize_buy_orders_for_live_account(
             planned_orders=pd.DataFrame([{
@@ -1182,6 +1187,7 @@ def _local_position_blocks_open_plan_broadcast(
     近期被自动误清的持仓也继续按策略仓处理，直至券商恢复对账或三次完整
     快照确认其确实不存在。已经写入 broker_confirmed_absent=True 的记录正是
     三次完整快照确认后的关闭结果，不能再被摘要层重复判成“尚未清空”。
+    停牌锁住、过了计划卖出日的旧仓不再占名额（2026-12-25），与真实下单门禁一致。
     """
 
     return any(
@@ -1194,6 +1200,7 @@ def _local_position_blocks_open_plan_broadcast(
         )
         # 2026-11-12 ACE+M：M持仓不阻断ACE开仓计划。
         and position_in_family(position, "ACE")
+        and not _slot_released(position, action_date)
         for position in positions
     )
 
@@ -1719,7 +1726,7 @@ def _log_decision_chain_summary(signal_date: str) -> dict[str, Any] | None:
         )
         positions = [
             position
-            for position in load_positions()
+            for position in _marked_positions(str(action_date), load_positions())
             if str(position.get("status", "")).lower() in {"open", "sell_pending"}
         ]
         blocked = _local_position_blocks_open_plan_broadcast(positions, action_date)
@@ -1910,11 +1917,11 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
         signal = latest_signal_for_buy_date(M_SIGNAL_RECENT_PATH, str(action_date))
         if not signal:
             return "", ""
-        if has_open_local_position(M_LEG):
+        if has_open_local_position(M_LEG, str(action_date)):
             return "M：仍有M持仓（当天收盘卖出），M同一时间最多1只，不开新M。", ""
         config = load_json_config(PROJECT_ROOT / "config" / "config.json")
         if (signal.get("candidates") and portfolio_framework(config) == FRAMEWORK_ACE_M_L
-                and (has_open_local_position("ACE") or ace_active)):
+                and (has_open_local_position("ACE", str(action_date)) or ace_active)):
             return "M：ACE+M+L下ACE今天有开仓计划或持仓，M不开仓。", ""
         if _close_data_block_reason(config, str(action_date)):
             return "M不开新仓（收盘数据核对未通过）。", ""
@@ -1932,8 +1939,8 @@ def _m_plan_line(action_date: str, *, ace_active: bool, plan=None, framework_kwa
                 filtered = dict(filtered, candidates=kept) if kept else None
         now = now_beijing()
         options = dict(
-            action_date=action_date, ace_active=ace_active or has_open_local_position("ACE"),
-            plan=plan or {}, positions=load_positions(),
+            action_date=action_date, ace_active=ace_active or has_open_local_position("ACE", str(action_date)),
+            plan=plan or {}, positions=_marked_positions(str(action_date)),
             config=config,
             gate_mode=_ace_gate_mode_for(action_date), has_m_position=False,
             window_closed=(str(action_date) < now.strftime("%Y%m%d")
@@ -2174,7 +2181,7 @@ def _close_sources_ready(signal, action):
     if not gate["allowed"]:
         return False
     if (portfolio_framework(config) != FRAMEWORK_ACE_M_L or not (config.get("strategy_l") or {}).get("enabled", True)
-            or has_open_local_position("L")):
+            or has_open_local_position("L", action)):
         return True
     item = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, action) or {}
     if item.get("lhb_source") == "eastmoney":
@@ -2207,7 +2214,7 @@ def _close_round(plan):
     return dict(first_sent=signal in record.get("signal_dates", []), ready=ready,
                 summary=_log_close_pipeline_candidate_summary(signal, render_only=True) if ready else "",
                 pending=plan.get("pending_candidate"), initial_pending=record.get("pending", True),
-                l_held=has_open_local_position("L"),
+                l_held=has_open_local_position("L", action),
                 c_blocked=bool(plan.get("c_blocked_code") and not plan.get("ace_blocked_by_holdings")))
 
 

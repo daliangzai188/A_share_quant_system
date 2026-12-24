@@ -17,9 +17,9 @@ def _plan(leg="A", code=A, *, exit_date=D2, opened=True, ret=0.0):
     }
 
 
-def _trades(plans, picks, *, normal=True, l_ok=True, l_outcome=None, m_candidates=None, m_outcome=None):
+def _trades(plans, picks, *, gates=None, normal=True, l_ok=True, l_outcome=None, m_candidates=None, m_outcome=None):
     _, trades = replay_ace_m_l(
-        DAYS, plans, {d: normal for d in DAYS}, m_candidates or {}, m_outcome or (lambda c, d: None),
+        DAYS, plans, {d: normal for d in DAYS} | (gates or {}), m_candidates or {}, m_outcome or (lambda c, d: None),
         picks, l_outcome or (lambda c, d: (DAYS[DAYS.index(d) + 1], 10.0, 0.0)),
         l_ok if isinstance(l_ok, dict) else {d: l_ok for d in DAYS}, cash0=1_000_000.0,
         commission_rate=0.0, minimum_commission=0.0, transfer_rate=0.0,
@@ -64,7 +64,7 @@ def test_a_unfilled_does_not_erase_the_l_budget():
 def test_only_a_changes_relative_to_l(leg):
     t = _trades({D1: [_plan(leg)]}, {D1: [L]})
     assert t.leg.tolist() == [leg, "L"]
-    assert t.weight.tolist() == pytest.approx([0.825, 0.170])
+    assert t.weight.tolist() == pytest.approx([0.70, 0.25])
 
 
 @pytest.mark.parametrize("a_code,l_code", [
@@ -73,7 +73,7 @@ def test_only_a_changes_relative_to_l(leg):
 def test_same_symbol_keeps_a_and_does_not_replace_l(a_code, l_code):
     t = _trades({D1: [_plan(code=a_code)]}, {D1: [l_code, L]})
     assert t.leg.tolist() == ["A"]
-    assert t.weight.tolist() == pytest.approx([0.825])
+    assert t.weight.tolist() == pytest.approx([0.70])
 
 
 def test_same_symbol_unfilled_a_never_transfers_to_l():
@@ -81,19 +81,21 @@ def test_same_symbol_unfilled_a_never_transfers_to_l():
     assert t.empty
 
 
-def test_old_l_at_exit_day_is_held_and_no_new_split():
-    t = _trades({D2: [_plan(exit_date=D3)]}, {D1: [L], D2: [OTHER]})
+@pytest.mark.parametrize("gate,weights", [(True, [0.25, 0.70]), (False, [0.60, 0.395])])
+def test_old_l_at_exit_day_is_held_and_no_new_split(gate, weights):
+    # 停手期买的 L 占 60%，次日恢复正常期的 A 只剩 99.5% − 60%。
+    t = _trades({D2: [_plan(exit_date=D3)]}, {D1: [L], D2: [OTHER]}, gates={D1: gate})
     assert t.leg.tolist() == ["L", "A"]
-    assert t.weight.tolist() == pytest.approx([0.250, 0.745])
+    assert t.weight.tolist() == pytest.approx(weights)
 
 
 @pytest.mark.parametrize("entry,legs,weights", [
-    (2400.0, ["L", "M", "L"], [0.25, 0.72, 0.275]),
+    (2300.0, ["L", "M", "L"], [0.25, 0.69, 0.305]),
     (3800.0, ["L", "M", "A", "L"], [0.25, 0.38, 0.018, 0.597]),
 ])
 def test_m_carry_reserves_l_before_limiting_a(entry, legs, weights):
-    # 第三天旧 L 已平，旧 M 仍在仓。M 占72%时只剩27.5%给 L，M 占38%时先给 L 留59.7%。
-    # 首日 L 自停仍为 25%，使 M 有机会占到 72%。第三天 L 恢复，仍应保护 L 的优先额度。
+    # 第三天旧 L 已平，旧 M 仍在仓。M 占69%时只剩30.5%给 L，M 占38%时先给 L 留59.7%。
+    # 首日 L 自停仍为 25%，使 M 有机会占到 69%。第三天 L 恢复，仍应保护 L 的优先额度。
     t = _trades({D3: [_plan(exit_date=D4)]}, {D1: [OTHER], D3: [L]}, l_ok={D1: False, D3: True},
                 m_candidates={D1: [M]}, m_outcome=lambda c, d: (D4, entry, 0.0))
     assert t.leg.tolist() == legs

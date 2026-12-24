@@ -322,7 +322,8 @@ def _m_select_patches(quotes: dict) -> dict:
     extras = {"on": False, "kwargs": {}, "codes": set(), "l_unfilled": 0.0}
     return dict(
         _m_sizing_snapshot=Mock(return_value=(account, [], quotes, extras)),
-        _m_ace_context=Mock(return_value={"active": False, "codes": set(), "ace_value": 0.0, "reserve": 0.0, "frozen": 0.0}),
+        _m_ace_context=Mock(return_value={"active": False, "codes": set(), "ace_value": 0.0, "reserve": 0.0, "frozen": 0.0,
+                                          "locked_value": 0.0}),
         m_budget=Mock(return_value={"amount": 1.0e5}),
         st_open_forbidden=Mock(return_value=False),
         _m_register_plan=Mock(),

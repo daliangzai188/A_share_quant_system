@@ -630,7 +630,7 @@ def estimate_planned_order(
         # 注意 config 参数是策略配置（无 trade_mode/live_trade），限额必须读运行时配置。
         rt_cfg = runtime_config or {}
         if str(rt_cfg.get("trade_mode", "")).lower() == "live":
-            # 0=不限额（82.5%目标仓位接管），>0=单笔限额。
+            # 0=不限额（目标仓位70%接管），>0=单笔限额。
             max_single = float(rt_cfg.get("live_trade", {}).get("max_single_order_amount", 0) or 0)
             if max_single > 0:
                 planned_amount = min(planned_amount, max_single)

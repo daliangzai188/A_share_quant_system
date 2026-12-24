@@ -56,7 +56,7 @@ def notices(tmp_path, monkeypatch):
         "_is_recent_auto_ghost_clear": lambda *_args, **_kwargs: False,
         "_position_manual_exit_only": lambda _position: False,
         "has_position_bought_today": lambda *_args, **_kwargs: False,
-        "has_open_local_position": lambda family=None: any(
+        "has_open_local_position": lambda family=None, day="": any(
             p.get("status") in {"open", "sell_pending"}
             and (family is None or (p.get("strategy_leg") == "M") == (family == "M"))
             for p in env.positions

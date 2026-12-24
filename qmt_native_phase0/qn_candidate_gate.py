@@ -13,6 +13,7 @@ from qmt_native_phase0.qn_c_risk_evidence import BJ
 from src.candidate_risk import CODE, VALUE, VERSION, encode
 from src.c_risk import FINAL_AT, NIGHT_AT
 from src.portfolio_ace_m import ALL_LEGS, EXIT_ONLY_LEGS, M_LEG, fund_family
+from src.suspended_holding import slot_released
 
 
 POSITIONS = "data/processed/positions.json"
@@ -26,8 +27,11 @@ def read_with_positions(read_snapshot, folder, required):
         return read_snapshot(str(folder), (required,))
 
 
-def held_at_close(saved, files, signal, stamp):
-    """仅用已校验的收盘后持仓。快照无效时继续取证，绝不用“跳过”签发许可。"""
+def held_at_close(saved, files, signal, stamp, buy="", suspended=None):
+    """仅用已校验的收盘后持仓。快照无效时继续取证，绝不用“跳过”签发许可。
+
+    停牌锁住、买入日 buy 已不占名额的旧仓不算持仓：这个策略当天还能开新仓，候选照常审核（2026-12-25）。
+    """
     try:
         when = dt.datetime.fromisoformat(saved)
         when = when.astimezone(BJ) if when.tzinfo else when.replace(tzinfo=BJ)
@@ -45,7 +49,7 @@ def held_at_close(saved, files, signal, stamp):
             if (leg not in ALL_LEGS + EXIT_ONLY_LEGS or not CODE.fullmatch(code)
                     or dt.datetime.strptime(entered, "%Y%m%d").strftime("%Y%m%d") != entered):
                 return {}
-            if entered <= signal:
+            if entered <= signal and not slot_released(row, buy, suspended):
                 held.setdefault(fund_family(leg), set()).add(code)
         return held
     except (ValueError, TypeError, KeyError, AttributeError, OverflowError):

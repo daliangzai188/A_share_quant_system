@@ -441,8 +441,10 @@ def l_framework_on() -> bool:
     return str(config.get('portfolio_framework') or '').strip().lower() == 'ace_m_l'
 
 
-def open_positions_at_close(signal_date: str) -> list | None:
+def open_positions_at_close(signal_date: str, buy_date: str = '') -> list | None:
     """信号日收盘后仍持有的策略仓位（QMT 导出的逐笔成交汇总：买入股数>0、卖出股数<买入股数）。
+
+    locked=True 是停牌锁住、买入日 buy_date 已不占名额的旧仓（2026-12-25，规则见 src/suspended_holding.py）。
 
     导出时间早于信号日 15:05（收盘卖出还没反映进来）或读不到，返回 None：推送里不下结论。
     QMT 内容不变也每 30 分钟重新导出一次，received_at 能说明数据是不是收盘后的。
@@ -457,7 +459,9 @@ def open_positions_at_close(signal_date: str) -> list | None:
             continue
         if received.tzinfo is None or received < close:
             continue
-        held = []
+        from src.suspended_holding import DailySuspensions, slot_released
+
+        suspended, held = DailySuspensions(ROOT / 'data' / 'raw'), []
         for row in csv.DictReader(io.StringIO(text)):
             try:
                 bought = int(float(row.get('entry_filled_qty') or 0))
@@ -467,7 +471,8 @@ def open_positions_at_close(signal_date: str) -> list | None:
             if bought > 0 and sold < bought:
                 held.append({'leg': str(row.get('strategy_leg', '')).strip().upper(),
                              'code': str(row.get('ts_code', '')).strip(), 'name': str(row.get('name', '')).strip(),
-                             'exit': str(row.get('planned_exit_date', '')).strip()})
+                             'exit': str(row.get('planned_exit_date', '')).strip(),
+                             'locked': slot_released(dict(row, buy_date=row.get('entry_date')), buy_date, suspended)})
         return held
     return None
 
@@ -506,9 +511,9 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
     head = 'L首选%s(%s)，分支%s' % (name, code, plan.get('branch', ''))
     # 2026-11-27（用户要求通知和回测同一逻辑）：回测里持仓到卖出日收盘才释放；L 同一时间最多1只；
     # 首选是 ACE/M 当天持有的股票不买；都不递补。收盘后的持仓能确定买不了，就直接写不买。
-    held = open_positions_at_close(signal_date)
+    held = open_positions_at_close(signal_date, buy)
     if held is not None:
-        own_l = [x for x in held if x['leg'] == 'L']
+        own_l = [x for x in held if x['leg'] == 'L' and not x['locked']]
         if own_l:
             x = own_l[0]
             return ('📋 %sL计划：不开新L（仍有L持仓）' % label,
@@ -516,11 +521,14 @@ def l_plan_message(signal_date: str, morning: bool) -> tuple:
                         head, x['name'], x['code'], l_exit_words(x['exit'], buy), when, name, source_note))
         same = [x for x in held if x['code'] == code]
         if same:
+            from src.portfolio_ace_m import fund_family
+
             x = same[0]
-            owner = 'M' if x['leg'] == 'M' else 'ACE（%s）' % x['leg']
+            owner = 'ACE（%s）' % x['leg'] if fund_family(x['leg']) == 'ACE' else x['leg']
             return ('📋 %sL计划：不开新L（首选是%s的持仓）' % (label, owner),
-                    '%s。但这只股票是%s的持仓，%s；L不买其他策略持有的股票，%s不买，也不递补（和回测一致）。%s' % (
-                        head, owner, l_exit_words(x['exit'], buy), when, source_note))
+                    '%s。但这只股票是%s的持仓，%s；L不买%s持有的股票，%s不买，也不递补（和回测一致）。%s' % (
+                        head, owner, l_exit_words(x['exit'], buy), '账户里还' if owner == 'L' else '其他策略', when,
+                        source_note))
     from qmt_native_phase0.qn_candidate_review import load
     risk = load(ROOT / 'reports' / 'candidate_risk' / signal_date / 'latest.json').get('receipt') or {}
     if risk.get("signal") == signal_date and risk.get("buy") == buy and risk.get("red", {}).get(code):

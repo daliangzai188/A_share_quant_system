@@ -571,6 +571,7 @@ def job_premarket_buy() -> None:
                 positions_live,
                 exclude_due_today=False,
                 family="ACE",
+                occupying=True,
             ),
             transition_full_cash=False,
             m_market_value=_non_ace_market_value(positions_live),

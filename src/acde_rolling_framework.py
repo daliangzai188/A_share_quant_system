@@ -9,12 +9,12 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import datetime as dt
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 import numpy as np
 import pandas as pd
 
-from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ACE_LEG_PRIORITY
+from src.portfolio_ace_m import ACE_LEG_PRIORITY, REFERENCE_HARD_CAP_PCT, REFERENCE_POSITION_PCT
 from src.mechanical_compound import mechanical_compound
 from src.market_rules import market_segment, orderable_buy_quantity
 from src.trading_fees import stamp_tax_rate_for_date
@@ -466,7 +466,7 @@ def _replay_settle_trade(
 
 def _replay_one_action_date(
     position_pct, max_position_pct, transfer_fee_rate, stamp_tax_schedule, normalized_priority, cash,
-    action_date, occupied_until, quantity_step, commission, rows, dates, maps,
+    action_date, occupied_until, quantity_step, commission, rows, dates, maps, slot_end=None,
 ):
     """回放一个行动日：资金占用中跳过，否则按腿序取计划、按现金下单并结算（从 replay_action_date_cash_portfolio 拆出，语句原样）。"""
     common = {
@@ -535,6 +535,8 @@ def _replay_one_action_date(
     }
     if position_opened:
         occupied_until = position_open_until or dates[-1]
+        if slot_end is not None:
+            occupied_until = slot_end(selected, occupied_until, dates)
     if not position_opened:
         rows.append(
             {
@@ -612,14 +614,20 @@ def replay_action_date_cash_portfolio(
     action_dates: Sequence[str],
     priority: Sequence[str] = FIXED_PRIORITY,
     initial_cash: float = 500_000.0,
-    position_pct: float = ACE_FULL_TARGET_PCT,
-    max_position_pct: float = ACE_FULL_HARD_CAP_PCT,
+    position_pct: float = REFERENCE_POSITION_PCT,
+    max_position_pct: float = REFERENCE_HARD_CAP_PCT,
     commission_rate: float = 0.0003,
     transfer_fee_rate: float = 0.00001,
     minimum_commission: float = 5.0,
     stamp_tax_schedule: Sequence[Mapping[str, Any]] | None = None,
+    slot_end: Callable[[Mapping[str, Any], str, Sequence[str]], str] | None = None,
 ) -> pd.DataFrame:
-    """按真实现金、申报股数和最低佣金执行单账户回放。"""
+    """按真实现金、申报股数和最低佣金执行单账户回放。
+
+    仓位默认值是影子账口径（82.5%/85%），不随实盘单票封顶变化。
+    slot_end(计划, 占用结束日, 交易日列表)：只给实盘逐笔对账用，停牌锁住的旧仓提前放开名额，返回最后一个占名额的交易日；
+    影子账、停手判定和认证都不传，逐位不变。
+    """
 
     normalized_priority = tuple(str(value).strip().upper() for value in priority)
     normalized_legs = tuple(str(value).strip().upper() for value in legs)
@@ -654,7 +662,7 @@ def replay_action_date_cash_portfolio(
     for action_date in dates:
         cash, occupied_until = _replay_one_action_date(
             position_pct, max_position_pct, transfer_fee_rate, stamp_tax_schedule, normalized_priority, cash,
-            action_date, occupied_until, quantity_step, commission, rows, dates, maps,
+            action_date, occupied_until, quantity_step, commission, rows, dates, maps, slot_end,
         )
 
     detail = pd.DataFrame(rows)

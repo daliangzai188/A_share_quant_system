@@ -29,8 +29,8 @@ def test_replay_keeps_the_reference_and_prevents_same_stock_fallback(proof):
 def test_limit_does_not_enlarge_l_and_has_no_effect_on_a():
     t, b = _run({(D1,A):"LIMIT"}, picks=[L])
     assert t.leg.tolist() == ["C","L"]
-    assert t.weight.tolist() == pytest.approx([.10,.17])
+    assert t.weight.tolist() == pytest.approx([.10,.25])
     assert _run(None, picks=[L])[1] == b
     t, _ = _run({(D1,A):"BLOCK"}, plans=[_plan("A", OTHER), _plan("C", A)])
     assert t.ts_code.tolist() == [OTHER]
-    assert t.weight.tolist() == pytest.approx([.825])
+    assert t.weight.tolist() == pytest.approx([.70])

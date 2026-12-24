@@ -2,12 +2,12 @@
  "combo_drawdown": {
   "as_of": "20261110",
   "peak": "20260817",
-  "value": "-0.2198957804192474"
+  "value": "-0.19884218954903876"
  },
  "combo_relative": {
   "as_of": "20261110",
   "days_behind": 0,
-  "value": "0.39183410338152025"
+  "value": "0.4017197383772837"
  },
  "factor_health": {
   "A": {
@@ -35,7 +35,7 @@
   "M": {
    "as_of": "20261028",
    "trades": 30,
-   "value": "2.9959850546934685"
+   "value": "2.995985054693469"
   }
  },
  "m_recent": {
@@ -43,19 +43,19 @@
   "max_loss_streak": 5,
   "streak": 4,
   "streak_from": "20260825",
-  "trades": 176,
+  "trades": 178,
   "window_from": "20260624",
-  "window_return": "-0.077623013176579492",
+  "window_return": "-0.077623013176579603",
   "window_trades": 10,
   "worst_window_return": "-0.25900000000000001"
  },
  "replay": {
-  "ace_m_multiple": "84807.016248423519",
-  "ace_only_multiple": "4644.7072793855605",
+  "ace_m_multiple": "23604.069754532924",
+  "ace_only_multiple": "1492.4405239215487",
   "end": "20261110",
   "m_reference_error_days": 0,
   "m_reference_errors_recent": [],
-  "m_trades": 176,
+  "m_trades": 178,
   "start": "20191202"
  },
  "shadow_drawdown": {

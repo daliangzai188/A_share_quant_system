@@ -55,11 +55,11 @@ class FrameworkRuleTests(unittest.TestCase):
                          ["ACE", "ACE", "ACE", "ACE", "M", "L", "ACE", "ACE"])
 
     def test_m_budget_new_framework_matches_replay(self) -> None:
-        # 回放：weight = min(82.5%, 99.5% − L已用) × 连亏倍数；L 已用 18%、连亏 ×0.3 → 0.815×0.3
+        # 回放：weight = min(70%, 99.5% − L已用) × 连亏倍数；L 已用 40%、连亏 ×0.3 → 0.595×0.3
         b = PM.m_budget(total_asset=100_000, available_cash=100_000, ace_active_today=False, ace_value=0.0,
                         ace_unfilled_target=0.0, cash_buffer=0.0, framework=PM.FRAMEWORK_ACE_M_L,
-                        l_value=18_000.0, streak_mult=0.3)
-        self.assertAlmostEqual(b["pct"], (0.995 - 0.18) * 0.3)
+                        l_value=40_000.0, streak_mult=0.3)
+        self.assertAlmostEqual(b["pct"], (0.995 - 0.40) * 0.3)
         # ACE 今日有计划或持仓：新框架 M 不开
         b = PM.m_budget(total_asset=100_000, available_cash=100_000, ace_active_today=True, ace_value=0.0,
                         ace_unfilled_target=0.0, cash_buffer=0.0, framework=PM.FRAMEWORK_ACE_M_L)
@@ -243,8 +243,14 @@ class LExecutionTests(unittest.TestCase):
                                    "ts_code": "000001.SZ"}])
         adapter = self._adapter()
         self._premarket(adapter, decisions=decisions)
-        # ACE 82.5% 目标先留着：现金 100,000 − 缓冲 1,000 − 82,500 = 16,500（比 99.5%−82.5%=17,000 小）→ 1400 股
-        self.assertEqual(adapter.orders[0].quantity, 1400)
+        # ACE 70% 目标先留着，剩下仍够 L 的 25% → 2200 股
+        self.assertEqual(adapter.orders[0].quantity, 2200)
+        self.l_state = Path(self.tmp.name) / "l_state_less_cash.json"
+        adapter = self._adapter()
+        adapter.query_account = lambda: SimpleNamespace(total_asset=100_000.0, available_cash=88_000.0)
+        self._premarket(adapter, decisions=decisions)
+        # 现金只有 88,000：− 缓冲 1,000 − 70,000 = 17,000 → 1500 股
+        self.assertEqual(adapter.orders[0].quantity, 1500)
 
     def test_auction_fill_recorded_as_l_with_next_day_close(self) -> None:
         adapter = self._adapter(open_price=10.5, last=10.5)
@@ -279,21 +285,21 @@ class LExecutionTests(unittest.TestCase):
         self.assertEqual(len(adapter.orders), 1)                     # 只有那张被撤的竞价单
 
     def test_l_commitment_and_m_yields_to_l(self) -> None:
-        self.signal["l_allowed"] = False  # L自身停手时仍按旧规则释放预留，正常双计划见 test_ml_execution。
+        self.mode = "REDUCED"  # 停手期 L 60%，买不到时把预留还给 M；正常期双计划见 test_ml_execution。
         adapter = self._adapter()
         self._premarket(adapter)
         cm = self._run(lambda: td.l_commitment_for_m("20260921", []), adapter,
                        now=datetime.datetime(2026, 9, 21, 9, 20, 40))
-        self.assertAlmostEqual(cm["unfilled"], 25_000.0)
-        self.assertAlmostEqual(cm["frozen"], 2200 * 11.36)
+        self.assertAlmostEqual(cm["unfilled"], 60_000.0)
+        self.assertAlmostEqual(cm["frozen"], 5300 * 11.32)
         self.assertIn("300100.SZ", cm["codes"])
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 45))
         m_order = adapter.orders[-1]
         self.assertEqual((m_order.ts_code, m_order.strategy_leg), ("300200.SZ", "M"))   # L 的票 M 不买
-        self.assertEqual(m_order.quantity, 6600)                     # min(82.5%, 99.5%−25%)=74,500 → 6600 股
+        self.assertEqual(m_order.quantity, 3500)                     # min(70%, 99.5%−60%)=39,500 → 3500 股
         m_item = json.loads(self.m_state.read_text(encoding="utf-8"))["items"][0]
-        self.assertAlmostEqual(m_item["l_reserved"], 25_000.0)
-        # L 收口没买到：M 把预留拿回来，目标按 82.5% 重算
+        self.assertAlmostEqual(m_item["l_reserved"], 60_000.0)
+        # L 收口没买到：M 把预留拿回来，目标按 70% 重算
         st = json.loads(self.l_state.read_text(encoding="utf-8"))
         st["items"][0].update({"done": True, "finalized": True})
         self.l_state.write_text(json.dumps(st), encoding="utf-8")
@@ -305,7 +311,7 @@ class LExecutionTests(unittest.TestCase):
         finally:
             for p in reversed(ps):
                 p.stop()
-        self.assertAlmostEqual(m_item["target_amount"], 82_500.0)
+        self.assertAlmostEqual(m_item["target_amount"], 70_000.0)
         self.assertEqual(m_item["l_reserved"], 0.0)
 
     def test_m_does_not_open_beside_ace_in_new_framework(self) -> None:

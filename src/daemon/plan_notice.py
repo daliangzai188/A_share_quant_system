@@ -14,7 +14,7 @@ from src.utils.time_utils import now_beijing
 from src.open_plan_notification import ace_notice_has_plan, l_plan_details
 from src.portfolio_ace_m import ACE_STATIC_LEGS, FRAMEWORK_ACE_M_L, L_LEG, position_in_family
 from src.daemon.common import PROJECT_ROOT, _replace_runtime_file_with_retry, _ts_code_aliases, logger
-from src.daemon.state import _position_manual_exit_only, load_positions
+from src.daemon.state import _position_manual_exit_only, _slot_released, load_positions
 from src.daemon.plans import (
     L_SIGNAL_RECENT_PATH, _al_split_eligible, _cl_plan_preference, framework_from_config,
     has_open_local_position, loss_streak_multiplier_for, st_open_forbidden,
@@ -50,6 +50,12 @@ def record_exclusion(plan, leg, candidate, reason):
         affected.setdefault(code, (reason, f"⛔ {leg} {_format_candidate_stock(candidate)} 本次不开仓｜{detail}"))
 
 
+def _marked_positions(action_date: str, rows: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    """播报用的持仓清单：停牌锁住、执行日已不占名额的旧仓标上 slot_released（只占资金、同票照旧不买）。"""
+    return [dict(p, slot_released=True) if _slot_released(p, action_date) else p
+            for p in (load_positions() if rows is None else rows)]
+
+
 def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) -> tuple[str, str, dict]:
     """ACE+M+L新框架的L计划摘要（推送用）；返回(文字, 首选名称, 给M摘要用的新框架参数)。现行框架返回空。"""
     try:
@@ -62,12 +68,12 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         signal = latest_signal_for_buy_date(L_SIGNAL_RECENT_PATH, str(action_date))
         streak = loss_streak_multiplier_for(str(action_date), config)
         reason = ""
-        held_l = has_open_local_position(L_LEG)
+        held_l = has_open_local_position(L_LEG, str(action_date))
         if not held_l and signal and signal.get("ts_code"):
             from src.candidate_risk import candidate_reason
             reason = candidate_reason("L", signal["ts_code"], signal.get("signal_date"), action_date,
                                       preview=occasion == "收盘")
-        positions = load_positions()
+        positions = _marked_positions(str(action_date))
         ace_codes = {str(p.get("ts_code", "")) for p in positions
                      if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, "ACE")}
         buy = plan["final_buy"] if ace_notice_has_plan(plan, gate_mode) else {}
@@ -76,7 +82,7 @@ def l_plan_line(action_date: str, *, plan: dict, gate_mode: str, occasion: str) 
         now = now_beijing()
         window_closed = (str(action_date) < now.strftime("%Y%m%d")
                          or (str(action_date) == now.strftime("%Y%m%d") and now.time() >= L_POV_END_TIME))
-        if (signal and not window_closed and not has_open_local_position(L_LEG)
+        if (signal and not window_closed and not held_l
                 and _ts_code_aliases(signal.get("ts_code")) & _ts_code_aliases(plan.get("c_blocked_code"))):
             return ("L：首选与C公告风险标的同票，不开L、不递补。", "",
                     {"framework": FRAMEWORK_ACE_M_L, "streak_mult": streak})
@@ -181,6 +187,8 @@ def plan_holding_line(positions: list[dict[str, Any]]) -> str:
         else:
             label = f"{day[4:6]}-{day[6:8]}" if len(day) == 8 and day.isdigit() else day
             exit_text = f"计划{label}平仓" if label else "平仓时间待核对"
+        if row.get("slot_released"):
+            exit_text += "，停牌锁住、已不占名额，每天照常尝试卖出"
         key = (str(row.get("strategy_leg") or ""), code, str(row.get("name") or ""), exit_text)
         grouped[key] = grouped.get(key, 0) + int(float(row.get("shares") or 0))
     return "、".join(f"{leg} {name or code} {shares}股，{exit_text}"

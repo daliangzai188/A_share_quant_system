@@ -18,7 +18,9 @@ from src.market_rules import next_open_buy_pov_slice, open_buy_pov_submit_deadli
 from src.quote_freshness import open_ladder_ready
 from src.utils.config import load_json_config, mkdir_p
 from src.utils.time_utils import now_beijing, today_beijing
-from src.portfolio_ace_m import ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ace_limits, a_turnover_budget
+from src.portfolio_ace_m import (
+    ACE_FULL_HARD_CAP_PCT, ACE_FULL_TARGET_PCT, ACE_MIN_ACCEPT_RATIO, ace_limits, a_turnover_budget,
+)
 from src.daemon.common import (
     LADDER_PLACED,
     LADDER_STOP,
@@ -95,7 +97,7 @@ _premarket_buy_monitor_thread: threading.Thread | None = None
 def _resize_one_buy_order(
     quote_map, transition_full_cash, log_adjust, total_asset, available_cash, held_aliases,
     max_single_order_amount, round_lot_size, cash_buffer, max_position_pct, market_value, adjusted, idx, row,
-    effective_total_position_pct, min_accept_scale, live_cfg,
+    effective_total_position_pct, live_cfg,
 ):
     """按实时总资产、可用现金、行情和仓位上限给一条买单定股数，写回计划行（从 resize_buy_orders_for_live_account 拆出，语句原样）。"""
     side = str(row.get("side", "")).upper()
@@ -133,8 +135,7 @@ def _resize_one_buy_order(
     )
     min_acceptable_amount = max(
         0.0,
-        total_asset * float(live_cfg.get("entry_min_acceptable_position_pct", 0.80)) * min_accept_scale
-        - market_value,
+        total_asset * effective_total_position_pct * ACE_MIN_ACCEPT_RATIO - market_value,
     )
     pre_liquidity_target = min(
         cash_cap, single_position_cap, target_position_cap, max_single_order_amount
@@ -192,8 +193,7 @@ def _resize_one_buy_order(
     if row.get("live_a_turnover") == "LIMIT" and str(row.get("strategy_leg", "")).upper() == "A":
         # 先按原资格检查可用资金，缩量不能把原本不足开仓条件的票放进来。
         target_amount, hard_cap_amount = a_turnover_budget(target_amount, hard_cap_amount, total_asset)
-        min_acceptable_amount = min(min_acceptable_amount, target_amount * float(
-            live_cfg.get("entry_min_acceptable_position_pct", 0.80)) / ACE_FULL_TARGET_PCT)
+        min_acceptable_amount = min(min_acceptable_amount, target_amount * ACE_MIN_ACCEPT_RATIO)
 
     old_qty = to_int(row.get("round_lot_shares", row.get("estimated_shares", 0)))
     max_qty = _floor_buy_quantity_by_amount(target_amount, price, round_lot_size)
@@ -271,7 +271,7 @@ def resize_buy_orders_for_live_account(
     # 目标总仓位接管，同时保留单票硬顶；>0 → 额外施加单笔固定限额（元）。
     # transition_full_cash 仅兼容旧调用签名，不再放宽总仓位上限。
     max_single_order_amount = _effective_single_order_cap(live_cfg)
-    # 85%是代码级绝对上限，配置只能收紧不能放宽；82.5%同理固定为本版目标上限。
+    # 单票封顶70%（2026-12-25）是代码级绝对上限，目标和硬顶都不超过；配置只能收紧不能放宽。
     max_position_pct = min(float(live_cfg.get("max_position_pct", ACE_FULL_HARD_CAP_PCT)), ACE_FULL_HARD_CAP_PCT)
     max_total_position_pct = min(
         float(live_cfg.get("max_total_position_pct", ACE_FULL_TARGET_PCT)), ACE_FULL_TARGET_PCT
@@ -281,9 +281,9 @@ def resize_buy_orders_for_live_account(
     cash_buffer = float(live_cfg.get("cash_buffer_amount", 1000))
 
     total_asset = float(getattr(account, "total_asset", 0.0) or getattr(account, "available_cash", 0.0) or 0.0)
-    # 2026-11-12 ACE+M：ACE目标=82.5%（方案甲停手期20%），且不超过99.5%−M当前持仓占比；
-    # 单票硬顶=目标+2.5个百分点（同受99.5%约束）；80%验收线按目标等比例缩放。
-    # current_market_value 由调用方传入ACE族（不含M）策略市值。
+    # 2026-11-12 ACE+M：ACE目标=70%（方案甲停手期20%），且不超过99.5%−M当前持仓占比；
+    # 单票硬顶=目标+2.5个百分点，不超过70%（同受99.5%约束）；最低验收线=本次目标×ACE_MIN_ACCEPT_RATIO。
+    # current_market_value 由调用方传入仍占名额的ACE族（不含M、停牌锁住的旧仓）策略市值。
     ace_mode = _ace_gate_mode_for(action_date)
     # 2026-11-26 ACE+M+L：m_market_value 是 ACE 之外的并行仓（M，新框架加 L）；新框架连亏降仓 ×0.3（现行框架恒为1）。
     day = str(action_date or today_beijing().strftime("%Y%m%d")).replace("-", "")[:8]
@@ -292,10 +292,12 @@ def resize_buy_orders_for_live_account(
     parallel = float(m_market_value or 0.0)
     if l_code and not locked and not committed:
         if (_broker_has_preexisting_strategy_position(broker_positions, day, family="L")
-                or (preference and _broker_has_preexisting_strategy_position(broker_positions, day, family="M"))):
+                or (preference and _broker_has_preexisting_strategy_position(
+                    broker_positions, day, family=None, include_locked=True))):
             l_code, allowed, preference = "", False, ""
     al_joint = bool(l_code) and not preference
-    l_value = min(parallel, _strategy_only_market_value(broker_positions, family="L")) if (l_code or committed) and broker_positions else 0.0
+    l_value = min(parallel, _strategy_only_market_value(broker_positions, family="L", occupying=True, as_of_date=day)
+                  ) if (l_code or committed) and broker_positions else 0.0
     ace_cap = ace_limits(ace_mode, total_asset, parallel - l_value, l_value=max(l_value, committed),
                          streak_mult=loss_streak_multiplier_for(day, config),
                          al_joint=al_joint, l_self_allowed=allowed, cl_preference=preference,
@@ -305,7 +307,6 @@ def resize_buy_orders_for_live_account(
         ace_cap["hard_pct"] = min(ace_cap["hard_pct"], locked["hard"] / total_asset)
     max_position_pct = min(max_position_pct, ace_cap["hard_pct"])
     effective_total_position_pct = min(max_total_position_pct, ace_cap["target_pct"])
-    min_accept_scale = (effective_total_position_pct / max_total_position_pct) if max_total_position_pct > 0 else 0.0
     available_cash = float(getattr(account, "available_cash", 0.0) or 0.0)
     market_value = float(current_market_value or 0.0)
     adjusted = planned_orders.copy()
@@ -365,7 +366,7 @@ def resize_buy_orders_for_live_account(
         _resize_one_buy_order(
             quote_map, transition_full_cash, log_adjust, total_asset, available_cash, held_aliases,
             max_single_order_amount, round_lot_size, cash_buffer, max_position_pct, market_value, adjusted,
-            idx, row, effective_total_position_pct, min_accept_scale, live_cfg,
+            idx, row, effective_total_position_pct, live_cfg,
         )
 
     return adjusted
@@ -498,7 +499,7 @@ def _enqueue_opening_pov_from_plan(
             account=account,
             quote_map=quote_map,
             current_market_value=_strategy_only_market_value(
-                positions_live, exclude_due_today=False, family="ACE"
+                positions_live, exclude_due_today=False, family="ACE", occupying=True
             ),
             transition_full_cash=False,
             m_market_value=_non_ace_market_value(positions_live),

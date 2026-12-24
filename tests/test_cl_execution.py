@@ -100,7 +100,7 @@ def test_unverified_reference_blocks_both_auctions_and_pov(session, damage):
 
 
 @pytest.mark.parametrize("mode,allowed,c_pct,l_pct", [
-    ("FULL", False, .825, .17), ("REDUCED", True, .20, .60), ("REDUCED", False, .20, .25),
+    ("FULL", False, .70, .25), ("REDUCED", True, .20, .60), ("REDUCED", False, .20, .25),
 ])
 def test_stopped_legs_do_not_require_reference(session, mode, allowed, c_pct, l_pct):
     session.plan(leg="C")
@@ -113,12 +113,12 @@ def test_stopped_legs_do_not_require_reference(session, mode, allowed, c_pct, l_
 def test_tied_history_preserves_original_c_and_l(session):
     session.plan(leg="C")
     session.signal(cl_reference=_reference(""))
-    assert session.resize().live_target_amount == pytest.approx(165_000)
-    assert session.opening_budget()["amount"] == pytest.approx(34_000)
+    assert session.resize().live_target_amount == pytest.approx(140_000)
+    assert session.opening_budget()["amount"] == pytest.approx(50_000)
     jobs.job_premarket_buy()
     buy_l.job_l_premarket_buy()
     [item] = state._l_load_state()["items"]
-    assert item["target_amount"] == pytest.approx(34_000)
+    assert item["target_amount"] == pytest.approx(50_000)
 
 
 @pytest.mark.parametrize("block", ["prior_m", "prior_l", "same_stock", "st_l", "old_c_signal", "disabled"])
@@ -136,7 +136,7 @@ def test_ineligible_cl_never_uses_dynamic_weights(session, block):
         session.config["strategy_l"] = {"enabled": False}
     row = session.resize()
     assert not row.live_cl_preference and not row.live_al_joint
-    assert row.live_target_amount == pytest.approx(165_000)
+    assert row.live_target_amount == pytest.approx(140_000)
     if block not in ("prior_m", "old_c_signal", "st_l"):
         buy_l.job_l_premarket_buy()
         assert not session.adapter.orders

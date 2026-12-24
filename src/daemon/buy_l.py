@@ -62,7 +62,7 @@ from src.daemon.common import (
 )
 from src.daemon.state import (
     _exit_account_fingerprint, _l_load_state, _l_save_state, _pov_load_state, _record_live_buy, _trade_intent_store,
-    load_pending_buys, load_positions,
+    _slot_released, load_pending_buys, load_positions,
 )
 from src.daemon.plans import (
     _blocked_c_aliases,
@@ -203,12 +203,16 @@ def _l_context(today_str: str, broker_positions: Any, total_asset: float, streak
         except Exception as exc:
             logger().warning("读取ACE今日计划单代码失败（L仍按决策表代码回避）：%s", exc)
     held = [p for p in load_positions() if str(p.get("status", "")).lower() in {"open", "sell_pending"}]
-    held_ace = [p for p in held if position_in_family(p, "ACE")]
+    locked_out = [p for p in held if _slot_released(p, today_str)]   # 停牌锁住的旧仓：不占名额，只占资金，同票照旧回避
+    held_ace = [p for p in held if position_in_family(p, "ACE") and p not in locked_out]
     for p in held:
-        if position_in_family(p, "ACE") or position_in_family(p, M_LEG):
+        if position_in_family(p, "ACE") or position_in_family(p, M_LEG) or p in locked_out:
             avoid.update(_ts_code_aliases(p.get("ts_code", "")))
-    ace_value = _strategy_only_market_value(broker_positions, family="ACE")
-    m_value = _strategy_only_market_value(broker_positions, family=M_LEG)
+    # ace_value 只含占名额的 ACE 仓；m_value 是其余并行占用：M 仓，加停牌锁住的 ACE、L 旧仓。两者之和不变。
+    ace_value = _strategy_only_market_value(broker_positions, family="ACE", occupying=True, as_of_date=today_str)
+    m_value = _strategy_only_market_value(broker_positions, family=M_LEG) + sum(
+        _strategy_only_market_value(broker_positions, family=f, occupying=False, as_of_date=today_str)
+        for f in ("ACE", L_LEG))
     old_ace = plan_active and _broker_has_preexisting_strategy_position(broker_positions, today_str, family="ACE")
     if old_ace or (joint_ace_leg == "C" and m_value > 0):
         joint_ace_code = ""

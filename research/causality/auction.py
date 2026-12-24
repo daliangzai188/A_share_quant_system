@@ -85,7 +85,8 @@ class AuctionReplay:
         return self.start <= day <= self.end
 
     def open_day(self, day, base, cash, *, limits, ace_reserve, prior_ace, prior_l, prior_m,
-                 l_target, ml_joint, multiplier):
+                 l_target, ml_joint, multiplier, stuck=0.):
+        # stuck：过了计划卖出日还没卖掉的旧票，只占资金，不算占名额的旧仓
         self.day, self.scale = day, self.nominal / base
         self.open_cash = cash * self.scale
         self.limits = limits
@@ -94,9 +95,9 @@ class AuctionReplay:
         self.context = dict(total_asset=self.nominal, available_cash=self.open_cash,
                             ace_value=prior_ace * self.nominal, ace_unfilled_target=ace_reserve * self.nominal,
                             cash_buffer=self.buffer)
-        self.l_args = dict(m_value=prior_m * self.nominal, target_pct=l_target)
+        self.l_args = dict(m_value=(prior_m + stuck) * self.nominal, target_pct=l_target)
         self.m_args = dict(framework=FRAMEWORK_ACE_M_L, ace_active_today=bool(prior_ace or ace_reserve),
-                           l_value=prior_l * self.nominal, l_unfilled_target=l_target * self.nominal,
+                           l_value=(prior_l + stuck) * self.nominal, l_unfilled_target=l_target * self.nominal,
                            streak_mult=multiplier, ml_joint=ml_joint)
         self.l_weight = l_budget(**self.context, **self.l_args)["amount"] / self.nominal
         self.m_weight = m_budget(**self.context, **self.m_args)["amount"] / self.nominal

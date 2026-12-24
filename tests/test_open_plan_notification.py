@@ -45,7 +45,7 @@ def notice(tmp_path, monkeypatch):
     monkeypatch.setattr(reports, "now_beijing", lambda: env.now)
     monkeypatch.setattr(reports, "load_positions", lambda: deepcopy(env.positions))
     monkeypatch.setattr(reports, "load_json_config", lambda *_args, **_kwargs: deepcopy(env.config))
-    def has_open(family):
+    def has_open(family, day=""):
         return any(p.get("status") in {"open", "sell_pending"}
                    and (p.get("strategy_leg") in {"A", "C", "E"} if family == "ACE"
                         else p.get("strategy_leg") == family) for p in env.positions)
@@ -100,15 +100,15 @@ def test_combined_plan_displays_two_stocks_and_m_amount_from_same_snapshot(notic
     assert body.startswith("【方案甲停手期·ACE缩仓执行】")
 
 
-def test_full_ace_plan_leaves_only_17_percent_under_combined_cap(notice):
+def test_full_ace_plan_leaves_m_its_full_rule_share(notice):
     notice.mode = "FULL"
-    notice.config["live_trade"]["cash_buffer_amount"] = 0  # 单独验证99.5%组合上限。
+    notice.config["live_trade"]["cash_buffer_amount"] = 0  # ACE 70% + M 17.5% 不到 99.5%，M 拿满规则比例。
     live = notice.plan["live_sizing"]
-    live.update(ace_gate_mode="FULL", target_amount=live["total_asset"] * .825,
-                min_acceptable_amount=live["total_asset"] * .80, hard_cap_amount=live["total_asset"] * .85)
+    live.update(ace_gate_mode="FULL", target_amount=live["total_asset"] * .70,
+                min_acceptable_amount=live["total_asset"] * .70 * .80 / .825, hard_cap_amount=live["total_asset"] * .70)
     title, body = notice.push()
     assert "预计2只" in title
-    assert "预估开仓约1.16万（占总资产17%，执行前重算）" in body
+    assert "预估开仓约1.19万（占总资产17.5%，执行前重算）" in body
     assert "规则仓位上限为总资产17.5%" in body
 
 
@@ -123,25 +123,26 @@ def test_full_ace_reserve_does_not_shrink_to_capacity_limited_notification_targe
     assert "预估可用预算0元，不开新M" in body
 
 
-def test_full_cash_account_m_budget_matches_rule_reserve_and_total_cap(notice):
+def test_locked_old_position_m_budget_matches_rule_reserve_and_total_cap(notice):
+    # 停牌锁住的旧仓占 15%：M 只剩 99.5% − 15% − 70%。
     notice.mode = "FULL"
     notice.config["live_trade"]["cash_buffer_amount"] = 0
     notice.plan["live_sizing"].update(
-        ace_gate_mode="FULL", total_asset=100000, available_cash=100000,
-        target_amount=82500, ace_market_value=0, m_market_value=0,
+        ace_gate_mode="FULL", total_asset=100000, available_cash=85000,
+        target_amount=70000, ace_market_value=0, m_market_value=15000,
     )
     _title, body = notice.push()
-    assert "预估开仓约1.70万（占总资产17%，执行前重算）" in body
+    assert "预估开仓约1.45万（占总资产14.5%，执行前重算）" in body
 
 
-def test_full_cash_account_default_buffer_can_bind_before_total_cap(notice):
+def test_locked_old_position_default_buffer_can_bind_before_total_cap(notice):
     notice.mode = "FULL"
     notice.plan["live_sizing"].update(
-        ace_gate_mode="FULL", total_asset=100000, available_cash=100000,
-        target_amount=82500, ace_market_value=0, m_market_value=0,
+        ace_gate_mode="FULL", total_asset=100000, available_cash=85000,
+        target_amount=70000, ace_market_value=0, m_market_value=15000,
     )
     _title, body = notice.push()
-    assert "预估开仓约1.65万（占总资产16.5%，执行前重算）" in body
+    assert "预估开仓约1.40万（占总资产14%，执行前重算）" in body
 
 
 @pytest.mark.parametrize("issue", ["zero_shares", "expired"])
@@ -149,8 +150,8 @@ def test_zero_seed_or_expired_ace_plan_does_not_release_rule_reserve_to_m(notice
     notice.mode = "FULL"
     notice.config["live_trade"]["cash_buffer_amount"] = 0
     notice.plan["live_sizing"].update(
-        ace_gate_mode="FULL", total_asset=100000, available_cash=100000,
-        target_amount=10000, ace_market_value=0, m_market_value=0,
+        ace_gate_mode="FULL", total_asset=100000, available_cash=85000,
+        target_amount=10000, ace_market_value=0, m_market_value=15000,
     )
     if issue == "zero_shares":
         notice.plan["live_sizing"]["shares"] = 0
@@ -159,9 +160,9 @@ def test_zero_seed_or_expired_ace_plan_does_not_release_rule_reserve_to_m(notice
     title, body = notice.push()
     assert "预计2只" not in title
     m_body = body.split("M计划：", 1)[1]
-    assert "预估开仓约1.70万（占总资产17%，执行前重算）" in m_body
+    assert "预估开仓约1.45万（占总资产14.5%，执行前重算）" in m_body
     assert "规则仓位上限为总资产17.5%" in m_body
-    assert "82.5%" not in m_body
+    assert "70%" not in m_body
 
 
 @pytest.mark.parametrize("clock, closed", [("10:29:59", False), ("10:30:00", True)])
@@ -240,7 +241,7 @@ def test_m_only_plan_is_one_stock_even_with_multiple_candidates(notice):
     title, body = notice.push()
     assert "M 清研环境（预计1只）" in title and "预计2只" not in title
     assert "备选M" in body and "按顺序最多买1只" in body
-    assert "规则仓位上限为总资产82.5%" in body
+    assert "规则仓位上限为总资产70%" in body
     assert "预估金额待执行前定仓" in body
 
 
@@ -453,7 +454,7 @@ def test_joint_plan_notification_uses_same_reserve_as_execution(notice, own, str
     assert "预计2只" in title and "A 旋极信息＋L 信息发展" in title and "＋M" not in title
     assert "A规则目标" + a_rule in body and "计划实际开仓" + a_amount in body
     assert "规则仓位上限为总资产" + l_rule in body and "预估开仓约" + l_amount in body
-    assert "82.5%" not in body and "方案甲正常期25%" not in body
+    assert "目标70%" not in body and "方案甲正常期25%" not in body
     assert ("L自身停手基础目标25%" in body) == (not own)
 
 
@@ -461,8 +462,8 @@ def test_joint_plan_notification_uses_same_reserve_as_execution(notice, own, str
 def test_l_with_tied_c_or_e_keeps_existing_allocation(notice, leg):
     _notice_for_al(notice, leg=leg)
     title, body = notice.push("早盘")
-    assert "预计2只" in title and "ACE规则目标82.5%" in body
-    assert "规则仓位上限为总资产25%" in body and "预估开仓约3.06万" in body
+    assert "预计2只" in title and "ACE规则目标70%" in body
+    assert "规则仓位上限为总资产25%" in body and "预估开仓约4.50万" in body
     assert "同日分仓" not in body
 
 
@@ -485,7 +486,11 @@ def test_l_notice_keeps_today_ace_reserve_and_withholds_amount_without_evidence(
                              shares=4000, buy_price=10)]
     notice.plan["live_sizing"].update(ace_market_value=40000, available_cash=140000)
     _, body = notice.push("早盘")
-    assert "预估开仓约3.06万" in body
+    assert "预估开仓约4.50万" in body   # 留足 ACE 70% 里还没成交的 8.60 万之后，L 仍够 25%
+    notice.plan["live_sizing"].update(available_cash=120000)
+    _, body = notice.push("早盘")
+    assert "预估开仓约3.40万" in body   # 现金 12 万（本组缓冲为 0）− 给 ACE 留的 8.60 万
+    notice.plan["live_sizing"].update(available_cash=140000)
     notice.positions[0].pop("buy_date")
     _, body = notice.push("早盘")
     assert "预估金额待执行前定仓" in body
@@ -525,7 +530,7 @@ def test_l_late_signal_does_not_reuse_stale_a_only_amount(notice):
     notice.plan["live_sizing"].update(al_joint=False, l_self_allowed=False, target_amount=148500)
     _, body = notice.push("早盘")
     assert "A规则目标39.8%" in body and "预估开仓约10.75万" in body
-    assert "原定仓预估已失效" in body and "14.85万" not in body and "82.5%" not in body
+    assert "原定仓预估已失效" in body and "14.85万" not in body and "目标70%" not in body
 
 
 def test_a_sizing_cache_expires_when_l_signal_changes(monkeypatch):
@@ -556,7 +561,7 @@ def test_cl_split_preview_matches_execution(notice, occasion, side, streak, c_ru
     assert "预计2只" in title and "C 旋极信息＋L 信息发展" in title and "＋M" not in title
     assert "C、L同日分仓" in body and "C规则目标" + c_rule in body
     assert "计划实际开仓" + c_amount in body and "预估开仓约" + l_amount in body
-    assert "规则仓位上限为总资产" + l_rule in body and "82.5%" not in body
+    assert "规则仓位上限为总资产" + l_rule in body and "目标70%" not in body
 
 
 @pytest.mark.parametrize("issue", ["missing", "damaged", "old"])
@@ -570,7 +575,7 @@ def test_cl_unverified_no_stale_sizing_or_count(notice, issue):
         notice.l_signal["cl_reference"]["signal_date"] = "20261116"
     title, body = notice.push("早盘")
     assert "待核验" in title and "预计" not in title
-    assert "待核验" in body and "万" not in body and "82.5%" not in body
+    assert "待核验" in body and "万" not in body and "目标70%" not in body
     assert "M不开仓" in body
 
 
@@ -607,7 +612,7 @@ def test_c_late_reference_replaces_original_single_budget(notice, monkeypatch):
     notice.plan["live_sizing"].update(cl_preference="", target_amount=148500)
     _, body = notice.push("早盘")
     assert "C规则目标39.8%" in body and "预估开仓约10.75万" in body
-    assert "原定仓预估已失效" in body and "14.85万" not in body and "82.5%" not in body
+    assert "原定仓预估已失效" in body and "14.85万" not in body and "目标70%" not in body
 
 
 @pytest.mark.parametrize("occasion", ["早盘", "收盘"])
@@ -670,7 +675,7 @@ def test_a_turnover_does_not_give_the_remainder_to_l(notice, occasion):
     _, body = notice.push(occasion)
     assert "A 相对同类缩量" in body and "不超过30%" in body
     assert "计划实际开仓5.40万" in body and "规则仓位上限为总资产59.7%" in body
-    assert "A规则目标39.8%" not in body and "82.5%" not in body
+    assert "A规则目标39.8%" not in body and "目标70%" not in body
 
 
 @pytest.mark.parametrize("waiting", [True, False])

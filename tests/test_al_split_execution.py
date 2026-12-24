@@ -188,14 +188,14 @@ def test_pending_ace_freeze_caps_actual_l_order_and_preserves_target_for_pov(ses
 def test_ineligible_l_never_splits_a(session, changes):
     session.signal_path.unlink()
     session.signal(**changes)
-    assert session.resize().live_target_amount == pytest.approx(165_000)
+    assert session.resize().live_target_amount == pytest.approx(140_000)
     buy_l.job_l_premarket_buy()
     assert not session.adapter.orders
 
 
 def test_previous_l_position_still_occupies_cash_without_a_new_split(session):
-    session.hold("L", M, 50_000, PREV)
-    assert session.resize().live_target_amount == pytest.approx(149_000)
+    session.hold("L", M, 80_000, PREV)
+    assert session.resize().live_target_amount == pytest.approx(119_000)   # 19.9 万 − 旧 L 8 万
     buy_l.job_l_premarket_buy()
     assert not session.adapter.orders
 
@@ -208,8 +208,8 @@ def test_c_short_history_preserves_existing_targets(session, leg, monkeypatch):
     session.plan(leg=leg)
     if leg == "C":
         session.confirm_normal_c(monkeypatch)
-    assert session.resize().live_target_amount == pytest.approx(165_000)
-    assert session.opening_budget()["amount"] == pytest.approx(34_000)
+    assert session.resize().live_target_amount == pytest.approx(140_000)
+    assert session.opening_budget()["amount"] == pytest.approx(50_000)   # 留足 ACE 14 万后 L 仍够 25%
 
 
 @pytest.mark.parametrize("changes", [
@@ -222,14 +222,14 @@ def test_ambiguous_or_stale_orders_never_promote_l(session, changes):
 
 def test_disabled_l_preserves_a_target(session):
     session.config["strategy_l"] = {"enabled": False}
-    assert session.resize().live_target_amount == pytest.approx(165_000)
+    assert session.resize().live_target_amount == pytest.approx(140_000)
     buy_l.job_l_premarket_buy()
     assert not session.adapter.orders
 
 
 def test_old_m_on_same_symbol_blocks_l_without_reducing_a_target(session):
     session.hold("M", L, 20_000, PREV)
-    assert session.resize().live_target_amount == pytest.approx(165_000)
+    assert session.resize().live_target_amount == pytest.approx(140_000)
     buy_l.job_l_premarket_buy()
     assert not session.adapter.orders
 
@@ -272,21 +272,22 @@ def test_old_ace_still_blocks_l_on_the_same_stock(session):
 
 @pytest.mark.parametrize("leg", ["C"])  # E 于2026-12-18删除
 def test_same_day_partial_ace_fill_keeps_remaining_reserve_once(session, leg):
-    # 4 万已成交，16.5 万目标尚余 12.5 万。L 最多使用 19.9 - 4 - 12.5 = 3.4 万。
+    # 旧 M 占 2 万，ACE 4 万已成交、14 万目标尚余 10 万。L 最多使用 19.9 - 2 - 4 - 10 = 3.9 万。
     if leg == "C":
         session.signal(cl_reference=dict(version=CL_REFERENCE_VERSION, signal_date=PREV, planned_buy_date=DAY,
                                          C_count=0, C=[], L_count=0, L=[], preference=""))
     session.plan(leg=leg)
+    session.hold("M", M, 20_000, PREV)
     session.hold(leg, A, 40_000, DAY)
-    assert session.opening_budget()["amount"] == pytest.approx(34_000)
+    assert session.opening_budget()["amount"] == pytest.approx(39_000)
 
 
 @pytest.mark.parametrize("evidence", [
     "pending", "pending_unknown", "missing_date", "locked_pov", "c_pov", "today_fill", "submitting", "intent",
 ])
 def test_old_ace_never_frees_an_outstanding_ace_commitment(session, evidence):
-    # 模拟恢复时旧仓与当日真实买入证据并存，不能只根据旧仓取消缓存计划的预留。
-    session.hold("C", M, 40_000, PREV)
+    # 模拟恢复时旧仓与当日真实买入证据并存，不能只根据旧仓取消缓存计划的预留（6 万 + 14 万 > 19.9 万）。
+    session.hold("C", M, 60_000, PREV)
     with ExitStack() as stack:
         if evidence == "pending":
             state.save_pending_buys([dict(order_id="pending-a", strategy_leg="A", ts_code=A,
@@ -299,7 +300,7 @@ def test_old_ace_never_frees_an_outstanding_ace_commitment(session, evidence):
             session.plan(leg="C")
             state._pov_save_state({"date": DAY, "items": [dict(strategy_leg="C", ts_code=A, done=False)]})
         elif evidence == "locked_pov":
-            lock = dict(day=DAY, a_code=A, l_code="", target=165_000., hard=170_000., allowed=False)
+            lock = dict(day=DAY, a_code=A, l_code="", target=140_000., hard=140_000., allowed=False)
             state._pov_save_state({"date": DAY, "items": [dict(strategy_leg="A", ts_code=A,
                                                                al_allocation=lock)]})
         elif evidence == "today_fill":
@@ -334,11 +335,11 @@ def test_existing_m_can_exhaust_a_and_still_caps_l(session):
 
 @pytest.mark.parametrize("surviving_state", ["pending", "pov"])
 def test_l_signal_arrives_after_standalone_a_has_committed(session, surviving_state):
-    # 09:20 两次读计划之间信号才到，不能同时保留 82.5% A 和 59.7% L。
+    # 09:20 两次读计划之间信号才到，不能同时保留 70% A 和 59.7% L。
     session.signal_path.unlink()
     jobs.job_premarket_buy()
     [pending] = state.load_pending_buys()
-    assert pending["entry_target_amount"] == pytest.approx(165_000)
+    assert pending["entry_target_amount"] == pytest.approx(140_000)
     if surviving_state == "pending":
         state._pov_save_state({"date": DAY, "items": []})
     else:
@@ -347,7 +348,7 @@ def test_l_signal_arrives_after_standalone_a_has_committed(session, surviving_st
     buy_l.job_l_premarket_buy()
     [item] = state._l_load_state()["items"]
     assert item["target_amount"] + pending["entry_target_amount"] <= ASSET * .995 + .01
-    assert session.opening_budget()["amount"] <= 34_000.01
+    assert session.opening_budget()["amount"] <= 50_000.01
 
 
 @pytest.mark.parametrize("changed", [False, True])
@@ -398,7 +399,7 @@ def test_l_signal_arrives_while_standalone_a_awaits_broker_ack(session):
     jobs.job_premarket_buy()
     [pending] = state.load_pending_buys()
     [item] = state._l_load_state()["items"]
-    assert pending["entry_target_amount"] == pytest.approx(165_000)
+    assert pending["entry_target_amount"] == pytest.approx(140_000)
     assert item["target_amount"] + pending["entry_target_amount"] <= ASSET * .995 + .01
     assert sum(o.quantity * o.price for o in session.adapter.orders) <= ASSET - 1000
 
@@ -420,7 +421,7 @@ def test_standalone_l_bought_before_a_plan_limits_late_a_recovery(session):
     session.signal_path.unlink()
     session.plan()
     row = session.resize()
-    assert row.live_target_amount == pytest.approx(149_000)
+    assert row.live_target_amount == pytest.approx(140_000)
     assert row.live_hard_cap_amount + item["target_amount"] <= ASSET * .995 + .01
 
 

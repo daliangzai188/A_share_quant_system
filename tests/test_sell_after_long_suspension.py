@@ -176,7 +176,7 @@ def test_unsettled_m_consumes_same_leg_and_cash_without_realized_profit(framewor
         equity, trades = replay_ace_m_l(*args, {}, lambda code, day: None, {})
     assert asked == [(CODE, days[0])]
     assert list(trades["leg"]) == ["A"]                           # 未卖出的 M 不计已实现。
-    assert 0.16 < trades.iloc[0]["weight"] < 0.18                 # M 实际锁住约 82.5%，ACE 只能用剩余仓位。
+    assert 0.28 < trades.iloc[0]["weight"] < 0.30                 # M 实际锁住约 70%，ACE 只能用剩余仓位。
     assert equity.iloc[-1] < 500_000                            # 只有 A 已实现的费用，无 M 的未知盈亏。
 
 
@@ -189,13 +189,13 @@ def test_unsettled_l_holds_slot_and_avoids_same_stock_in_m():
         return days[2], 10.0, 0.04
 
     _equity, trades = replay_ace_m_l(
-        days, {}, {}, {days[0]: [CODE, "300002.SZ"]}, m_outcome,
+        days, {}, {days[0]: False}, {days[0]: [CODE, "300002.SZ"]}, m_outcome,
         {days[0]: [CODE], days[1]: ["300003.SZ"]},
-        # 首日 L 自停按 25% 占用，不触发正常期 M+L 联开限额。
-        lambda code, day: UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0), {days[0]: False})
+        # 首日方案甲停手，L 按 60% 占用，不触发正常期 M+L 联开限额。
+        lambda code, day: UnsettledReplayOutcome("SELL_UNRESOLVED", 10.0), {})
     assert asked == ["300002.SZ"]
     assert list(trades["family"]) == ["M"]
-    assert 0.74 < trades.iloc[0]["weight"] < 0.75                 # L 25% 真正占用总仓位。
+    assert 0.39 < trades.iloc[0]["weight"] < 0.40                 # L 60% 真正占用总仓位。
 
 
 def test_l_shadow_stays_held_until_resumption_and_settles_at_sell_close():

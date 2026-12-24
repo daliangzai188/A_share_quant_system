@@ -21,6 +21,7 @@ from qmt_native_phase0.qn_candidate_rules import need_text
 from qmt_native_phase0.qn_disclosures import available, classify
 from src.c_risk import NIGHT_AT, review_stage
 from src.portfolio_ace_m import AC_LEGS, ALL_LEGS, FRAMEWORK_ACE_M_L, L_LEG, M_LEG
+from src.suspended_holding import DailySuspensions
 
 M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
@@ -137,7 +138,7 @@ def roster(root, base, signal, buy, stamp, cache, read=read_committed_snapshot):
         try:
             if leg == M_LEG:
                 saved, files = read_with_positions(read, base / "state/live", M_FILE)
-                held = held_at_close(saved, files, signal, stamp)
+                held = held_at_close(saved, files, signal, stamp, buy, DailySuspensions(root / "data/raw"))
                 when = dt.datetime.fromisoformat(saved)
                 if when.tzinfo:
                     when = when.astimezone(BJ)

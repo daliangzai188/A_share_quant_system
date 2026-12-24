@@ -1,14 +1,15 @@
 """ACE+M 按现行规则和仓位的单账户回放（只读，给三级警告的“整体组合”“M”判定用）。
 
 逻辑与2026-11-12上线依据的研究回放（``~/A_System_复核/2026-11-11_M大法研究/scripts/m14_verify.py``
-的 ``simulate``）逐项一致；用研究的输入重放能逐位复现研究结果（全期295,345.59倍）：
+的 ``simulate``）结构一致；2026-12-25 起单票封顶 70%、停牌锁住的旧仓不再占名额，仓位口径随之改变：
 
 - 每个行动日先把卖出日已过的持仓按卖出所得入账；当日可用基数=现金+在持仓位成本；
-- ACE：当天A>C的第一条计划；方案甲允许时目标82.5%，停手日按 ``ace_halted_weight``
-  （现行20%；“只用ACE”即甲v1为0，停手日不开），且不超过99.5%−M占用；账户里已有ACE仓位
+- ACE：当天A>C的第一条计划；方案甲允许时目标70%，停手日按 ``ace_halted_weight``
+  （现行20%；“只用ACE”即甲v1为0，停手日不开），且不超过99.5%−M占用；账户里已有占名额的ACE仓位
   （含计划成立但买不进、仍按规则占位的）时不开新的；
 - M：账户里没有M时，按候选单排名买第一只开盘买得进的，跳过ACE持有的股票；
-  ACE当天有计划或已有ACE持仓时最多17.5%（且不超过99.5%−ACE占用），否则82.5%；
+  ACE当天有计划或已有占名额的ACE持仓时最多17.5%，否则70%（都不超过99.5%−已占用）；
+- 停牌锁住的旧仓（见 src/suspended_holding.py，调用时传入 ``suspended``）只占资金、不占名额；不传就照旧占名额；
 - 买卖：数量按交易所整手规则向下取整，佣金万三最低5元、过户费十万分之一、印花税按卖出日。
 权益按成本记账（卖出日入账），不按每日市值估值。
 """
@@ -33,6 +34,7 @@ from src.market_rules import (
     price_limit_pct,
 )
 from src.trading_fees import stamp_tax_rate_for_date
+from src.suspended_holding import slot_released
 from src.portfolio_ace_m import (  # 仓位只在这一处定义
     C_RISK_LIMIT_PCT,
     a_turnover_budget,
@@ -51,6 +53,7 @@ from src.portfolio_ace_m import (  # 仓位只在这一处定义
     CL_HISTORY,
     CL_REFERENCE_VERSION,
     ML_M_TARGET_PCT,
+    REFERENCE_POSITION_PCT,
     cl_joint_plan,
     cl_preference,
     cl_preference_from_plan,
@@ -102,6 +105,28 @@ def _buy_terms(outcome: Any) -> tuple[float, float | None, str]:
     return entry, stock_return, exit_date
 
 
+def _planned_exits(days: Sequence[str]) -> Callable[[str, int], str]:
+    """返回（买入日, 持有几个交易日）→ 计划卖出日；天数缺失或超出回放区间返回空串（照旧占名额）。"""
+
+    day_list = [str(day) for day in days]
+    position = {day: i for i, day in enumerate(day_list)}
+
+    def planned(buy_date: str, sessions: int) -> str:
+        i = position[buy_date] + sessions
+        return day_list[i] if sessions > 0 and i < len(day_list) else ""
+
+    return planned
+
+
+def _ace_sessions(plan: Mapping[str, Any]) -> int:
+    """A/C 计划从买入日到计划卖出日的交易日数（信号日起第 hold_offset 天收盘卖）。缺字段返回 0，旧仓照旧占名额。"""
+
+    try:
+        return max(int(plan.get("hold_offset") or 0) - 1, 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def ace_plans_by_day(legs: Mapping[str, pd.DataFrame], order: Sequence[str] = ACE_LEGS) -> dict[str, list[dict]]:
     """影子账各腿计划按行动日归并，同一天按A>C排列（与研究回放同序）。"""
 
@@ -136,6 +161,7 @@ def replay_ace_m(
     *,
     use_m: bool = True,
     ace_halted_weight: float = ACE_HALTED_WEIGHT,
+    suspended: Callable[[str, str, str], bool] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
@@ -146,6 +172,7 @@ def replay_ace_m(
 
     m_outcome(代码, 买入日) 可返回完整买卖三元组、不可买入的 None 或未结算结果。
     已买但未结算按成本占用现金和仓位，直到截止日仍不计入逐笔已实现结果。
+    suspended(代码, 买入日, 当天)：买入后停过牌没有（src.suspended_holding.DailySuspensions），用来让停牌锁住的旧仓不占名额。
     """
 
     def commission(gross: float) -> float:
@@ -156,6 +183,7 @@ def replay_ace_m(
     trades: list[dict[str, Any]] = []
     equity: list[float] = []
     last_day = str(days[-1]) if len(days) else ""
+    planned_exit = _planned_exits(days)
     for day in days:
         day = str(day)
         still = []
@@ -167,14 +195,14 @@ def replay_ace_m(
         positions = still
         base = cash + sum(p["cost"] for p in positions)
 
-        def used(family: str) -> float:
-            return sum(p["cost"] for p in positions if p["family"] == family) / base if base > 0 else 0.0
+        def used(*families: str) -> float:
+            return sum(p["cost"] for p in positions if p["family"] in families) / base if base > 0 else 0.0
 
         def holds(family: str) -> bool:
-            return any(p["family"] == family for p in positions)
+            return any(p["family"] == family and not slot_released(p, day, suspended) for p in positions)
 
         def buy(family: str, leg: str, code: str, entry: float, stock_return: float | None, exit_date: str,
-                weight: float) -> bool:
+                weight: float, planned: str) -> bool:
             nonlocal cash
             quantity = orderable_buy_quantity(ts_code=code, available_amount=min(base * weight, cash),
                                               execution_price=entry)
@@ -189,13 +217,13 @@ def replay_ace_m(
             cash -= cost
             if stock_return is None:
                 positions.append({"family": family, "code": code, "until": last_day, "cost": cost,
-                                  "proceeds": None})
+                                  "proceeds": None, "ts_code": code, "buy_date": day, "planned_exit_date": planned})
                 return True
             sell = gross * (1 + stock_return)
             proceeds = (sell - commission(sell) - sell * transfer_rate
                         - sell * stamp_tax_rate_for_date(exit_date, stamp_schedule))
             positions.append({"family": family, "code": code, "until": exit_date, "cost": cost,
-                              "proceeds": proceeds})
+                              "proceeds": proceeds, "ts_code": code, "buy_date": day, "planned_exit_date": planned})
             trades.append({"action_date": day, "exit_date": exit_date, "family": family, "leg": leg,
                            "ts_code": code, "ret": proceeds / cost - 1, "weight": cost / base})
             return True
@@ -207,21 +235,25 @@ def replay_ace_m(
             if weight > 0:
                 ace_today = True
                 first = plans[0]
-                if not holds("ACE") and _truthy(first.get("position_opened")):
+                stuck = {p["code"] for p in positions if slot_released(p, day, suspended)}
+                if (not holds("ACE") and str(first.get("ts_code") or "") not in stuck
+                        and _truthy(first.get("position_opened"))):
+                    planned = planned_exit(day, _ace_sessions(first))
                     if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
                         buy("ACE", str(first.get("strategy_leg", "")), str(first["ts_code"]),
                             float(first["entry_price"]), float(first["stock_return_before_fees"]),
-                            str(first["exit_date"]), min(weight, TOTAL_WEIGHT_CAP - used("M")))
+                            str(first["exit_date"]), min(weight, TOTAL_WEIGHT_CAP - used("ACE", "M")), planned)
                     else:
                         until = str(first.get("position_open_until") or "") or last_day
                         positions.append({"family": "ACE", "code": "", "until": until, "cost": 0.0,
-                                          "proceeds": 0.0})
+                                          "proceeds": 0.0, "ts_code": str(first.get("ts_code") or ""),
+                                          "buy_date": day, "planned_exit_date": planned})
         if use_m and not holds("M") and m_candidates.get(day):
-            held = {p["code"] for p in positions if p["family"] == "ACE"}
+            held = {p["code"] for p in positions if p["family"] == "ACE" or slot_released(p, day, suspended)}
             if not ace_today and not holds("ACE"):
-                weight = M_IDLE_WEIGHT
+                weight = min(M_IDLE_WEIGHT, TOTAL_WEIGHT_CAP - used("ACE", "M"))
             else:
-                weight = min(M_BESIDE_ACE_WEIGHT, TOTAL_WEIGHT_CAP - used("ACE"))
+                weight = min(M_BESIDE_ACE_WEIGHT, TOTAL_WEIGHT_CAP - used("ACE", "M"))
             if weight > 0.001:
                 for code in m_candidates[day]:
                     if code in held:
@@ -231,7 +263,7 @@ def replay_ace_m(
                         continue
                     if isinstance(outcome, UnsettledReplayOutcome) and outcome.entry_price is None:
                         break  # 首选是否能买未知，不能记录成开盘买不进并递补。
-                    if buy("M", "M", code, *_buy_terms(outcome), weight):
+                    if buy("M", "M", code, *_buy_terms(outcome), weight, planned_exit(day, 1)):
                         break
         equity.append(cash + sum(p["cost"] for p in positions))
     return pd.Series(equity, index=[str(d) for d in days], dtype=float), pd.DataFrame(
@@ -377,10 +409,12 @@ def m_candidate_codes(reference: Callable[[str], Mapping[str, Any]], days: Itera
 # 与研究（~/A_System_复核/2026-11-26_策略L评估/step11_core.py 的 run，最终推荐参数）逐项一致：
 #   每日先把卖出日已过的持仓入账（并按入账先后记已平仓收益，供连亏降仓判断）；
 #   连亏降仓：最近连续 2 笔已平仓都亏损时，当天 ACE/L/M 新开仓仓位都 ×0.3；
-#   ACE：同 replay_ace_m（82.5%/停手 20%），不超过 99.5% − M − L；
+#   ACE：同 replay_ace_m（70%/停手 20%），不超过 99.5% − M − L；
 #   L（在 M 之前）：取当日第一名，买不到或与持仓同票则当天不买；自身停手时基础目标 25%；
 #       自身正常时，甲停手 60%，甲正常联开 59.7% 或非联开 25%；不超过 99.5% − ACE − M；
-#   M：只在 ACE 当天无计划且无持仓时买，min(82.5%, 99.5% − L)；跳过 ACE、L 持有的股票。
+#   M：只在 ACE 当天无计划且无持仓时买，min(70%, 99.5% − L)；跳过 ACE、L 持有的股票；
+#   停牌锁住的旧仓：不占本策略名额、不挡 M，成本照旧计入合计 99.5%（2026-12-25，调用时传入 suspended；不传就照旧占名额）。
+#   第一遍（book=None）只生成 C/L 固定基准账本，仓位和占名额都按 2026-12-25 之前的口径，不随本次改动变化。
 # ══════════════════════════════════════════════════════════════════════════════
 L_SLIPPAGE = 0.001
 
@@ -465,13 +499,15 @@ def replay_ace_m_l(
     reference_out: dict | None = None,
     c_risks: Mapping[tuple[str, str], str] | None = None,
     a_turnover: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    suspended: Callable[[str, str, str], bool] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
     transfer_rate: float = 0.00001,
     stamp_schedule: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
-    """ACE + M + L 新框架逐日回放（按成本记账），返回（权益序列，逐笔交易）。l_picks：{买入日: 当日L按规则排好序的代码}。"""
+    """ACE + M + L 新框架逐日回放（按成本记账），返回（权益序列，逐笔交易）。l_picks：{买入日: 当日L按规则排好序的代码}。
+    suspended(代码, 买入日, 当天)：买入后停过牌没有（src.suspended_holding.DailySuspensions），用来让停牌锁住的旧仓不占名额。"""
 
     # 先按原分仓回放。两遍共用行情与成交判断，第二遍只读第一遍严格早于开仓日的已结算记录。
     args = (days, ace_plans, ace_allowed, m_candidates, lru_cache(None)(m_outcome),
@@ -483,10 +519,41 @@ def replay_ace_m_l(
     for row in prior.itertuples(index=False):
         if row.leg in book:
             book[row.leg].append(dict(action_date=row.action_date, exit_date=row.exit_date, ret=float(row.ret)))
-    result = _replay_ace_m_l(*args, book=book, c_risks=c_risks, a_turnover=a_turnover, **fees)
+    result = _replay_ace_m_l(*args, book=book, c_risks=c_risks, a_turnover=a_turnover, suspended=suspended, **fees)
     if reference_out is not None:
         reference_out.update(book)
     return result
+
+
+def _ticker(code: str) -> str:
+    # 与 al_joint_plan 使用相同的股票标识，避免 920222 和 920222.BJ 被当作两只。
+    return normalize_code(code).partition(".")[0]
+
+
+def _apply_c_risk(c_risks, day: str, plans, m_today):
+    """C 首选的公告风险：排除时 ACE 当天不开仓，L 不另选，M 沿原次序避开同一股票。返回（计划, M候选, 风险档, 被排除股票）。"""
+
+    if c_risks is None or not plans or plans[0]["strategy_leg"] != "C":
+        return plans, m_today, "NORMAL", ""
+    code = str(plans[0]["ts_code"])
+    risk = c_risks.get((day, code), "UNKNOWN")
+    if risk in ("NORMAL", "LIMIT"):
+        return plans, m_today, risk, ""
+    banned = _ticker(code)
+    return [], [c for c in m_today if _ticker(c) != banned], risk, banned
+
+
+def _ace_terms(plan: Mapping[str, Any], last_day: str, *, charge_open: bool) -> tuple[float, float | None, str] | None:
+    """A/C 已开仓计划的（买价, 毛收益, 卖出日）。买了还没卖掉的（含停牌锁住）收益为 None：charge_open 时按成本占用资金，
+    和 L、M 的未结算仓一样；否则返回 None，只占名额。"""
+
+    if _truthy(plan.get("outcome_observable")) and str(plan.get("status")) == "OK":
+        exit_day = str(plan["exit_date"])
+        net = float(plan["stock_return_before_fees"]) if exit_day <= last_day else None
+        return float(plan["entry_price"]), net, exit_day
+    entry = _finite_number(plan.get("entry_price")) or 0.0
+    until = str(plan.get("position_open_until") or "") or last_day
+    return (entry, None, "") if charge_open and until == last_day and entry > 0 else None
 
 
 def _replay_ace_m_l(
@@ -503,25 +570,26 @@ def _replay_ace_m_l(
     execution: Any = None,  # 仅离线分钟回放传入，正式参考账与警告回放沿用原模型
     c_risks: Mapping[tuple[str, str], str] | None = None,
     a_turnover: Callable[[str, Mapping[str, Any]], bool] | None = None,
+    suspended: Callable[[str, str, str], bool] | None = None,
     cash0: float = 500000.0,
     commission_rate: float = 0.0003,
     minimum_commission: float = 5.0,
     transfer_rate: float = 0.00001,
     stamp_schedule: Sequence[Mapping[str, Any]] | None = None,
 ) -> tuple[pd.Series, pd.DataFrame]:
-    def ticker(code: str) -> str:
-        # 与 al_joint_plan 使用相同的股票标识，避免 920222 和 920222.BJ 被当作两只。
-        return normalize_code(code).partition(".")[0]
-
     def commission(gross: float) -> float:
         return max(minimum_commission, gross * commission_rate)
 
+    ticker = _ticker
     cash = float(cash0)
     positions: list[dict[str, Any]] = []
     trades: list[dict[str, Any]] = []
     equity: list[float] = []
     closed: list[float] = []
     last_day = str(days[-1]) if len(days) else ""
+    planned_exit = _planned_exits(days)
+    reference = book is None   # 第一遍只生成 C/L 固定基准账本：沿用原 82.5% 口径，旧仓没卖掉就一直占名额
+    m_idle = REFERENCE_POSITION_PCT if reference else M_IDLE_WEIGHT
     for day in days:
         day = str(day)
         still = []
@@ -540,10 +608,14 @@ def _replay_ace_m_l(
             return sum(p["cost"] for p in positions if p["family"] in families) / base if base > 0 else 0.0
 
         def holds(family: str) -> bool:
-            return any(p["family"] == family for p in positions)
+            return any(p["family"] == family and not slot_released(p, day, suspended) for p in positions)
+
+        def stuck(family: str) -> float:   # 停牌锁住的旧票：不占名额，但还压着资金
+            rows = [p["cost"] for p in positions if p["family"] == family and slot_released(p, day, suspended)]
+            return sum(rows) / base if base > 0 else 0.0
 
         def buy(family: str, leg: str, code: str, entry: float, stock_return: float | None, exit_date: str,
-                weight: float) -> bool:
+                weight: float, planned: str) -> bool:
             nonlocal cash
             if intraday:
                 if weight <= 0:
@@ -569,27 +641,20 @@ def _replay_ace_m_l(
             cash -= cost
             if stock_return is None:
                 positions.append({"family": family, "code": code, "until": last_day, "cost": cost,
-                                  "proceeds": None})
+                                  "proceeds": None, "ts_code": code, "buy_date": day, "planned_exit_date": planned})
                 return True
             sell = gross * (1 + stock_return)
             sell_fee = commission(sell * execution.scale) / execution.scale if intraday else commission(sell)
             proceeds = (sell - sell_fee - sell * transfer_rate
                         - sell * stamp_tax_rate_for_date(exit_date, stamp_schedule))
-            positions.append({"family": family, "code": code, "until": exit_date, "cost": cost, "proceeds": proceeds})
+            positions.append({"family": family, "code": code, "until": exit_date, "cost": cost, "proceeds": proceeds,
+                              "ts_code": code, "buy_date": day, "planned_exit_date": planned})
             trades.append({"action_date": day, "exit_date": exit_date, "family": family, "leg": leg,
                            "ts_code": code, "ret": proceeds / cost - 1, "weight": cost / base})
             return True
 
         plans = _daily_ace_plans(ace_plans, day)
-        risk, banned = "NORMAL", ""
-        m_today = m_candidates.get(day, ())
-        if c_risks is not None and plans and plans[0]["strategy_leg"] == "C":
-            code = str(plans[0]["ts_code"])
-            risk = c_risks.get((day, code), "UNKNOWN")
-            if risk not in ("NORMAL", "LIMIT"):
-                banned = ticker(code)
-                plans = []  # 排除后 ACE 当天不开仓；L 不另选，M 沿原次序避开同一股票。
-                m_today = [c for c in m_today if ticker(c) != banned]
+        plans, m_today, risk, banned = _apply_c_risk(c_risks, day, plans, m_candidates.get(day, ()))
         ace_today = bool(plans)
         first = plans[0] if ace_today and not holds("ACE") else None
         ace_code = str(first.get("ts_code") or "") if first else ""
@@ -597,6 +662,7 @@ def _replay_ace_m_l(
         picks = l_picks.get(day, [])
         l_code = str(picks[0] or "") if picks and not holds("L") else ""
         held_codes = {ticker(p["code"]) for p in positions}
+        ace_stuck, l_stuck, m_stuck = (stuck(family) for family in ("ACE", "L", "M"))
         # 先按开仓前已知的首选与旧仓锁定分仓，再观察两腿是否成交，不用开盘结果回填预算。
         # ACE 当天首选未成交也不由 L 同票接替。旧 ACE 占仓时，新信号不算当日计划。
         if ticker(l_code) in (banned, ticker(ace_code)) or ticker(l_code) in held_codes:
@@ -621,53 +687,57 @@ def _replay_ace_m_l(
         ace_weight = 0.0
         if first and ace_code:
             # 以开仓前账户成本权益为 1，旧仓占比、连亏缩放和 L 预留与实盘共用一份资金规则。
-            ace_weight = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult,
-                                    al_joint=joint, l_self_allowed=l_ok, cl_preference=preference)["target_pct"]
+            ace_weight = ace_limits(mode, 1.0, used("M", "L") + ace_stuck, streak_mult=mult,
+                                    al_joint=joint, l_self_allowed=l_ok, cl_preference=preference,
+                                    reference=reference)["target_pct"]
         limited = bool(ace_code and ace_leg == "A" and a_turnover and a_turnover(day, first))
         if intraday:
-            limits = ace_limits(mode, 1.0, used("M", "L"), streak_mult=mult, al_joint=joint,
+            limits = ace_limits(mode, 1.0, used("M", "L") + ace_stuck, streak_mult=mult, al_joint=joint,
                                 l_self_allowed=l_ok, cl_preference=preference, c_risk_limited=risk == "LIMIT")
             if limited:
                 # 保留原现金资格门槛、原 L 预留，限额只压低 A 实际订单。
                 limits["target_pct"], limits["hard_pct"] = a_turnover_budget(
                     limits["target_pct"], limits["hard_pct"], 1.0)
             execution.open_day(day, base, cash, limits=limits, ace_reserve=ace_weight,
-                               prior_ace=used("ACE"), prior_l=used("L"), prior_m=used("M"),
+                               prior_ace=used("ACE") - ace_stuck, prior_l=used("L") - l_stuck,
+                               prior_m=used("M") - m_stuck, stuck=ace_stuck + l_stuck + m_stuck,
                                l_target=target, ml_joint=ml, multiplier=mult)
         if first and ace_code:
             if _truthy(first.get("position_opened")):
-                if _truthy(first.get("outcome_observable")) and str(first.get("status")) == "OK":
-                    exit_day = str(first["exit_date"])
-                    net = float(first["stock_return_before_fees"]) if exit_day <= last_day else None
-                    # 缩小 C 的实际订单，保留同日原始预留，不能把释放金额借给 L。
-                    order_weight = min(ace_weight, C_RISK_LIMIT_PCT) if risk == "LIMIT" else ace_weight
-                    if limited:
-                        order_weight = a_turnover_budget(order_weight, order_weight, 1.0)[0]
-                    buy("ACE", ace_leg, ace_code, float(first["entry_price"]), net, exit_day, order_weight)
+                planned = planned_exit(day, _ace_sessions(first))
+                # 缩小 C 的实际订单，保留同日原始预留，不能把释放金额借给 L。
+                order_weight = min(ace_weight, C_RISK_LIMIT_PCT) if risk == "LIMIT" else ace_weight
+                if limited:
+                    order_weight = a_turnover_budget(order_weight, order_weight, 1.0)[0]
+                terms = _ace_terms(first, last_day, charge_open=suspended is not None)
+                if terms:
+                    buy("ACE", ace_leg, ace_code, *terms, order_weight, planned)
                 else:
-                    until = str(first.get("position_open_until") or "") or last_day
-                    positions.append({"family": "ACE", "code": "", "until": until, "cost": 0.0, "proceeds": 0.0})
+                    positions.append({"family": "ACE", "code": "", "cost": 0.0, "proceeds": 0.0,
+                                      "until": str(first.get("position_open_until") or "") or last_day,
+                                      "ts_code": ace_code, "buy_date": day, "planned_exit_date": planned})
         if l_code:
             result = replay_outcome_as_of(l_outcome(l_code, day), day, last_day)
             if result is not None and not (
                 isinstance(result, UnsettledReplayOutcome) and result.entry_price is None
             ):
-                # 预留当日 ACE 计划未成交部分。旧仓已在 used 内扣除，不得再扣一次。
-                reserve = max(0.0, ace_weight - used("ACE"))
-                weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - reserve)
+                # 预留当日 ACE 计划未成交部分。旧仓已在 used 内扣除，不得再扣一次；卖不掉的旧票不能冲抵当日预留。
+                reserve = max(0.0, ace_weight - (used("ACE") - ace_stuck))
+                weight = min(target, TOTAL_WEIGHT_CAP - used("ACE", "M") - l_stuck - reserve)
                 if intraday:
                     weight = execution.l_weight
                 if weight > 0.001:
-                    buy("L", "L", l_code, *_buy_terms(result), weight)
+                    buy("L", "L", l_code, *_buy_terms(result), weight, planned_exit(day, 1))
         if not holds("M") and m_today:
-            held = {ticker(p["code"]) for p in positions if p["family"] in ("ACE", "L")}
+            # 走到这里 M 没有占名额的旧仓；卖不掉的旧 M 也要避开同票。
+            held = {ticker(p["code"]) for p in positions}
             if l_code:
                 held.add(ticker(l_code))
             if not ace_today and not holds("ACE"):
-                weight = min(ML_M_TARGET_PCT if ml else M_IDLE_WEIGHT,
-                             TOTAL_WEIGHT_CAP - max(target, used("L")))
+                weight = min(ML_M_TARGET_PCT if ml else m_idle,
+                             TOTAL_WEIGHT_CAP - max(target, used("L") - l_stuck) - ace_stuck - l_stuck - m_stuck)
             else:
-                weight = min(M_PCT_BESIDE_ACE_L_FRAMEWORK, TOTAL_WEIGHT_CAP - used("ACE", "L"))
+                weight = min(M_PCT_BESIDE_ACE_L_FRAMEWORK, TOTAL_WEIGHT_CAP - used("ACE", "L", "M"))
             weight *= mult
             if intraday and not ace_today and not holds("ACE"):
                 weight = execution.m_weight
@@ -681,7 +751,7 @@ def _replay_ace_m_l(
                     if isinstance(outcome, UnsettledReplayOutcome) and outcome.entry_price is None:
                         break  # 首选是否能买未知，不能记录成开盘买不进并递补。
                     # 分钟回放只允许开盘不可买时递补；不能在补仓结束后回到早盘递补。
-                    if buy("M", "M", code, *_buy_terms(outcome), weight) or intraday:
+                    if buy("M", "M", code, *_buy_terms(outcome), weight, planned_exit(day, 1)) or intraday:
                         break
         equity.append(cash + sum(p["cost"] for p in positions))
     return pd.Series(equity, index=[str(d) for d in days], dtype=float), pd.DataFrame(

@@ -1,5 +1,8 @@
 # 82.5%开仓与取消衔接执行口径（2026-08-03）
 
+> **2026-12-25 起**：本文的 82.5% 目标和 85% 单票硬顶都改为单票封顶 70%，配置里的 `max_position_pct`、`max_total_position_pct`、
+> `entry_min_acceptable_position_pct` 已去掉，数字只看 `src/portfolio_ace_m.py`；停牌锁住的旧仓不再挡新仓，见 `docs/single_stock_cap.md`。
+
 ## 一、最终规则
 
 1. 普通空仓日：计划开仓金额以总资产82.5%为目标。

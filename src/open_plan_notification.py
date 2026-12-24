@@ -14,7 +14,6 @@ from src.portfolio_ace_m import (
     ML_M_TARGET_PCT,
     ace_limits,
     al_joint_plan,
-    fund_family,
     l_budget,
     l_target_pct,
     m_budget,
@@ -82,6 +81,12 @@ def combined_plan_title(title: str, label: str, plan: dict[str, Any], gate_mode:
     return title
 
 
+def _held(positions, family=None, *, occupying=False):
+    """还没卖掉的持仓；occupying=True 时去掉停牌锁住、执行日已不占名额的旧仓（播报取数时标了 slot_released）。"""
+    return [p for p in positions or () if str(p.get("status", "")).lower() in {"open", "sell_pending"}
+            and position_in_family(p, family) and not (occupying and p.get("slot_released"))]
+
+
 def _m_budget_preview(plan, gate_mode, ace_active, positions, config, *, framework=FRAMEWORK_ACE_M,
                       l_reserve_pct=0.0, streak_mult=1.0, ml_joint=False):
     """只消费已有定仓快照；没有可靠快照就返回未知，绝不查券商或回退初始资金。
@@ -93,8 +98,7 @@ def _m_budget_preview(plan, gate_mode, ace_active, positions, config, *, framewo
     cash = float(live.get("available_cash", 0.0) or 0.0)
     if not math.isfinite(equity) or equity <= 0 or not math.isfinite(cash) or cash < 0:
         return None
-    held_ace = [p for p in positions if p.get("status") in {"open", "sell_pending"}
-                and fund_family(p.get("strategy_leg", "")) == "ACE"]
+    held_ace = _held(positions, "ACE", occupying=True)
     if held_ace and "ace_market_value" not in live:
         return None
     ace_value = float(live.get("ace_market_value", 0.0) or 0.0)
@@ -110,8 +114,11 @@ def _m_budget_preview(plan, gate_mode, ace_active, positions, config, *, framewo
         return None
     extra = {}
     if framework == FRAMEWORK_ACE_M_L:
-        extra = {"framework": framework, "l_unfilled_target": equity * float(l_reserve_pct),
+        # m_value 是 ACE 当日开仓以外的并行占用：没有 M 仓时就是 L 仓和停牌锁住的旧仓，与执行时一样先从 99.5% 里扣。
+        extra = {"framework": framework, "l_value": m_value, "l_unfilled_target": equity * float(l_reserve_pct),
                  "streak_mult": float(streak_mult), "ml_joint": ml_joint}
+    else:
+        ace_value += m_value
     budget = m_budget(total_asset=equity, available_cash=cash, ace_active_today=ace_active,
                       ace_value=ace_value, ace_unfilled_target=max(target - bought, 0.0), cash_buffer=buffer, **extra)
     return {**budget, "total_asset": equity}
@@ -144,18 +151,15 @@ def m_plan_notice(signal, *, action_date, ace_active, plan, positions, config, g
         return f"M：无候选（昨日涨停今日平均{mood_text}，20cm涨停{int(diag.get('n20_limit_up') or 0)}只）。", ""
     if str(signal.get("status", "")) != "SIGNAL_READY":
         return "M：尚无有效开仓信号，不开新M。", ""
-    ace_codes = {normalize_ts_code(p.get("ts_code", "")) for p in positions
-                 if p.get("status") in {"open", "sell_pending"}
-                 and fund_family(p.get("strategy_leg", "")) == "ACE"}
+    ace_codes = {normalize_ts_code(p.get("ts_code", "")) for p in _held(positions, "ACE", occupying=True)}
     if ace_notice_has_plan(plan, gate_mode):
         ace_codes.add(normalize_ts_code(plan["final_buy"].get("ts_code", "")))
     new = framework == FRAMEWORK_ACE_M_L
     if new and (ace_active or ace_codes):
         return "M：ACE+M+L下ACE今天有开仓计划或持仓，M不开仓。", ""
     avoid = ace_codes | {normalize_ts_code(c) for c in l_codes}
-    if new:
-        avoid.update(normalize_ts_code(p.get("ts_code", "")) for p in positions
-                     if p.get("status") in {"open", "sell_pending"} and position_in_family(p, "L"))
+    avoid.update(normalize_ts_code(p.get("ts_code", "")) for p in _held(positions)
+                 if p.get("slot_released") or (new and position_in_family(p, "L")))
     cands = [c for c in cands if str(c.get("ts_code", ""))
              and normalize_ts_code(c["ts_code"]) not in avoid and not is_st_name(c.get("name", ""))]
     if not cands:
@@ -205,8 +209,7 @@ def _l_budget_preview(plan, gate_mode, positions, config, *, target_pct, streak_
     cash = float(live.get("available_cash", 0.0) or 0.0)
     if not math.isfinite(equity) or equity <= 0 or not math.isfinite(cash) or cash < 0:
         return None
-    held_ace = [p for p in positions if p.get("status") in {"open", "sell_pending"}
-                and fund_family(p.get("strategy_leg", "")) == "ACE"]
+    held_ace = _held(positions, "ACE", occupying=True)
     if held_ace and "ace_market_value" not in live:
         return None
     ace_value = float(live.get("ace_market_value", 0.0) or 0.0)
@@ -248,8 +251,7 @@ def _l_holding_line(positions, action_date: str, signal) -> str:
 
     回测里持仓到卖出日收盘才释放，卖出日当天仍算占用；L 同一时间最多1只；首选不买、不递补。
     """
-    held = [p for p in positions or () if str(p.get("status", "")).lower() in {"open", "sell_pending"}
-            and position_in_family(p, "L")]
+    held = _held(positions, "L", occupying=True)
     what, when = "", "还没卖出"
     if held:
         p = held[0]
@@ -302,7 +304,7 @@ def l_plan_details(signal, *, occasion, action_date, gate_mode, has_l_position, 
     code, name = str(signal["ts_code"]), str(signal.get("name") or signal["ts_code"])
     if is_st_name(name):
         return f"L：首选{name}({code})名称带ST，不开L（不递补）。", "", 0.0, False
-    held = [p for p in positions or () if str(p.get("status", "")).lower() in {"open", "sell_pending"}]
+    held = _held(positions)
     ace_buy = (plan or {}).get("final_buy") if ace_notice_has_plan(plan or {}, gate_mode) else None
     ace_codes = set(ace_codes)
     if ace_buy:
@@ -312,13 +314,15 @@ def l_plan_details(signal, *, occasion, action_date, gate_mode, has_l_position, 
     if any(position_in_family(p, "M") and normalize_ts_code(p.get("ts_code")).split(".")[0]
            == normalize_ts_code(code).split(".")[0] for p in held):
         return f"L：首选{name}({code})与M持仓同票，不开L（不递补）。", "", 0.0, False
+    if any(p.get("slot_released") and normalize_ts_code(p.get("ts_code")).split(".")[0]
+           == normalize_ts_code(code).split(".")[0] for p in held):
+        return f"L：首选{name}({code})与停牌锁住的旧仓同票，不开L（不递补）。", "", 0.0, False
     # 按执行日的两份正式计划判断，不使用只读候选或竞价预计成交股数。
     joint = bool(ace_buy and al_eligible and not is_st_name(ace_buy.get("name")) and not plan.get("execution_expired")
                  and not (plan.get("live_sizing") or {}).get("blocked_by_existing_position")
                  and str(plan.get("action_date")) == str(action_date) == str(signal.get("planned_buy_date"))
                  and (not plan.get("signal_date") or str(plan["signal_date"]) == str(signal.get("signal_date")))
-                 and not any(position_in_family(p, "ACE") and str(p.get("buy_date")) != str(action_date)
-                             for p in held)
+                 and not any(str(p.get("buy_date")) != str(action_date) for p in _held(held, "ACE", occupying=True))
                  and al_joint_plan(ace_leg=ace_buy.get("strategy"), ace_code=ace_buy.get("ts_code"), l_code=code))
     allowed = bool(signal.get("l_allowed", False))
     pct = l_target_pct(ace_mode=gate_mode, l_self_allowed=allowed, streak_mult=streak_mult,

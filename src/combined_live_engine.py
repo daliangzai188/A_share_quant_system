@@ -1,6 +1,6 @@
 """组合状态机按 A > C 生成每日互斥计划（E 2026-12-18 删除；E 旧持仓只按原计划退出，由14:55平仓流程执行）。
 
-只读取上一交易日冻结的计划，旧仓实际清空前不衔接开仓。
+只读取上一交易日冻结的计划，旧仓实际清空前不衔接开仓（停牌锁住、过了计划卖出日的旧仓除外，见 src/suspended_holding.py）。
 M 和 L 分别由独立执行路径处理，所有新委托仍需通过 LiveOrderGateway 风控。
 """
 from __future__ import annotations
@@ -30,6 +30,7 @@ from src.strategy_identity import (
     normalize_strategy_leg,
     normalize_strategy_record,
 )
+from src.suspended_holding import DailySuspensions, slot_released
 from src.utils.config import get_project_root, load_json_config, mkdir_p
 from src.utils.time_utils import today_beijing
 
@@ -321,12 +322,15 @@ class CombinedLiveEngine:
         # M、L 独立执行，其他历史持仓仍占用 ACE 额度，按已记录的到期日处理。
         all_open_positions = [p for p in positions if self.is_open_position(p)]
         open_m_positions = [p for p in all_open_positions if is_m_position(p)]
-        open_positions = [p for p in all_open_positions if not is_m_position(p) and not is_l_position(p)]
+        ace_positions = [p for p in all_open_positions if not is_m_position(p) and not is_l_position(p)]
+        # 停牌锁住、过了计划卖出日还没卖掉的旧仓不再占名额（2026-12-25）；仍留在下面的到期集合里，每天照常卖、同票不买。
+        suspended = DailySuspensions(self.project_root / "data" / "raw")
+        open_positions = [p for p in ace_positions if not slot_released(p, today, suspended)]
         # 今日到期集合只用于生成退出计划和T+0同票保护，绝不能再从开仓占用中排除。
         # 新口径（2026-08-03）：旧仓实际清空前一律不买新仓，取消尾盘旧仓与早盘新仓并存。
         # 到期卖出（含 E 等退役腿的旧仓）由 daemon check_and_close_positions 按持仓执行，不需要额外计划单行。
         due_positions = [
-            p for p in open_positions
+            p for p in ace_positions
             if not self.is_manual_exit_only_position(p)
             and (
                 str(p.get("planned_exit_date", "99991231")) <= today
@@ -359,7 +363,7 @@ class CombinedLiveEngine:
                 "today": today,
                 "active_strategy_mode": self.active_strategy_mode(),
                 "active_strategy_name": self.active_strategy_name(),
-                "open_position_count": len(open_positions),
+                "open_position_count": len(ace_positions),
                 "open_m_position_count": len(open_m_positions),
                 "abc_planned_orders_path": str(abc_path or ""),
                 "abc_planned_order_count": int(len(abc_orders)) if not abc_orders.empty else 0,
@@ -367,7 +371,7 @@ class CombinedLiveEngine:
         ]
 
         stop_gate = self.equity_curve_stop_check(today)
-        # FULL=正常 82.5%；REDUCED=方案甲停手期，ACE 仍按 A>C 开仓但目标仓位 20%；
+        # FULL=正常 70%；REDUCED=方案甲停手期，ACE 仍按 A>C 开仓但目标仓位 20%；
         # BLOCKED=判定缺失/过期等 fail-closed，不开新仓（与原规则相同）。
         ace_mode = ace_gate_mode(stop_gate)
         self._ace_target_pct = ace_base_target_pct(ace_mode)
@@ -426,7 +430,7 @@ class CombinedLiveEngine:
 
 ## 执行原则
 
-- ACE实际目标及单票硬顶按当日方案甲状态、M/L持仓占用和账户资金规则核定；ACE旧策略仓未实际清空前取消衔接开仓。
+- ACE实际目标及单票硬顶按当日方案甲状态、M/L持仓占用和账户资金规则核定；ACE旧策略仓未实际清空前取消衔接开仓（停牌锁住、过了计划卖出日的除外）。
 - 按 A > C 读取上一交易日的收盘计划，均无计划时不新开 ACE 仓（E 2026-12-18 删除）。
 - 真实下单仍必须经过 LiveOrderGateway 的交易时间、涨跌停、持仓、资金和重复委托校验。
 """

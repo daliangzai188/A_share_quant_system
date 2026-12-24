@@ -410,7 +410,7 @@ def test_alignment_uses_official_stop_flags_and_a_c_plan_codes():
         run_alignment(shadow, _live(), ma_window=2, lag=0, start=START, end=NEXT,
                       ace_m_start=dates[0], ace_m_l_start=START)
     assert replay.call_args.args[0] is shadow
-    assert replay.call_args.kwargs == {"ma_window": 2, "lag": 0, "ungated_from": dates[0]}
+    assert replay.call_args.kwargs == {"ma_window": 2, "lag": 0, "ungated_from": dates[0], "slot_end": None}
     # 净值低于2日均线的日子是停手日（只按正式A/C影子净值，不再拼旧版本）。
     assert check.call_args.kwargs["stop_dates"] == {dates[3], START}
     assert check.call_args.kwargs["start"] == START
@@ -425,7 +425,9 @@ def test_ace_m_framework_path_keeps_the_original_call():
         run_alignment(shadow, _live(), ma_window=60, lag=6, start="20261125", end=START,
                       ace_m_start="20261113", raw_dir="unused")
     assert replay.call_args.args[0] is shadow
-    assert replay.call_args.kwargs == {"ma_window": 60, "lag": 6, "ungated_from": "20261113"}
+    called = dict(replay.call_args.kwargs)
+    assert callable(called.pop("slot_end"))   # 有日线才能判断停牌旧仓
+    assert called == {"ma_window": 60, "lag": 6, "ungated_from": "20261113"}
     reference.assert_called_once_with("unused", sort_by="amount")
     assert check.call_args.kwargs["ace_m_l_start"] == ""
 

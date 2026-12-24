@@ -125,7 +125,7 @@
     "signal_gap_days": 22,
     "middle": {
       "M": 0.0,
-      "combo_drawdown": -0.322
+      "combo_drawdown": -0.275
     },
     "final": {
       "A": -0.507,
@@ -134,23 +134,23 @@
       "combo_drawdown": -0.5
     },
     "reference": {
-      "middle_M": "2019-12以来从未转负，最低+6.2%（2026-12-18删除E后重算）",
-      "relative_history": "2019-12以来最长连续落后1天（2026-12-18删除E后重算）"
+      "middle_M": "2019-12以来从未转负，最低+6.2%（2026-12-25单票封顶70%后重算，数值不变）",
+      "relative_history": "2019-12以来从未落后（2026-12-25单票封顶70%后重算）"
     },
     "m_early": {
-      "note": "M早期提醒（2026-11-24用户要求，初级=临时复核，只推送，不影响交易、不改M规则）：ACE+M回放里M按规则连亏超过max_loss_streak笔，或最近window_trades笔逐笔连乘低于worst_window_return，就提醒先查执行、数据、行情再看M本身。两条线取2019-12-02~2026-11-10回放（2026-12-18删除E后重算，M 176笔）的历史极值：连亏最长5笔，最近10笔最差-25.86%（2023-09-12）；上线前一次都没触发过，比M最近12个月转负（中级）早。M的去留仍只在年度复核决定；换版时按新版本重算。",
+      "note": "M早期提醒（2026-11-24用户要求，初级=临时复核，只推送，不影响交易、不改M规则）：ACE+M回放里M按规则连亏超过max_loss_streak笔，或最近window_trades笔逐笔连乘低于worst_window_return，就提醒先查执行、数据、行情再看M本身。两条线取2019-12-02~2026-11-10回放（2026-12-25单票封顶70%后重算，M 178笔）的历史极值：连亏最长5笔，最近10笔最差-25.86%（2023-09-12）；上线前一次都没触发过，比M最近12个月转负（中级）早。M的去留仍只在年度复核决定；换版时按新版本重算。",
       "window_trades": 10,
       "max_loss_streak": 5,
       "worst_window_return": -0.259
     },
     "ace_m_l": {
-      "note": "2026-12-23 版（A 相对同类缩量时限仓 30% 后重算），A/L 六四、ACE 三笔确认（影子账只含 A/C）、L 自身停手 25%、C/L 动态六四、M/L 同开 M 上限 44.775%，C 公告分级，冻结行情 2019-12-02 至 2026-11-10。按成本入账，ACE 324 笔、M 92 笔、L 719 笔，M 单独 182 笔。近 10 笔和连亏取历史极值，滚动 365 天至少 10 笔，L 中级取第 5 百分位。M 中级 0（2026-12-23 年度复核起看 M 单独按规则，不看组合内）、相对落后 43 日、组合终极 -50% 为固定标准。研究复算见 research/ace_m_l_benchmark/build_warning_thresholds.py。",
+      "note": "2026-12-25 版（单票封顶 70%、停牌锁住的旧仓不占名额后重算），A 相对同类缩量时限仓 30%，A/L 六四、ACE 三笔确认（影子账只含 A/C）、L 自身停手 25%、C/L 动态六四、M/L 同开 M 上限 44.775%，C 公告分级，冻结行情 2019-12-02 至 2026-11-10。按成本入账，ACE 325 笔、M 92 笔、L 721 笔，M 单独 182 笔。近 10 笔和连亏取历史极值，滚动 365 天至少 10 笔，L 中级取第 5 百分位。M 中级 0（2026-12-23 年度复核起看 M 单独按规则，不看组合内）、相对落后 43 日、组合终极 -50% 为固定标准。研究复算见 research/ace_m_l_benchmark/build_warning_thresholds.py。",
       "signal_gap_days": 8,
       "relative_days": 43,
       "middle": {
         "M": 0.0,
-        "L": 0.31376522547045665,
-        "combo_drawdown": -0.3117892389830115
+        "L": 0.38098267789100754,
+        "combo_drawdown": -0.30449505910414487
       },
       "final": {
         "A": -0.5071832558866568,
@@ -160,18 +160,18 @@
       },
       "reference": {
         "middle_M": "固定以零为界，M 单独按规则历史 173 个有效窗口没有一个为负，最低 +5.65%（2021-05-14）",
-        "middle_L": "历史 710 个有效窗口的第 5 百分位，收益为正时也可能低于这条线，历史最低 -50.55%（2021-09-30）",
-        "relative_history": "历史最长连续落后 43 个交易日（截至 2021-11-23），其次 29 个交易日（截至 2026-05-07）"
+        "middle_L": "历史 712 个有效窗口的第 5 百分位，收益为正时也可能低于这条线，历史最低 -44.95%（2021-09-30）",
+        "relative_history": "历史最长连续落后 13 个交易日（截至 2021-11-03），其次 9 个交易日（截至 2021-10-11）"
       },
       "m_early": {
         "window_trades": 10,
         "max_loss_streak": 5,
-        "worst_window_return": -0.07842926654584548
+        "worst_window_return": -0.07842926654584614
       },
       "l_early": {
         "window_trades": 10,
         "max_loss_streak": 8,
-        "worst_window_return": -0.5850350557429312
+        "worst_window_return": -0.5850350557429309
       },
       "m_solo_early": {
         "window_trades": 10,
@@ -415,11 +415,8 @@
     ],
     "allowed_exchanges_note": "2026-07-28 已确认沪深主板、创业板、科创板和北交所交易权限全部开通。科创板代码后缀为SH，北交所后缀为BJ；此列表只做交易所代码合法性校验，不改变各策略经回测认证的板块筛选条件。",
     "round_lot_size": 100,
-    "max_position_pct": 0.85,
-    "max_total_position_pct": 0.825,
-    "entry_min_acceptable_position_pct": 0.8,
     "entry_actual_amount_rebalance_enabled": true,
-    "entry_actual_amount_rebalance_note": "以09:20开仓前QMT总资产快照为基准：82.5%是累计实际成交额目标，80%是最低验收线，85%是累计实际成交额及最坏委托金额绝对硬顶。集合竞价确认后，09:30-10:30复用现有POV按实际成交金额缺口动态补足；现价超过开盘价2%、涨停、现金不足或不足一手时不追，10:30仍低于80%则高优先告警。",
+    "entry_actual_amount_rebalance_note": "以09:20开仓前QMT总资产快照为基准，按累计实际成交额补足目标仓位。目标、最低验收线（目标的97%）和单票封顶70%都只写在 src/portfolio_ace_m.py，配置里不再另放一份（2026-12-25）。集合竞价确认后，09:30-10:30复用现有POV按实际成交金额缺口动态补足；现价超过开盘价2%、涨停、现金不足或不足一手时不追，10:30仍低于最低验收线则高优先告警。",
     "max_single_order_amount": 0,
     "transition_use_full_available_cash": false,
     "transition_use_full_available_cash_note": "已停用普通衔接。旧策略仓未清空时按组合资金占用规则处理，打新中签、债券和人工仓不算策略仓。",
@@ -428,11 +425,11 @@
     "same_stock_skip_enabled": true,
     "same_stock_skip_note": "新候选与昨日及更早未清仓同票时放弃。当日持仓按buy_date识别在途POV拆单。",
     "capacity_wall_alert_enabled": true,
-    "capacity_wall_alert_threshold": 17000000,
-    "capacity_wall_alert_note": "容量墙里程碑:总资产约≥1700万(82.5%仓≈中位票2%容量1400万)时每周推送提醒，启动扩容研究(docs/capital_roadmap_2026.md)。历史80%口径对应1750万。",
+    "capacity_wall_alert_threshold": 20000000,
+    "capacity_wall_alert_note": "容量墙里程碑:总资产约≥2000万(单票封顶70%≈中位票2%容量1400万)时每周推送提醒，启动扩容研究(docs/capital_roadmap_2026.md)。历史80%口径对应1750万。",
     "liquidity_cap_fail_closed": true,
     "pov_enabled": true,
-    "pov_note": "POV贪心前置开仓:竞价段=信号日成交额×pov_auction_share;09:30确认竞价实际成交后，每5分钟按累计实际成交额重算82.5%目标缺口，片金额=min(目标缺口,85%硬顶剩余,真实可用现金-缓冲,上一片实测成交额×pov_participation)，首片基数=信号日成交额×pov_first_slice_share。现价>开盘×(1+pov_chase_cap)或涨停则该片跳过，10:30收口。",
+    "pov_note": "POV贪心前置开仓:竞价段=信号日成交额×pov_auction_share;09:30确认竞价实际成交后，每5分钟按累计实际成交额重算目标缺口，片金额=min(目标缺口,单票硬顶剩余,真实可用现金-缓冲,上一片实测成交额×pov_participation)，首片基数=信号日成交额×pov_first_slice_share。现价>开盘×(1+pov_chase_cap)或涨停则该片跳过，10:30收口。",
     "auction_sizing_premium": 0.12,
     "auction_reserve_fraction": 0.5,
     "pov_auction_share_tiers": [
@@ -489,7 +486,7 @@
     "exit_auction_bypass_ratio": 0.2,
     "exit_stale_quote_bypass_seconds": 30,
     "exit_stale_quote_bypass_note": "14:55主平仓前，到期持仓的实时行情超过这么多秒没更新，就不按旧盘口在连续竞价挂单，改为14:57:05按跌停限价进收盘集合竞价（成交价=收盘价=规则卖出价），不看exit_auction_bypass_enabled开关；0=关闭。起因：2026-12-09 QMT行情落后，按旧价挂单一只不成交、一只超出价格笼子成废单。",
-    "max_single_order_amount_note": "0=取消固定金额上限：仅在无旧策略仓时由max_total_position_pct 82.5%接管，同时受max_position_pct 85%单票硬顶；旧策略仓未实际清空时禁止新开仓 | >0=单笔固定限额(元)",
+    "max_single_order_amount_note": "0=取消固定金额上限：仅在无旧策略仓时由目标仓位和单票封顶70%接管；旧策略仓未实际清空时禁止新开仓（停牌锁住、过了计划卖出日的除外） | >0=单笔固定限额(元)",
     "intraday_takeprofit_enabled": true,
     "intraday_takeprofit_offset": 0.01,
     "limit_price_tolerance": 0.001,
@@ -506,10 +503,10 @@
     "exit_pov_runway_buffer_note": "跑道冗余系数(2026-07-16扫描定稿1.2):80笔重放1000万损耗1.5=-0.220%/1.2=-0.204%/1.0=-0.190%,1.2免费拿0.016%且实盘另有14:30流速复查+14:45尾段复查双兜底(重放未模拟,实际更安全);1.0再往下压安全垫过薄。35%参与率+动量调节仅再省0.02%,过拟合风险不值,不采用"
   },
   "strategy_m": {
-    "file_role": "策略M（2026-11-12用户确认上线的ACE+M）。规则唯一来源src/strategy_m.py，资金规则唯一来源src/portfolio_ace_m.py，说明docs/strategy_m.md。M=20cm强势涨停接力+剔除一字板和巨量封单+当天20cm涨停<10只；T+1集合竞价按涨停价-0.01预挂（开盘涨停不成交），余量09:30-10:30按POV补足（≤开盘价+2%），T+2收盘卖出；ACE空闲时用总资产82.5%，ACE持仓或当日开仓时只用闲置资金≤17.5%，ACE+M合计≤99.5%；M不设停手；不买ST、不买ACE持有或计划买入的股票。",
+    "file_role": "策略M（2026-11-12用户确认上线的ACE+M）。规则唯一来源src/strategy_m.py，资金规则唯一来源src/portfolio_ace_m.py，说明docs/strategy_m.md。M=20cm强势涨停接力+剔除一字板和巨量封单+当天20cm涨停<10只；T+1集合竞价按涨停价-0.01预挂（开盘涨停不成交），余量09:30-10:30按POV补足（≤开盘价+2%），T+2收盘卖出；ACE空闲时用总资产70%，ACE持仓或当日开仓时只用闲置资金≤17.5%，ACE+M合计≤99.5%；M不设停手；不买ST、不买ACE持有或计划买入的股票。",
     "enabled": true,
     "m_version": "M_20CM_STRONG_RELAY_NO_CONSENSUS_V1_20261112",
-    "position_pct_when_ace_idle": 0.825,
+    "position_pct_when_ace_idle": 0.70,
     "position_pct_beside_ace": 0.175,
     "total_position_cap_pct": 0.995,
     "ace_reduced_target_pct_when_stopped": 0.2,
@@ -904,7 +901,7 @@
     ]
   },
   "risk": {
-    "note": "费率、滑点和成交概率参数。真正生效的仓位上限在 src/portfolio_ace_m.py（单只最高82.5%、账户合计最高99.5%）。系统没有单日亏损或回撤自动停止交易的限制，只提醒：账户回撤见 drawdown_alert，策略变差见 strategy_warnings（2026-12-23 删掉从来没生效过的单票10%、单日亏损3%、回撤15%三项）。",
+    "note": "费率、滑点和成交概率参数。真正生效的仓位上限在 src/portfolio_ace_m.py（单只最高70%、账户合计最高99.5%）。系统没有单日亏损或回撤自动停止交易的限制，只提醒：账户回撤见 drawdown_alert，策略变差见 strategy_warnings（2026-12-23 删掉从来没生效过的单票10%、单日亏损3%、回撤15%三项）。",
     "initial_cash": 1000000,
     "max_total_position_pct": 0.8,
     "commission_rate": 0.0003,

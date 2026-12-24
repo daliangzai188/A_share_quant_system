@@ -130,8 +130,8 @@ def test_missing_m_auction_recovers_from_plan_or_l_state(market, source):
 
 
 @pytest.mark.parametrize("scenario, expected", [
-    ("no_l", 82_500), ("l_disabled", 82_500), ("l_st", 82_500), ("l_old", 74_500),
-    ("l_stop", 74_500), ("ace_stop", 39_500), ("date_mismatch", 74_500),
+    ("no_l", 70_000), ("l_disabled", 70_000), ("l_st", 70_000), ("l_old", 59_500),
+    ("l_stop", 70_000), ("ace_stop", 39_500), ("date_mismatch", 70_000),
 ])
 def test_nonjoint_keeps_original_rule(market, scenario, expected):
     case, adapter = market
@@ -144,7 +144,7 @@ def test_nonjoint_keeps_original_rule(market, scenario, expected):
         case.signal["name"] = "*ST测试"
     elif scenario == "l_old":
         positions = [dict(strategy_leg="L", ts_code="300100.SZ", buy_date="20260918", status="sell_pending")]
-        adapter.query_positions = lambda: [SimpleNamespace(ts_code="300100.SZ", market_value=25_000, volume=2500)]
+        adapter.query_positions = lambda: [SimpleNamespace(ts_code="300100.SZ", market_value=40_000, volume=4000)]
     else:
         if scenario == "l_stop":
             case.signal["l_allowed"] = False

@@ -23,7 +23,7 @@ from src.paper_candidate_generator import apply_no_fallback_post_pick_gate
 from src.paper_candidate_generator import PaperCandidateGenerator
 from src.strategy_c_exit import resolve_c_exit_decision
 from src.trading_fees import account_return_after_fees
-from src.portfolio_ace_m import ACE_FULL_TARGET_PCT
+from src.portfolio_ace_m import REFERENCE_POSITION_PCT
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -33,7 +33,7 @@ STRATEGY_CONFIG_PATH = ROOT / "config/strategy_config.json"
 # 2026-11-14 从 scripts/validate_other_live_strategies_strict.py（现移到 research/）原样搬来（原来经由认证脚本在导入时读取同一份配置）。
 _RUNTIME_CONFIG = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
 _ANALYSIS_CONFIG = _RUNTIME_CONFIG.get("analysis", {})
-POSITION_PCT = float(_RUNTIME_CONFIG.get("portfolio_certification", {}).get("position_pct", ACE_FULL_TARGET_PCT))
+POSITION_PCT = float(_RUNTIME_CONFIG.get("portfolio_certification", {}).get("position_pct", REFERENCE_POSITION_PCT))
 COMMISSION_RATE = float(_ANALYSIS_CONFIG.get("commission_rate", 0.0003))
 TRANSFER_FEE_RATE = float(_ANALYSIS_CONFIG.get("transfer_fee_rate", 0.00001))
 STAMP_TAX_SCHEDULE = _ANALYSIS_CONFIG.get("stamp_tax_schedule")

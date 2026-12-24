@@ -49,6 +49,7 @@ from src.review_triggers import (
     m_solo_early_triggers,
     signal_drought_triggers,
 )
+from src.suspended_holding import DailySuspensions
 from src.trading_fees import stamp_tax_rate_for_date
 
 TIER_MIDDLE = 2
@@ -688,6 +689,7 @@ def run_strategy_warnings(
         "transfer_rate": float(analysis.get("transfer_fee_rate", 0.00001)),
         "stamp_schedule": analysis.get("stamp_tax_schedule"),
     }
+    fees["suspended"] = DailySuspensions(raw_dir)   # 停牌锁住的旧仓不占名额，和实盘同一判断
     plans = ace_plans_by_day(shadow["legs"])
     l_picks = None
     if settings.framework == FRAMEWORK_ACE_M_L:

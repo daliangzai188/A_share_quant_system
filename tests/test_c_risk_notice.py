@@ -87,8 +87,8 @@ def test_limit_shows_real_cap_without_reassigning_cash_to_l(with_c):
                                   min_acceptable_amount=18000 * .80 / .825, hard_cap_amount=18000)
     title, body, _ = reports._render_open_plan_notice(env.plan, "早盘")
     assert "预计2只" in title and "C 旋极信息" in title
-    assert "上限10%" in body and "计划实际开仓1.80万（目标10%" in body and "82.5%" not in body
-    assert "预估开仓约3.06万" in body and "离线核对" in body
+    assert "上限10%" in body and "计划实际开仓1.80万（目标10%" in body and "目标70%" not in body
+    assert "预估开仓约4.50万" in body and "离线核对" in body
     env.plan["live_sizing"] = None
     _, body, _ = reports._render_open_plan_notice(env.plan, "早盘")
     assert "名义计划" not in body and "股数待重新定仓" in body

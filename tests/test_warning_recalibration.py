@@ -47,9 +47,9 @@ def test_thresholds_match_frozen_production_replay(reference):
         assert metrics[key]["trades"] == stats["trades"]
         assert metrics[key]["max_loss_streak"] == stats["max_loss_streak"]
     # 删除 E 后组合 M 最差窗口止于 4 月 17 日，最近窗口止于 8 月 19 日。分别锁定，不能用其一代替另一项。
-    assert reference["family_M"]["early"]["worst_window_return"] == ["20260417", -0.07842926654584548]
+    assert reference["family_M"]["early"]["worst_window_return"] == ["20260417", -0.07842926654584614]
     assert float(metrics["m_recent"]["worst_window_return"]) == reference["family_M"]["early"]["worst_window_return"][1]
-    assert float(metrics["m_recent"]["window_return"]) == -0.07411509202659727
+    assert float(metrics["m_recent"]["window_return"]) == -0.074115092026596385
     assert metrics["m_recent"]["as_of"] == "20260819"
     flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str})
     assert (~flags.loc[flags.date.between(*reference["window"]), "allowed"]).sum() == reference["stop_days"]

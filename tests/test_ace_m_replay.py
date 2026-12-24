@@ -32,7 +32,7 @@ def run(plans, allowed=None, candidates=None, outcomes=None, **kwargs):
 class SizingTests(unittest.TestCase):
     def test_ace_full_and_halted_weights(self) -> None:
         _eq, trades = run({"20261102": [plan("000001.SZ", "20261103")]})
-        self.assertAlmostEqual(trades.iloc[0]["weight"], 0.825, delta=0.002)
+        self.assertAlmostEqual(trades.iloc[0]["weight"], 0.70, delta=0.002)
         _eq, trades = run({"20261102": [plan("000001.SZ", "20261103")]}, allowed={"20261102": False})
         self.assertAlmostEqual(trades.iloc[0]["weight"], 0.20, delta=0.002)
         _eq, trades = run({"20261102": [plan("000001.SZ", "20261103")]}, allowed={"20261102": False},
@@ -61,17 +61,17 @@ class SizingTests(unittest.TestCase):
         _eq, trades = run({"20261104": [plan("000001.SZ", "20261105")]},
                           candidates={"20261102": ["300001.SZ"], "20261104": ["300002.SZ"]}, outcomes=outcomes)
         weights = dict(zip(trades.ts_code, trades.weight))
-        self.assertAlmostEqual(weights["300001.SZ"], 0.825, delta=0.002)
-        self.assertAlmostEqual(weights["000001.SZ"], 0.825, delta=0.002)
-        # ACE当天买了82.5%：M最多17.5%，同时合计不超过99.5%，所以只剩约17%
-        self.assertAlmostEqual(weights["300002.SZ"], 0.995 - weights["000001.SZ"], delta=0.002)
+        self.assertAlmostEqual(weights["300001.SZ"], 0.70, delta=0.002)
+        self.assertAlmostEqual(weights["000001.SZ"], 0.70, delta=0.002)
+        # ACE当天买了70%：M最多17.5%，合计87.5%，没碰到99.5%
+        self.assertAlmostEqual(weights["300002.SZ"], 0.175, delta=0.002)
 
     def test_ace_capped_by_total_when_m_is_held(self) -> None:
         outcomes = {("300001.SZ", "20261102"): ("20261104", 10.0, 0.0)}
         _eq, trades = run({"20261103": [plan("000001.SZ", "20261104")]},
                           candidates={"20261102": ["300001.SZ"]}, outcomes=outcomes)
         weights = dict(zip(trades.ts_code, trades.weight))
-        self.assertLessEqual(weights["000001.SZ"], 0.995 - 0.825 + 1e-3, "ACE不超过99.5%−M占用")
+        self.assertLessEqual(weights["000001.SZ"], 0.995 - 0.70 + 1e-3, "ACE不超过99.5%−M占用")
 
     def test_m_skips_ace_stock_unbuyable_and_one_at_a_time(self) -> None:
         outcomes = {("300002.SZ", "20261102"): ("20261104", 10.0, 0.01),
@@ -84,7 +84,7 @@ class SizingTests(unittest.TestCase):
 
     def test_fees_and_stamp_tax(self) -> None:
         equity, trades = run({"20261102": [plan("000001.SZ", "20261103", ret=0.0)]})
-        gross = 41200 * 10.0
+        gross = 35000 * 10.0
         cost = gross + gross * 0.0003 + gross * 0.00001
         proceeds = gross - gross * 0.0003 - gross * 0.00001 - gross * 0.0005
         self.assertAlmostEqual(trades.iloc[0]["ret"], proceeds / cost - 1, places=12)

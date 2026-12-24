@@ -358,7 +358,7 @@ class MOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
             item = state["items"][0]
             item["order_ids"].append(order_id)
             # 旧版预挂单只出现在阶梯挂单之前的版本里，这里测的是原来的片（2026-12-18起阶梯挂单之后）
-            item.update(prefill_order_id=order_id, prefill_qty=6300, prefill_price=10.2,
+            item.update(prefill_order_id=order_id, prefill_qty=5000, prefill_price=10.2,
                         pov_order_ids=[order_id], last_market_amount=50_000, open_ladder_done=True)
             buy_m._m_save_state(state)
         return order_id
@@ -366,14 +366,14 @@ class MOpeningPovTests(_OpeningFlowMixin, unittest.TestCase):
     def test_legacy_prefill_fill_reduces_remaining_budget(self) -> None:
         adapter = self._flow()
         order_id = self._seed_legacy_prefill(
-            adapter, [SimpleNamespace(filled_qty=6300, avg_price=10.05, is_terminal=True)]
+            adapter, [SimpleNamespace(filled_qty=5000, avg_price=10.05, is_terminal=True)]
         )
         item = self._slice(adapter)
         self.assertTrue(item["prefill_settled"])
         self.assertNotIn(order_id, adapter.cancelled)
         self.assertEqual(adapter.orders[1].quantity, 100)
-        self.assertEqual(item["filled_qty"], 6400)
-        self.assertAlmostEqual(item["cost_amt"], 6300 * 10.05 + 100 * 10.1)
+        self.assertEqual(item["filled_qty"], 5100)
+        self.assertAlmostEqual(item["cost_amt"], 5000 * 10.05 + 100 * 10.1)
         self.assertLessEqual(item["auction_cost"] + item["cost_amt"], item["target_amount"])
 
     def test_legacy_prefill_cancelled_without_fill_before_new_slice(self) -> None:

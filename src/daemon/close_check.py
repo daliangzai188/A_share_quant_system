@@ -259,7 +259,7 @@ def _c_review_notice(config, day, now):
     if not config.get("c_risk_enabled") or not path.is_file():
         return
     req = json.loads(path.read_text(encoding="utf-8"))
-    if not req or req.get("signal_date") != day or reports.has_open_local_position("ACE"):
+    if not req or req.get("signal_date") != day or reports.has_open_local_position("ACE", req["planned_buy_date"]):
         return
     action = req["planned_buy_date"]
     if now.strftime("%Y%m%d%H%M") >= action + "0850":

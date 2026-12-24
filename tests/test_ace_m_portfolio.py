@@ -29,18 +29,23 @@ from tests.test_equity_curve_stop import make_engine
 class PortfolioRuleTests(unittest.TestCase):
     def test_ace_limits_full_reduced_and_m_exposure(self) -> None:
         full = PM.ace_limits(PM.GATE_FULL, 100_000, 0)
-        self.assertAlmostEqual(full["target_pct"], 0.825)
-        self.assertAlmostEqual(full["hard_pct"], 0.85)
+        self.assertAlmostEqual(full["target_pct"], 0.70)
+        self.assertAlmostEqual(full["hard_pct"], 0.70)              # 单票封顶 70%，硬顶不再上浮
+        self.assertAlmostEqual(full["min_pct"], 0.70 * 0.80 / 0.825)
+        # C/L 固定基准账本和影子账仍按原 82.5%/85%
+        reference = PM.ace_limits(PM.GATE_FULL, 100_000, 0, reference=True)
+        self.assertAlmostEqual(reference["target_pct"], 0.825)
+        self.assertEqual((PM.REFERENCE_POSITION_PCT, PM.REFERENCE_HARD_CAP_PCT), (0.825, 0.85))
         reduced = PM.ace_limits(PM.GATE_REDUCED, 100_000, 0)
         self.assertAlmostEqual(reduced["target_pct"], 0.20)
         self.assertAlmostEqual(reduced["hard_pct"], 0.225)
-        # M 用 82.5% 持仓时，ACE 只剩 99.5% − 82.5% = 17%
-        squeezed = PM.ace_limits(PM.GATE_FULL, 100_000, 82_500)
-        self.assertAlmostEqual(squeezed["target_pct"], 0.17)
-        self.assertAlmostEqual(squeezed["hard_pct"], 0.17)
-        # M 用闲置 17.5% 持仓时，ACE 目标 82%（研究回测 min(0.825, 0.995−0.175)）
+        # M 用 70% 持仓时，ACE 只剩 99.5% − 70% = 29.5%
+        squeezed = PM.ace_limits(PM.GATE_FULL, 100_000, 70_000)
+        self.assertAlmostEqual(squeezed["target_pct"], 0.295)
+        self.assertAlmostEqual(squeezed["hard_pct"], 0.295)
+        # M 用闲置 17.5% 持仓时，ACE 仍够 70%
         beside = PM.ace_limits(PM.GATE_FULL, 100_000, 17_500)
-        self.assertAlmostEqual(beside["target_pct"], 0.82)
+        self.assertAlmostEqual(beside["target_pct"], 0.70)
         blocked = PM.ace_limits(PM.GATE_BLOCKED, 100_000, 0)
         self.assertEqual(blocked["target_pct"], 0.0)
         self.assertEqual(blocked["hard_pct"], 0.0)
@@ -48,10 +53,13 @@ class PortfolioRuleTests(unittest.TestCase):
     def test_m_budget_idle_and_beside_ace(self) -> None:
         idle = PM.m_budget(total_asset=100_000, available_cash=100_000, ace_active_today=False,
                            ace_value=0, ace_unfilled_target=0, cash_buffer=1000)
-        self.assertAlmostEqual(idle["amount"], 82_500)
+        self.assertAlmostEqual(idle["amount"], 70_000)
         beside = PM.m_budget(total_asset=100_000, available_cash=100_000, ace_active_today=True,
-                             ace_value=0, ace_unfilled_target=82_500, cash_buffer=1000)
-        # 17.5%、99.5%−ACE目标(17,000)、现金−缓冲−ACE预留(16,500) 取小
+                             ace_value=0, ace_unfilled_target=70_000, cash_buffer=1000)
+        self.assertAlmostEqual(beside["amount"], 17_500)
+        beside = PM.m_budget(total_asset=100_000, available_cash=87_500, ace_active_today=True,
+                             ace_value=0, ace_unfilled_target=70_000, cash_buffer=1000)
+        # 17.5%、99.5%−ACE目标(29,500)、现金−缓冲−ACE预留(16,500) 取小
         self.assertAlmostEqual(beside["amount"], 16_500)
         holding = PM.m_budget(total_asset=100_000, available_cash=17_600, ace_active_today=True,
                               ace_value=82_400, ace_unfilled_target=0, cash_buffer=1000)
@@ -184,8 +192,8 @@ class DaemonFamilyScopeTests(unittest.TestCase):
 
     def test_resize_full_reduced_and_beside_m(self) -> None:
         full = self._resize(PM.GATE_FULL, 0.0)
-        self.assertAlmostEqual(full["live_target_amount"], 82_500.0)
-        self.assertAlmostEqual(full["live_hard_cap_amount"], 85_000.0)
+        self.assertAlmostEqual(full["live_target_amount"], 70_000.0)
+        self.assertAlmostEqual(full["live_hard_cap_amount"], 70_000.0)
         reduced = self._resize(PM.GATE_REDUCED, 0.0)
         self.assertAlmostEqual(reduced["live_target_amount"], 20_000.0)
         self.assertAlmostEqual(reduced["live_min_acceptable_amount"], 20_000.0 * 0.80 / 0.825, places=4)
@@ -419,15 +427,15 @@ class MExecutionTests(unittest.TestCase):
         return SimpleNamespace(open_price=open_price, last_price=last, upper_limit=upper, pre_close=10.0,
                                suspended=False, amount=5e7, ask_prices=[last] if last else None)
 
-    def test_auction_preplace_idle_ace_uses_825(self) -> None:
+    def test_auction_preplace_idle_ace_uses_70(self) -> None:
         adapter = FakeAdapter({"300100.SZ": self._quote(), "300200.SZ": self._quote()}, {})
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 30))
         self.assertEqual(len(adapter.orders), 1)
         order = adapter.orders[0]
         self.assertEqual(order.ts_code, "300100.SZ")
         self.assertEqual(order.strategy_leg, "M")
-        self.assertAlmostEqual(order.price, 11.30)                 # 82,500 / 7300 向下取分
-        self.assertEqual(order.quantity, 7300)                     # 82,500 / 11.20 → 7300股
+        self.assertAlmostEqual(order.price, 11.29)                 # 70,000 / 6200 向下取分
+        self.assertEqual(order.quantity, 6200)                     # 70,000 / 11.20 → 6200股
         state = json.loads(self.state_path.read_text(encoding="utf-8"))
         self.assertFalse(state["items"][0]["ace_active"])
 
@@ -440,7 +448,7 @@ class MExecutionTests(unittest.TestCase):
         self.assertEqual(len(adapter.orders), 1)
         order = adapter.orders[0]
         self.assertEqual(order.ts_code, "300200.SZ")              # 300100 与 ACE 计划同票，跳过
-        self.assertLessEqual(order.quantity * order.price, 17_000.0 + 1e-6)
+        self.assertLessEqual(order.quantity * order.price, 17_500.0 + 1e-6)
 
     def test_open_at_limit_moves_to_next_candidate(self) -> None:
         # 竞价预挂 300100，零成交；开盘涨停 → 撤单，竞价后改选 300200（开盘 10.8 < 涨停 12）
@@ -472,13 +480,13 @@ class MExecutionTests(unittest.TestCase):
 
     def test_auction_fill_recorded_with_t2_exit(self) -> None:
         adapter = FakeAdapter({"300100.SZ": self._quote(open_price=10.5, last=10.5), "300200.SZ": self._quote()},
-                              {"oid1": [SimpleNamespace(filled_qty=6800, avg_price=10.5, is_terminal=True)]})
+                              {"oid1": [SimpleNamespace(filled_qty=5800, avg_price=10.5, is_terminal=True)]})
         self._run(td.job_m_premarket_buy, adapter, now=datetime.datetime(2026, 9, 21, 9, 20, 30))
         self._run(td.job_m_after_auction, adapter, now=datetime.datetime(2026, 9, 21, 9, 26, 5))
         self.assertEqual(len(self.recorded), 1)
         rec = self.recorded[0]
         self.assertEqual(rec["strategy_leg"], "M")
-        self.assertEqual(rec["shares"], 6800)
+        self.assertEqual(rec["shares"], 5800)
         self.assertEqual(rec["planned_exit_date_override"], "20260922")
         self.assertEqual(adapter.cancelled, [])
 

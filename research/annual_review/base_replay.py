@@ -49,6 +49,7 @@ from src.strategy_l import l_allowed_by_day, l_shadow_nav  # noqa: E402
 from src.strategy_l_reference import LReference, load_name_history  # noqa: E402
 from src.strategy_m import m_sort_for_config  # noqa: E402
 from src.strategy_m_reference import MReference  # noqa: E402
+from src.suspended_holding import DailySuspensions  # noqa: E402
 from src.utils.config import load_json_config  # noqa: E402
 
 assert Path(prod.__file__).resolve().is_relative_to(CODE.resolve())
@@ -146,7 +147,8 @@ m_outcome, l_outcome = frozen(m_raw_outcome), frozen(l_raw_outcome)
 result = {}
 for name, use_limit in (("现行_没有缩量限仓", False), ("现行", True)):
     result[name] = replay_ace_m_l(days, plans, ace_allowed, m_candidates, m_outcome, l_picks, l_outcome, l_allowed,
-                                  c_risks=c_risks, a_turnover=(lambda d, p: a_limited[d]) if use_limit else None, **fees)
+                                  c_risks=c_risks, a_turnover=(lambda d, p: a_limited[d]) if use_limit else None,
+                                  suspended=DailySuspensions(CODE / "data/raw"), **fees)
     log("%s：%d 笔，按成本记账全程 %.1f 倍" % (name, len(result[name][1]), result[name][0].iloc[-1] / 5e5))
 
 payload = dict(end=END, days=days, replay_days=replay_days, open_days=open_days, legs=shadow["legs"], nav=nav, detail=shadow["detail"],

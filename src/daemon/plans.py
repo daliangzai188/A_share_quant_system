@@ -47,6 +47,7 @@ from src.daemon.common import (
 from src.daemon.state import (
     _EXIT_ONLY_LEGS,
     _position_manual_exit_only,
+    _slot_released,
     _pov_load_state,
     _l_load_state,
     load_pending_buys,
@@ -283,14 +284,14 @@ def _l_live_enabled(config: dict[str, Any]) -> bool:
 
 
 def _ac_l_positions_match(day: str, ace_leg: str, ace_code: str, l_code: str, held: list) -> bool:
-    """同日同票的已成交分片不算旧仓。A 可与不冲突的 M 旧仓并存，C 动态分仓必须无旧仓。"""
+    """同日同票的已成交分片不算旧仓。A 可与不同票的 M 旧仓、停牌锁住的旧仓并存，C 动态分仓必须无旧仓。"""
     ace_codes, l_codes = _ts_code_aliases(ace_code), _ts_code_aliases(l_code)
     for pos in held:
         if str(pos.get("status", "")).lower() not in {"open", "sell_pending"}:
             continue
         aliases = _ts_code_aliases(pos.get("ts_code", ""))
         leg = str(pos.get("strategy_leg", "")).strip().upper()
-        if leg == "M" and ace_leg == "A":
+        if ace_leg == "A" and (leg == "M" or _slot_released(pos, day)):
             if aliases & (ace_codes | l_codes):
                 return False
             continue
@@ -587,7 +588,7 @@ def loss_streak_multiplier_for(today_str: str, config: dict[str, Any] | None = N
 
 
 def _ace_gate_mode_for(action_date: str = "") -> str:
-    """ACE今日执行模式：FULL(82.5%)/REDUCED(方案甲停手期20%)/BLOCKED(判定缺失等fail-closed)。"""
+    """ACE今日执行模式：FULL(单票封顶70%)/REDUCED(方案甲停手期20%)/BLOCKED(判定缺失等fail-closed)。"""
     day = str(action_date or today_beijing().strftime("%Y%m%d")).replace("-", "")[:8]
     try:
         from src.equity_curve_stop import live_gate
@@ -887,10 +888,15 @@ def _select_unique_buy_order_for_action(
     return orders.iloc[0:0].copy()
 
 
-def has_open_local_position(family: str | None = None) -> bool:
-    """family=None 含全部策略（含M）；"ACE" 只看A/C（E、D等历史仓位也受保护）；"M" 只看M。"""
+def has_open_local_position(family: str | None = None, day: str = "") -> bool:
+    """family=None 含全部策略（含M）；"ACE" 只看A/C（E、D等历史仓位也受保护）；"M" 只看M。
+
+    给了 family 是在问“这个策略还能不能开新仓”：停牌锁住、不占名额的旧仓不算（按 day 这个交易日，默认当天）。
+    family=None 是在问“账户里还有没有要盯的仓”，全部都算。
+    """
     return any(
         str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, family)
+        and not (family and _slot_released(p, day))
         for p in load_positions()
     )
 

@@ -84,7 +84,8 @@ def test_slippage_half_point_with_frozen_plans_and_three_trade_confirmation():
     flags = pd.read_csv(GOLDEN / "stop_decisions.csv", dtype={"date": str}).set_index("date").allowed
     result = _ace_slippage(CONFIG, legs, flags.to_dict(), flags.index)
     assert (result["trades"], result["oos_trades"], result["oos_days"]) == (249, 103, 955)
-    assert result["base_monthly"] == pytest.approx(.032759064272829264)
-    assert result["limit_pct"] == 1.0
-    assert result["limit_monthly"] == pytest.approx(.017312064161162377)
+    assert result["base_monthly"] == pytest.approx(.02890600894255102)   # 单票封顶 70%（2026-12-25）
+    assert result["limit_pct"] == 1.1
+    assert CONFIG["review_triggers"]["ace_slippage_limit_pct"] == 1.0   # 重算能放宽到 1.1，仍用原来更严的 1.0
+    assert result["limit_monthly"] == pytest.approx(.0141362403230465)
     assert result["bracket"][0][1] > result["half_monthly"] > result["bracket"][1][1]

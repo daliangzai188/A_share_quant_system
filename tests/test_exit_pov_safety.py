@@ -1691,7 +1691,7 @@ class EntryExitCapacityGateTest(unittest.TestCase):
                 trading_daemon._broker_has_preexisting_strategy_position(broker_positions)
             )
 
-    def test_normal_empty_account_uses_82_5_pct_target(self) -> None:
+    def test_normal_empty_account_uses_70_pct_target(self) -> None:
         account = SimpleNamespace(total_asset=1_000_000.0, available_cash=1_000_000.0)
         quote_map = {"002800.SZ": SimpleNamespace(last_price=10.0)}
         with patch_daemon(
@@ -1709,14 +1709,14 @@ class EntryExitCapacityGateTest(unittest.TestCase):
                 transition_full_cash=False,
             )
         row = result.iloc[0]
-        self.assertEqual(float(row["planned_amount_by_equity"]), 825_000.0)
-        self.assertEqual(float(row["live_target_amount"]), 825_000.0)
-        self.assertEqual(float(row["live_min_acceptable_amount"]), 800_000.0)
-        self.assertEqual(float(row["live_hard_cap_amount"]), 850_000.0)
+        self.assertEqual(float(row["planned_amount_by_equity"]), 700_000.0)
+        self.assertEqual(float(row["live_target_amount"]), 700_000.0)
+        self.assertAlmostEqual(float(row["live_min_acceptable_amount"]), 700_000.0 * 0.80 / 0.825)
+        self.assertEqual(float(row["live_hard_cap_amount"]), 700_000.0)
 
-    def test_cash_below_eighty_percent_rejects_entry_before_ordering(self) -> None:
-        """总资产100万但可用现金不足80万时，不生成明显偏小的开仓种子单。"""
-        account = SimpleNamespace(total_asset=1_000_000.0, available_cash=790_000.0)
+    def test_cash_below_minimum_rejects_entry_before_ordering(self) -> None:
+        """总资产100万但可用现金不到最低线（目标70%的97%，约67.9万）时，不生成明显偏小的开仓种子单。"""
+        account = SimpleNamespace(total_asset=1_000_000.0, available_cash=678_000.0)
         quote_map = {"002800.SZ": SimpleNamespace(last_price=10.0)}
         with patch_daemon(
             "load_positions", return_value=[]
@@ -1734,8 +1734,8 @@ class EntryExitCapacityGateTest(unittest.TestCase):
         self.assertEqual(float(row["live_target_amount"]), 0.0)
         self.assertIn("ENTRY_MIN_80_PCT_UNREACHABLE", str(row["risk_flags"]))
 
-    def test_configuration_cannot_loosen_82_5_target_or_85_hard_cap(self) -> None:
-        """误把配置调高也只能收紧，不能突破本版代码级82.5%/85%红线。"""
+    def test_configuration_cannot_loosen_70_pct_cap(self) -> None:
+        """误把配置调高也只能收紧，不能突破代码里的单票70%封顶（旧配置文件里留着82.5%/85%也一样）。"""
         config = self._config()
         config["live_trade"]["max_total_position_pct"] = 0.90
         config["live_trade"]["max_position_pct"] = 0.95
@@ -1753,8 +1753,8 @@ class EntryExitCapacityGateTest(unittest.TestCase):
             )
 
         row = result.iloc[0]
-        self.assertEqual(float(row["live_target_amount"]), 825_000.0)
-        self.assertEqual(float(row["live_hard_cap_amount"]), 850_000.0)
+        self.assertEqual(float(row["live_target_amount"]), 700_000.0)
+        self.assertEqual(float(row["live_hard_cap_amount"]), 700_000.0)
 
 
     def test_all_old_strategy_position_states_block_new_entry(self) -> None:
@@ -2105,12 +2105,12 @@ class TransitionLiveOrderGatewayTest(unittest.TestCase):
             transition_full_cash=transition,
         ).iloc[0]
 
-    def test_legacy_transition_flag_cannot_override_82_5_pct_cap(self) -> None:
+    def test_legacy_transition_flag_cannot_override_70_pct_cap(self) -> None:
         gateway = self._gateway()
-        within_target = self._preview(gateway, 824_000.0, transition=False)
-        ordinary = self._preview(gateway, 830_000.0, transition=False)
-        legacy_transition = self._preview(gateway, 830_000.0, transition=True)
-        above_hard_cap = self._preview(gateway, 860_000.0, transition=True)
+        within_target = self._preview(gateway, 699_000.0, transition=False)
+        ordinary = self._preview(gateway, 710_000.0, transition=False)
+        legacy_transition = self._preview(gateway, 710_000.0, transition=True)
+        above_hard_cap = self._preview(gateway, 720_000.0, transition=True)
 
         self.assertEqual(within_target["validation_status"], "PASS")
         self.assertIn("EXCEED_TOTAL_POSITION_PCT", ordinary["reject_reasons"])

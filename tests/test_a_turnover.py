@@ -83,7 +83,7 @@ def test_limit_survives_auction_and_restart_without_reallocating(session, limite
     lock = pending["al_allocation"]
     assert lock == item["al_allocation"]
     assert lock["a_turnover"] == "LIMIT" and lock["target"] == lock["hard"] == .30 * ASSET
-    assert lock["a_reserved"] == pytest.approx((.398 if with_l else .85)*ASSET)
+    assert lock["a_reserved"] == pytest.approx((.398 if with_l else .70)*ASSET)
     [order] = session.adapter.orders
     assert 0 < order.quantity * order.price <= .30 * ASSET
     limited.return_value = False
@@ -94,7 +94,7 @@ def test_limit_survives_auction_and_restart_without_reallocating(session, limite
         assert state._l_load_state()["items"][0]["target_amount"] == pytest.approx(ASSET * l_target)
 
 
-@pytest.mark.parametrize("mode,mult,target", [("REDUCED",1.,.2),("REDUCED",.3,.06),("FULL",.3,.2475)])
+@pytest.mark.parametrize("mode,mult,target", [("REDUCED",1.,.2),("REDUCED",.3,.06),("FULL",.3,.21)])
 def test_never_raise_or_cut_small_budget_twice(session, limited, mode, mult, target):
     session.mode, session.streak = mode, mult
     session.signal_path.unlink()

@@ -40,7 +40,9 @@ from src.daemon.common import (
     logger,
     next_n_trade_days,
 )
-from src.daemon.state import _m_load_state, _m_save_state, _pov_load_state, _record_live_buy, load_pending_buys, load_positions
+from src.daemon.state import (
+    _m_load_state, _m_save_state, _pov_load_state, _record_live_buy, _slot_released, load_pending_buys, load_positions,
+)
 from src.daemon.plans import (
     _blocked_c_aliases,
     _ace_gate_mode_for,
@@ -171,15 +173,19 @@ def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float, *,
                     ace_codes.update(_ts_code_aliases(code))
         except Exception as exc:
             logger().warning("读取ACE今日计划单代码失败（M仍按决策表代码回避）：%s", exc)
-    held_ace = [p for p in load_positions()
-                if str(p.get("status", "")).lower() in {"open", "sell_pending"} and position_in_family(p, "ACE")]
-    for p in held_ace:
-        ace_codes.update(_ts_code_aliases(p.get("ts_code", "")))
-    ace_value = _strategy_only_market_value(broker_positions, family="ACE")
-    m_value = _strategy_only_market_value(broker_positions, family=M_LEG)
+    held = [p for p in load_positions() if str(p.get("status", "")).lower() in {"open", "sell_pending"}]
+    locked_out = [p for p in held if _slot_released(p, today_str)]   # 停牌锁住的旧仓：不挡 M，只占资金，同票照旧回避
+    held_ace = [p for p in held if position_in_family(p, "ACE") and p not in locked_out]
+    for p in held:
+        if position_in_family(p, "ACE") or p in locked_out:
+            ace_codes.update(_ts_code_aliases(p.get("ts_code", "")))
+    ace_value = _strategy_only_market_value(broker_positions, family="ACE", occupying=True, as_of_date=today_str)
+    locked_value = sum(_strategy_only_market_value(broker_positions, family=f, occupying=False, as_of_date=today_str)
+                       for f in ("ACE", M_LEG))
+    m_value = _strategy_only_market_value(broker_positions, family=M_LEG, occupying=True, as_of_date=today_str)
     reserve = 0.0
     if plan_active:
-        limits = ace_limits(_ace_gate_mode_for(today_str), total_asset, m_value)
+        limits = ace_limits(_ace_gate_mode_for(today_str), total_asset, m_value + locked_value)
         bought_today = sum(
             float(p.get("shares", 0) or 0) * float(p.get("buy_price", 0) or 0)
             for p in held_ace if str(p.get("buy_date", "")) == today_str
@@ -199,7 +205,7 @@ def _m_ace_context(today_str: str, broker_positions: Any, total_asset: float, *,
         logger().warning("读取ACE待成交买单失败，M按现金定仓时照旧全额给ACE预留：%s", exc)
     active = plan_active or bool(held_ace) or _active_c_commitment(today_str, config or {}, pending)
     return {"active": active, "plan_active": plan_active, "codes": ace_codes,
-            "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen}
+            "ace_value": ace_value, "m_value": m_value, "reserve": reserve, "frozen": frozen, "locked_value": locked_value}
 
 
 def _m_framework_extras(config: dict[str, Any], today_str: str, broker_positions: Any,
@@ -244,11 +250,12 @@ def _m_plan_budget(item: dict, signal: dict | None, config: dict, today_str: str
         plan = extras.get("l_plan") or _l_signal_for_today(today_str) or {}
         l_code = str(plan.get("ts_code", ""))
         if l_code and not (_ts_code_aliases(l_code) & banned) and not st_open_forbidden(l_code, plan.get("name", "")):
-            old_l = any(
-                str(pos.get("status", "")).lower() in {"open", "sell_pending"}
-                and position_in_family(pos, L_LEG) and str(pos.get("buy_date", "")) != today_str
-                for pos in load_positions()
-            ) or _broker_has_preexisting_strategy_position(positions_live, today_str, family=L_LEG)
+            old = [pos for pos in load_positions() if str(pos.get("status", "")).lower() in {"open", "sell_pending"}
+                   and str(pos.get("buy_date", "")) != today_str]
+            old_l = any(position_in_family(pos, L_LEG) and not _slot_released(pos, today_str) for pos in old
+                        ) or _broker_has_preexisting_strategy_position(positions_live, today_str, family=L_LEG)
+            # M、L 同日分仓要求账户里没有任何旧仓，停牌锁住的也算（和回放同一条件）。
+            any_old = old_l or any(position_in_family(pos, L_LEG) or _slot_released(pos, today_str) for pos in old)
             if not old_l:
                 ctx["codes"].update(_ts_code_aliases(l_code))
             m_codes = [str(c.get("ts_code", "")) for c in signal.get("candidates", [])
@@ -256,7 +263,7 @@ def _m_plan_budget(item: dict, signal: dict | None, config: dict, today_str: str
                        and not st_open_forbidden(c.get("ts_code", ""), c.get("name", ""))]
             if ml_joint_plan(ace_mode=_ace_gate_mode_for(today_str), l_self_allowed=plan.get("l_allowed"),
                              m_signal_date=signal.get("signal_date", ""), l_signal_date=plan.get("signal_date", ""),
-                             l_code=l_code, m_codes=m_codes, has_old_position=old_l):
+                             l_code=l_code, m_codes=m_codes, has_old_position=any_old):
                 item["ml_l_code"] = l_code
                 # 同日恢复后，即使新查的连亏倍数变大，也不放宽已锁定的 L 同日计划。
                 item["streak_mult"] = min(extras["streak"], float(plan.get("streak_mult", 1.0)))
@@ -265,9 +272,14 @@ def _m_plan_budget(item: dict, signal: dict | None, config: dict, today_str: str
         ctx["codes"].update(_ts_code_aliases(item["ml_l_code"]))
         kwargs["ml_joint"] = True
         kwargs["streak_mult"] = min(float(item["streak_mult"]), float(extras["streak"]))
+    ace_value = ctx["ace_value"]
+    if "l_value" in kwargs:   # 停牌锁住的旧仓和 L 占用一起从 99.5% 里先扣，和回放同一口径
+        kwargs["l_value"] += ctx["locked_value"]
+    else:
+        ace_value += ctx["locked_value"]
     budget = m_budget(total_asset=float(getattr(account, "total_asset", 0.0) or 0.0),
                       available_cash=float(getattr(account, "available_cash", 0.0) or 0.0),
-                      ace_active_today=ctx["active"], ace_value=ctx["ace_value"], ace_unfilled_target=ctx["reserve"],
+                      ace_active_today=ctx["active"], ace_value=ace_value, ace_unfilled_target=ctx["reserve"],
                       ace_frozen_pending=ctx["frozen"],
                       cash_buffer=float(config.get("live_trade", {}).get("cash_buffer_amount", 1000)), **kwargs)
     if item.get("ml_l_code"):

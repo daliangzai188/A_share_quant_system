@@ -15,7 +15,7 @@ from typing import Any, Iterable
 import pandas as pd
 
 from src.strategy_identity import normalize_strategy_frame, normalize_strategy_leg
-from src.portfolio_ace_m import ACE_FULL_TARGET_PCT, ACE_LEG_PRIORITY
+from src.portfolio_ace_m import ACE_LEG_PRIORITY, REFERENCE_POSITION_PCT
 
 
 LEGS = ACE_LEG_PRIORITY
@@ -127,7 +127,7 @@ def _base_row(release: dict[str, Any], signal_date: str, leg: str, now: str) -> 
         "planned_exit_date": "",
         "entry_rule": "",
         "exit_rule": "",
-        "position_pct": ACE_FULL_TARGET_PCT,
+        "position_pct": REFERENCE_POSITION_PCT,   # 和发布版固定基准同一口径（82.5%），不随实盘单票封顶变化
         "account_empty_winner": False,
         "live_selected": False,
         "live_block_reason": "",
@@ -171,7 +171,10 @@ def _candidate_from_file(
             if source_exit_rule
             else f"T+{resolved_hold_offset}_CLOSE"
         ),
-        "position_pct": _float(picked.get("planned_position_pct", picked.get("position_pct", ACE_FULL_TARGET_PCT)), ACE_FULL_TARGET_PCT),
+        # 有计划仓位就按固定基准口径记，不随实盘单票封顶变化；计划仓位为0（没有正式计划）照旧记0。
+        "position_pct": REFERENCE_POSITION_PCT if _float(
+            picked.get("planned_position_pct", picked.get("position_pct", REFERENCE_POSITION_PCT)),
+            REFERENCE_POSITION_PCT) > 0 else 0.0,
         "counterfactual_status": "WAITING_ENTRY_DATA",
     })
     return row
@@ -371,7 +374,7 @@ def update_counterfactual_outcomes(root: Path, frame: pd.DataFrame) -> pd.DataFr
         raw_exit = _float(exit_row.get("close"))
         entry_price = raw_entry * (1 + fees["slippage"])
         exit_price = raw_exit * (1 - fees["slippage"])
-        target = fees["initial_equity"] * _float(current.get("position_pct"), ACE_FULL_TARGET_PCT)
+        target = fees["initial_equity"] * _float(current.get("position_pct"), REFERENCE_POSITION_PCT)
         shares = int(target / entry_price / 100) * 100 if entry_price > 0 else 0
         if shares <= 0:
             result.at[index, "counterfactual_status"] = "INVALID_POSITION_SIZE"

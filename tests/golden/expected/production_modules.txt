@@ -144,6 +144,7 @@ src.strategy_m_reference
 src.strategy_optimizer
 src.strategy_warnings
 src.strict_asof
+src.suspended_holding
 src.theme_heat
 src.trade_intent_store
 src.trade_recovery
