@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import io
-import json
 import os
 import re
 import subprocess
@@ -15,18 +14,9 @@ from pathlib import Path
 MAX_BYTES = 6_000_000
 MAX_TEXT = 400_000
 MAX_PAGES = 60
-AUDIT_PREFIX_PAGES = 12
 
 
-class AuditExcerpt(ValueError):
-    """仅供诊断，不得作为完整附件返回或用于解除风险。"""
-
-    def __init__(self, excerpt, sha256):
-        super().__init__("超长审计报告仅提取前部")
-        self.excerpt, self.sha256 = excerpt, sha256
-
-
-def extract(data, *, audit=False):
+def extract(data):
     from pypdf import PdfReader
 
     if not data.startswith(b"%PDF-") or len(data) > MAX_BYTES:
@@ -35,15 +25,6 @@ def extract(data, *, audit=False):
     if reader.is_encrypted:
         raise ValueError("加密报告")
     count = len(reader.pages)
-    if audit and MAX_PAGES < count <= 400:
-        # 旧流程在这里直接拒绝。仅就长年审补充意见、签字页线索，不扫描附注或扩大全文上限。
-        prefix = []
-        for i in range(AUDIT_PREFIX_PAGES):
-            part = reader.pages[i].extract_text() or ""
-            if not part.strip() or len(part) > 8000:
-                break
-            prefix.append(part)
-        return dict(pages=count, prefix=prefix)
     if not 1 <= count <= MAX_PAGES:
         raise ValueError("加密或页数超限")
     pages = []
@@ -57,10 +38,10 @@ def extract(data, *, audit=False):
     return "\n".join(pages)
 
 
-def worker(data, seconds, *, audit=False):
+def worker(data, seconds):
     # 外部解析器单独运行，异常 PDF 不占住核验线程。禁止执行文档内的链接或脚本。
     run = subprocess.run(
-        [sys.executable, "-I", str(Path(__file__).resolve())] + (["--audit"] if audit else []),
+        [sys.executable, "-I", str(Path(__file__).resolve())],
         input=data,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -68,8 +49,7 @@ def worker(data, seconds, *, audit=False):
         creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
         check=True,
     )
-    output = run.stdout.decode("utf-8")
-    return json.loads(output) if audit else output
+    return run.stdout.decode("utf-8")
 
 
 def documents(data, art):
@@ -113,13 +93,7 @@ def read_pdf(source, url, aliases):
         row, observed = context
         text = source.batch.parsed_pdf(row, aliases, observed, url, digest)
     if text is None:
-        # 剩余时间紧张时优先完成正常核验，不把预算花在补充诊断上。
-        if getattr(source, "_audit_url", None) == url and left >= 12:
-            text = worker(bytes(buf), left, audit=True)
-            if isinstance(text, dict):
-                raise AuditExcerpt(text, digest)
-        else:
-            text = worker(bytes(buf), left)
+        text = worker(bytes(buf), left)
     header = re.sub(r"\s+", "", text[:1600])
     codes = re.findall(r"(?:证券|股票|A股)(?:交易)?代码[：:]?(\d{6})(?!\d)", header)
     if not codes or codes[0] not in {c[:6] for c in aliases}:
@@ -128,6 +102,4 @@ def read_pdf(source, url, aliases):
 
 
 if __name__ == "__main__":
-    audit_mode = sys.argv[1:] == ["--audit"]
-    value = extract(sys.stdin.buffer.read(MAX_BYTES + 1), audit=audit_mode)
-    sys.stdout.buffer.write((json.dumps(value, ensure_ascii=False) if audit_mode else value).encode("utf-8"))
+    sys.stdout.buffer.write(extract(sys.stdin.buffer.read(MAX_BYTES + 1)).encode("utf-8"))

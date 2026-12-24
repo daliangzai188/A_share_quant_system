@@ -1,4 +1,4 @@
-"""候选复核的串并行等价、原件变更及长年审缺口。全部离线，不访问生产账本。"""
+"""候选复核的串并行等价、原件变更及审计报告不再读原件。全部离线，不访问生产账本。"""
 
 import json
 import threading
@@ -130,114 +130,105 @@ def test_no_pdf_fast_path_on_conflict(monkeypatch, reason):
 
 
 ANNUAL = article("示例:2024年年度审计报告", date="20250415", indexed="2025-04-14 18:00:00")
-ANNUAL["displayed"] = ANNUAL["indexed"]
-OPINION = ("审计报告示例审字第123456号示例股份有限公司全体股东：一、审计意见"
-           "我们审计了示例股份有限公司2024年12月31日的资产负债表及2024年度利润表。"
-           "我们认为，上述报表在所有重大方面公允反映了公司的情况。二、形成审计意见的基础")
-END = "如果披露不充分，我们应当发表非无保留意见。中国注册会计师：示例\n二〇二四年四月十五日"
 
 
-def run_long(monkeypatch, *, body=OPINION, text=OPINION, tail=END, audit=ev.AUDIT_OK, **extra):
-    server = source([ANNUAL])
-    old = server.tushare.side_effect
+@pytest.mark.parametrize("title", [
+    "示例:2024年年度审计报告", "示例:2024年度审计报告", "示例:审计报告", "示例:2024年度审计报告(更正后)",
+    "示例:会计师事务所关于示例股份有限公司2024年度审计报告及财务报表", "示例:2024年度审计报告【审字〔2025〕001号】",
+])
+def test_audit_report_itself_is_never_opened(title):
+    """原件动辄上百页，读不完会让审核一直停在待核。结论由结构化年审给出。"""
+    client = source([dict(ANNUAL, title=title)])
+    client.evidence_text = Mock(side_effect=AssertionError("不应再读审计报告原件"))
+    result = ev.inspect_candidate(client, STOCK, S, B, NIGHT)
+    assert not rules.need_text(title, "")
+    assert not result["issues"] and not result["red"] and result["status"] == "已核对"
+    assert not client.evidence_text.called and not client.body.called
+
+
+@pytest.mark.parametrize("title", [
+    "示例:董事会关于2024年度审计报告保留意见涉及事项影响已消除的专项说明",
+    "示例:关于2024年度审计报告的补充公告", "示例:关于2024年年度审计报告的更正公告",
+    "示例:2024年度审计报告(更正公告)", "示例:董事会关于非标准审计报告的专项说明",
+    "示例:关于2024年度财务报表被出具无法表示意见审计报告", "示例:2024年度审计报告否定意见的说明",
+    "示例:带持续经营重大不确定性段落的无保留意见审计报告", "示例:关于公司股票可能被实施退市风险警示暨年度审计报告风险提示",
+])
+def test_notices_about_an_audit_report_are_still_read(title):
+    assert rules.need_text(title, "")
+
+
+@pytest.mark.parametrize("audit", ["否定意见", "无法表示意见"])
+def test_adverse_structured_audit_still_excludes_without_reading_report(audit):
+    client = source([ANNUAL])
+    old = client.tushare.side_effect
     def fetch(name, columns, **params):
         data = old(name, columns, **params)
         if name == "fina_audit":
             data[0]["audit_result"] = audit
         return data
-    api, _ = pdf_client(DocumentBatch(S, B))
-    del api.body
-    api.tushare = Mock(side_effect=fetch)
-    api.announcement_file = server.announcement_file
-    values = dict(art_code=ANNUAL["art"], eitime=ANNUAL["indexed"], notice_title=ANNUAL["title"],
-                  page_size=36, notice_date="2025-04-15", notice_content=body,
-                  security=[dict(stock=STOCK[:6], short_name="示例")])
-    values.update(extra)
-    api.fetch = Mock(return_value=dict(data=values))
-    def worker(payload, left, *, audit=False):
-        if audit:
-            return dict(pages=122, prefix=[text, tail])
-        raise ValueError("页数超限")
-    monkeypatch.setattr(pdf, "worker", worker)
-    result = ev.inspect_candidate(api, STOCK, S, B, NIGHT)
-    assert not api.batch.items and api.fetch.call_count == 1
-    assert result["status"] == "资料不足" and result["issues"]
-    return result
+    client.tushare = Mock(side_effect=fetch)
+    client.evidence_text = Mock(side_effect=AssertionError("不应再读审计报告原件"))
+    assert rules.AUDIT in ev.inspect_candidate(client, STOCK, S, B, NIGHT)["red"]
 
 
-def test_audit_opinion_is_partial_not_full_and_flags_bad_year(monkeypatch):
-    result = run_long(monkeypatch)
-    note = result["audit_sections"][ANNUAL["art"]]
-    assert note["opinion_matched"] and not note["complete"]
-    assert note["signature_year"] == "2024" and "不符" in note["detail"]
-    assert not result["red"] and "公告正文待核 " + ANNUAL["art"] in result["issues"]
-    assert OPINION not in json.dumps(result, ensure_ascii=False)
+def test_missing_structured_audit_is_still_reported_as_unknown():
+    """不读原件不等于默认没问题。结构化年审取不到时照旧列为待核。"""
+    client = source([ANNUAL])
+    old = client.tushare.side_effect
+    client.tushare = Mock(side_effect=lambda name, columns, **params: (
+        [] if name == "fina_audit" else old(name, columns, **params)))
+    result = ev.inspect_candidate(client, STOCK, S, B, NIGHT)
+    assert result["issues"] and result["status"] == "资料不足"
 
 
-@pytest.mark.parametrize("extra", [
-    dict(security=[dict(stock=OTHER[:6], short_name="示例")]),
-    dict(notice_date="2025-04-16"), dict(eitime="2025-04-14 18:00:01"),
-    dict(notice_title="示例:2023年度审计报告"), dict(art_code="AN202612000002"),
-    dict(text=OPINION.replace("123456", "123457")), dict(text=OPINION.replace("示例股份", "另一个股份")),
-    dict(body=OPINION.replace("利润表", "现金流量表")), dict(text=OPINION.replace("公允反映", "不能公允反映")),
-    dict(tail="与持续经营相关的重大不确定性"), dict(text="证券代码：" + OTHER[:6] + OPINION),
-])
-def test_ambiguous_or_conflicting_audit_never_confirmed(monkeypatch, extra):
-    s = run_long(monkeypatch, **extra)
-    assert not s.get("audit_sections", {}).get(ANNUAL["art"], {}).get("opinion_matched")
+def test_audit_report_does_not_hide_a_real_notice(monkeypatch):
+    client = source([ANNUAL, ROW])
+    client.evidence_text = Mock(return_value=(TEXT, [DOC]))
+    result = ev.inspect_candidate(client, STOCK, S, B, NIGHT)
+    assert result["red"] == [rules.HALT]
+    assert [c.args[0]["art"] for c in client.evidence_text.call_args_list] == [ROW["art"]]
 
 
-@pytest.mark.parametrize("audit", ["否定意见", "无法表示意见"])
-def test_adverse_structured_audit_cannot_be_lifted_by_excerpt(monkeypatch, audit):
-    s = run_long(monkeypatch, audit=audit)
-    assert "audit_sections" not in s and rules.AUDIT in s["red"]
-
-
-def test_oversize_extract_cannot_be_confused_with_full_attachment(monkeypatch):
+def test_page_limit_rejects_before_reading_any_page(monkeypatch):
     import sys
     from types import SimpleNamespace
     page = Mock()
-    page.extract_text.return_value = "审计正文节选"
-    reader = SimpleNamespace(is_encrypted=False, pages=[page] * 122)
+    page.extract_text.return_value = "正文"
+    reader = SimpleNamespace(is_encrypted=False, pages=[page] * (pdf.MAX_PAGES + 1))
     monkeypatch.setitem(sys.modules, "pypdf", SimpleNamespace(PdfReader=lambda _: reader))
     with pytest.raises(ValueError):
         pdf.extract(b"%PDF-test")
     assert not page.extract_text.called
-    info = pdf.extract(b"%PDF-test", audit=True)
-    assert info["pages"] == 122 and len(info["prefix"]) == page.extract_text.call_count == 12
-    reader.pages = [page] * 60
-    assert pdf.extract(b"%PDF-test") == pdf.extract(b"%PDF-test", audit=True)
+    reader.pages = [page] * pdf.MAX_PAGES
+    assert pdf.extract(b"%PDF-test").count("正文") == pdf.MAX_PAGES
     reader.is_encrypted = True
     with pytest.raises(ValueError):
-        pdf.extract(b"%PDF-test", audit=True)
+        pdf.extract(b"%PDF-test")
     with pytest.raises(ValueError):
-        pdf.extract(b"%PDF-" + b"x" * pdf.MAX_BYTES, audit=True)
+        pdf.extract(b"%PDF-" + b"x" * pdf.MAX_BYTES)
 
 
-def test_with_little_time_left_use_original_pdf_check(monkeypatch):
-    import time
-    api, _ = pdf_client(DocumentBatch(S, B))
-    api._audit_url = PRIMARY
-    api.until = time.monotonic() + 10
-    worker = Mock(return_value=TEXT)
-    monkeypatch.setattr(pdf, "worker", worker)
-    assert pdf.read_pdf(api, PRIMARY, [STOCK])[0] == TEXT
-    assert worker.call_args.kwargs == {}
-
-
-def test_conflicting_signer_never_changes_existing_red(monkeypatch):
-    result = run_long(monkeypatch, tail=END)
-    result.update(legs=["A"])
-    report = dict(signal=S, buy=B, stage="NIGHT", checked_at=NIGHT.isoformat(),
-                  stocks={STOCK:result}, picks={STOCK:dict(legs=["A"])}, missing=[])
-    old = dict(receipt=dict(version=gate.VERSION, signal=S, buy=B, red={STOCK:[rules.CASE]}))
-    assert gate.receipt(report, old)["red"][STOCK] == [rules.CASE]
-
-
-def test_opinion_short_name_or_document_number_alone_is_insufficient(monkeypatch):
-    body = OPINION.replace("示例股份有限公司2024年", "其他股份有限公司2024年")
-    result = run_long(monkeypatch, body=body, text=body)
-    assert not result["audit_sections"][ANNUAL["art"]]["opinion_matched"]
+def test_finished_result_of_older_rules_is_reviewed_again(tmp_path):
+    """换上新规则后，旧规则下已经试满次数、停在待核的结果要重新核，不能一直挂着。"""
+    rows = {STOCK: dict(name="示例", legs=["L"])}
+    path = tmp_path / "reports/candidate_risk" / S / "latest.json"
+    stuck = dict(ev.summarize(STOCK, S, B, clock(), {}, [], [], ["公告附件待核 " + ANNUAL["art"]]), **rows[STOCK])
+    def gather(root, picks, signal, buy, stage, old, when):
+        assert not old
+        return {k: dict(ev.summarize(k, S, B, when(), {}, [], [], []), **v) for k, v in picks.items()}
+    gather = Mock(side_effect=gather)
+    def go(version):
+        old = dict(format=review.FORMAT, rules=version, signal=S, buy=B, stage="CLOSE", attempt=review.MAX_TRIES,
+                   checked=clock().timestamp(), checked_at=clock().isoformat(), readonly=True,
+                   stocks={STOCK: stuck}, missing=[], picks=rows)
+        old["receipt"] = dict(gate.receipt(old, {}), notice_issues=[STOCK], notice_exhausted=True)
+        review.save(path, old)
+        review.run(tmp_path, tmp_path, (S, B, "CLOSE"), [S, B], {}, clock, Mock(return_value=(rows, [])), gather)
+        return review.load(path)
+    assert go(review.REVIEW_RULES)["receipt"]["notice_issues"] == [STOCK] and not gather.called
+    fresh = go(review.REVIEW_RULES - 1)
+    assert gather.call_count == 1 and fresh["rules"] == review.REVIEW_RULES
+    assert fresh["receipt"]["notice_issues"] == [] and fresh["receipt"]["covered"] == {STOCK: ["L"]}
 
 
 def test_stuck_stock_does_not_block_next_stock_or_write_late(monkeypatch, tmp_path):
