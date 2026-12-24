@@ -2666,7 +2666,8 @@ class CloseWindowIdentityTest(unittest.TestCase):
              patch_daemon("_resume_pipeline_after_trade") as resume, \
              patch_daemon("load_json_config", return_value={}), \
              patch_daemon("check_and_close_positions") as close, \
-             patch_daemon("_exit_auction_bypass_decision", return_value=False), \
+             patch_daemon("_exit_auction_bypass_decision", return_value=frozenset()), \
+             patch_daemon("_exit_auction_deferred", ("", frozenset())), \
              patch_daemon("_notify") as notify, \
              patch.object(trading_daemon.threading, "Thread", return_value=fake_thread):
             trading_daemon.job_afternoon()
