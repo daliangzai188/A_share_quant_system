@@ -38,7 +38,7 @@ NAMES = {SEALED: u'金三江', SECOND: u'漱玉平民', LCODE: u'百胜智能', 
 # 走势：[(时刻, 昨收的倍数 或 'U'涨停)]，两点之间直线走；成交额：竞价成交额（元）、开盘后每分钟成交额（元）
 SCENES = {
     '1': {
-        'm': [SEALED, SECOND], 'l': None, 'target': {'M': 0.825},
+        'm': [SEALED, SECOND], 'l': None, 'target': {'M': 0.70},   # 单票封顶70%之前的旧版本是82.5%，见 m_alone_target
         'paths': {
             SEALED: ([('0925', 'U'), ('1500', 'U')], 2000000.0, 1000.0),
             SECOND: ([('0925', 1.03), ('0929', 1.03), ('0930', 1.01), ('0943', 1.02), ('0944', 1.08), ('0947', 1.08),
@@ -161,6 +161,12 @@ def m_signals(ns, market, codes):
     return {'strategy_leg': 'M', 'max_trade_days': 10, 'updated_at': '2026-10-14 15:40:00', 'signals': [signal]}
 
 
+def m_alone_target(ns):
+    """只有 M 时的目标仓位：直接读核心包里的单票封顶；没有这个常量的旧版本是82.5%（回归新旧版本都能跑）。"""
+    found = re.search(r'^SINGLE_STOCK_CAP_PCT = ([0-9.]+)', ns['QN_MODULES']['src.portfolio_ace_m'][2], re.M)
+    return float(found.group(1)) if found else 0.825
+
+
 def l_plan(ns, code):
     """和推送转发程序写进注册表 LPlan 的格式一样，由宿主读出、校验、落进内存文件。"""
     plan = {'signal_date': SIGNAL, 'planned_buy_date': DAY, 'strategy_leg': 'L', 'status': 'SIGNAL_READY', 'ts_code': code,
@@ -194,6 +200,8 @@ def main():
         if scene['l']:
             text = l_plan(ns, scene['l'])
             ns['QN_L_PLAN_READER'][0] = lambda: text
+        else:
+            scene['target'] = {'M': m_alone_target(ns)}
 
     def finish(ns, host):
         broker = state['broker']

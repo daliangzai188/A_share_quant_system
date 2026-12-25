@@ -82,9 +82,10 @@ if __name__ == '__main__':
 
 def l_allocation_cases(mod):
     """Check sizing in the compiled source actually executed by QMT."""
+    full = .70 if hasattr(mod, 'SINGLE_STOCK_CAP_PCT') else .825   # 2026-12-25 起单票封顶 70%；更早的版本是 82.5%
     for mode, joint, normal, expected_a in (
             (mod.GATE_FULL, True, .597, .398), (mod.GATE_REDUCED, True, .60, .20),
-            (mod.GATE_FULL, False, .25, .825), (mod.GATE_REDUCED, False, .60, .20)):
+            (mod.GATE_FULL, False, .25, full), (mod.GATE_REDUCED, False, .60, .20)):
         for self_allowed, base in ((False, .25), (True, normal)):
             for pnl, factor in (([-.02], 1.), ([-.03, -.02], .30), ([-.03, -.02, .01], 1.)):
                 mult = mod.loss_streak_multiplier(pnl)
