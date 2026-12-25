@@ -356,15 +356,16 @@ class DailyCheckTests(unittest.TestCase):
         ack = active_acknowledgements(section["acknowledged"], "20261012")
         # 2026-12-03临时复核（L首选920092.BJ漏单，执行问题已修复）登记到年度复核2027-01-02
         self.assertEqual(list(ack), ["factor_health:A", "shadow_3m", "warn2:leg:A", "warn2:leg:M", "warn2:all",
-                                     "m_early:window", "alignment:l_missing:20261203:920092.BJ"])
+                                     "m_early:window", "m_solo_early:window", "alignment:l_missing:20261203:920092.BJ"])
         # 2026-11-11临时复核登记的3个月线到2026-12-11复查日恢复提醒，A腿两项、M和全部策略的登记仍在
         self.assertEqual(list(active_acknowledgements(section["acknowledged"], "20261211")),
                          ["factor_health:A", "warn2:leg:A", "warn2:leg:M", "warn2:all",
-                          "m_early:window", "alignment:l_missing:20261203:920092.BJ"])
+                          "m_early:window", "m_solo_early:window", "alignment:l_missing:20261203:920092.BJ"])
+        # 2026-12-25临时复核：M单独最近10笔（主因中创环保一笔）同样登记到2027-04-03
         # 2026-12-23年度复核（提前做）：仍在触发的A两项和组合内M最近10笔延到2027-04-03季度体检；已经不触发的三项
         # （组合内M旧口径、全部策略、12-03漏单）不延，免得M改看单独回放以后新的警告被旧登记盖住
         self.assertEqual(list(active_acknowledgements(section["acknowledged"], "20270104")),
-                         ["factor_health:A", "warn2:leg:A", "m_early:window"])
+                         ["factor_health:A", "warn2:leg:A", "m_early:window", "m_solo_early:window"])
         self.assertEqual(list(active_acknowledgements(section["acknowledged"], "20270403")), [])
 
     def test_m_window_review_is_specific_and_expires_at_april_checkup(self):
@@ -375,8 +376,18 @@ class DailyCheckTests(unittest.TestCase):
             active = active_acknowledgements(entries, day)
             self.assertIn("m_early:window", active)
             self.assertNotIn("m_early:streak", active)
-            self.assertNotIn("m_solo_early:window", active)
-        self.assertNotIn("m_early:window", active_acknowledgements(entries, "20270403"))
+
+    def test_m_solo_window_review_is_specific_and_expires_at_april_checkup(self):
+        """2026-12-25临时复核只登记“最近10笔”，M单独连亏照常提醒。"""
+        config = json.loads((ROOT / "config" / "config.json").read_text(encoding="utf-8"))
+        entries = config["review_triggers"]["acknowledged"]
+        self.assertEqual([i["reviewed_on"] for i in entries if i["key"] == "m_solo_early:window"], ["2026-12-25"])
+        for day in ("20261228", "20270402"):
+            active = active_acknowledgements(entries, day)
+            self.assertIn("m_solo_early:window", active)
+            self.assertNotIn("m_solo_early:streak", active)
+        for key in ("m_early:window", "m_solo_early:window"):
+            self.assertNotIn(key, active_acknowledgements(entries, "20270403"))
 
 
 class WeeklyReportAcknowledgementTests(unittest.TestCase):
