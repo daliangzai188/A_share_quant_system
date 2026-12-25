@@ -15,7 +15,9 @@ from qmt_native_phase0.qn_candidate_evidence import ReviewSource, inspect_candid
 from qmt_native_phase0.qn_c_risk_evidence import BJ, _token
 from qmt_native_phase0.qn_state_sink import read_committed_snapshot
 from qmt_native_phase0.qn_candidate_backup import recheck
-from qmt_native_phase0.qn_candidate_gate import blocked, held_at_close, publish, read_with_positions, receipt
+from qmt_native_phase0.qn_candidate_gate import (
+    blocked, carry_read, failed, held_at_close, publish, read_with_positions, receipt,
+)
 from qmt_native_phase0.qn_candidate_documents import DocumentBatch
 from qmt_native_phase0.qn_candidate_rules import need_text
 from qmt_native_phase0.qn_disclosures import available, classify
@@ -27,7 +29,7 @@ M_FILE = "reports/strategy_m/m_signals_recent.json"
 L_FILE = "reports/strategy_l/l_signals_recent.json"
 FORMAT = 2
 RETRY = {"CLOSE": 600, "NIGHT": 600, "PREOPEN": 90}
-REVIEW_RULES = 9
+REVIEW_RULES = 10
 WARM_START = "081500"
 WARM_STOP = "082700"
 WARM_SECONDS = 90
@@ -371,7 +373,7 @@ def rescue(folder, stocks, old, picks, signal, buy, clock):
 
 
 def unfinished(report, picks):
-    """整票没有凭据的候选。正文或附件待核但已有凭据的不算，不影响开仓。"""
+    """没有凭据的候选：整票没核成，或立案、处罚等公告没读到原文。其它正文或附件待核、已有凭据的不算。"""
     covered = (report.get("receipt") or {}).get("covered") or {}
     return [code for code in picks if code not in covered]
 
@@ -420,7 +422,9 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
             and old.get("picks") == picks and old.get("missing") == missing)
     attempts = old.get("attempt", 1) if same else 0
     # 整票没核成就没有许可，所以不受次数限制：盘后、夜间每 10 分钟，盘前每 90 秒，盘前一直试到 09:12 截止。
-    left = unfinished(old, picks) if same and attempts >= MAX_TRIES else []
+    # 只差原文没读到的，盘后、夜间仍最多 3 次（扫描件重试也读不出），盘前才一直试。
+    left = [code for code in unfinished(old, picks) if stage == "PREOPEN" or failed(old["stocks"][code], code)
+            ] if same and attempts >= MAX_TRIES else []
     if same and ((attempts >= MAX_TRIES and not left) or not any(v["issues"] for v in old["stocks"].values())
                  or stamp.timestamp() - old["checked"] < RETRY[stage]):
         if stamp.timestamp() - cache.get("retry", 0) >= 60:
@@ -440,6 +444,7 @@ def run(root, base, period, dates, cache, clock=now, read=roster, gather=None, w
         stocks = gather(root, names, signal, buy, stage, prior, clock)
     if left:
         stocks = {code: stocks.get(code) or old["stocks"][code] for code in picks}
+    carry_read(stocks, prior)
     if stage == "PREOPEN":
         rescue(folder, stocks, prior, picks, signal, buy, clock)
     end = clock()
@@ -503,7 +508,9 @@ def alert_unfinished(root, dates, stamp, push):
         stock = report["stocks"].get(left[0]) or {}
         reason = "盘前核验没有完成"
         if done:
-            reason = "已试%d次，%s" % (report.get("attempt", 0), (stock.get("issues") or [reason])[0])
+            lost = ["《%s》没读到原文" % title for title in (stock.get("unread") or {}).values()]
+            why = failed(stock, left[0]) if stock else []
+            reason = "已试%d次，%s" % (report.get("attempt", 0), (why or lost or stock.get("issues") or [reason])[0])
             if stock.get("backup_note"):
                 reason += "；备用来源也没放行，" + stock["backup_note"]
     text = "、".join(names) + "：" + reason + "。"
@@ -546,6 +553,29 @@ def alert_cleared(root, dates, stamp, push):
                        % (name, "、".join(stock["red"]), "》《".join(titles)))
 
 
+def alert_unread(root, dates, stamp, push):
+    """夜间试满仍没读到立案、处罚等公告的原文，当晚提示一次，留出时间核对原件并登记。"""
+    period = window(stamp, dates)
+    if not period or period[2] != "NIGHT":
+        return
+    folder = root / "reports/candidate_risk" / period[0]
+    report, path = load(folder / "latest.json"), folder / "unread_alert.json"
+    if (report.get("signal"), report.get("buy"), report.get("stage")) != period or report.get("attempt", 0) < MAX_TRIES:
+        return
+    state, red = load(path), report["receipt"]["red"]
+    for code, name in _opening(report.get("picks") or {}).items():
+        stock = report["stocks"][code]
+        lost = stock.get("unread") or {}
+        if not lost or code in red:
+            continue
+        # 登记只认买入日之前落款的公告，当天新发的只能等系统读到。
+        fresh = any(e["art"] in lost and e["date"] >= period[1] for e in stock["events"])
+        _push_once(path, state, code, push, "🔎 候选有风险公告没读到原文，明天可能不开仓",
+                   "%s：《%s》的网页和 PDF 都读不出来。盘前会接着试，读到且没有风险照常开仓，一直读不到就不开仓。%s"
+                   % (name, "》《".join(list(lost.values())[:2]),
+                      "" if fresh else "也可以发给 Claude 核对原件，08:30 前登记。"))
+
+
 def tick(root, base, runner, dates, log, clock=now, thread=threading.Thread, push=None):
     """沿用原有轮询，无常驻线程。单轮网络和通知失败不会卡住转发主循环。"""
     previous = runner.get("risk_worker")
@@ -562,7 +592,7 @@ def tick(root, base, runner, dates, log, clock=now, thread=threading.Thread, pus
                 run(root, base, period, dates, runner.setdefault("risk_cache", {}), clock, writer=publish)
             except Exception as exc:
                 log("候选风险核验或凭据写入异常 " + type(exc).__name__)
-        for alert in (alert_unfinished, alert_cleared) if push else ():
+        for alert in (alert_unfinished, alert_cleared, alert_unread) if push else ():
             try:
                 alert(root, dates, clock(), push)
             except Exception as exc:

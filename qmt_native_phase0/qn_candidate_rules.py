@@ -37,6 +37,14 @@ DENIED = re.compile(
     "不构成|无需|不需要|不触及|并无|不属于|不予|是否|没有|澄清|传闻|假设|不导致"
 )
 
+# 立案处罚、重整、退市警示这几类公告只看标题会漏掉红色风险，没读到原文就不能当作没有风险（2026-12-25 用户要求）。
+MUST_READ = frozenset((
+    "立案", "处罚预告", "处罚决定待核", "处罚事项待核", "财报处罚线索待核", "立案性质待核", "主体或事由待核",
+    "立案与结案并列待核", "结案进展待核", "财务或持续经营风险待核", "可能实施警示或退市", "警示进展待核",
+))
+# 评级机构、受托管理人和独立董事的转述，以及上市时的例行承诺，都不是公司出事的公告。
+RELAYED = re.compile("评级|资信|受托管理|独立董事|回购承诺")
+
 
 def clean(value):
     return re.sub(r"\s+|<[^>]{0,160}>", "", unicodedata.normalize("NFKC", value))
@@ -243,6 +251,20 @@ def findings(row, text, buy):
         ):
             result.add(HALT)
     return [reason for reason in EXCLUDE if reason in result]
+
+
+def unread(events):
+    """公司立案、处罚、重整、退市警示的公告里，网页和 PDF 都没读到原文、也没有登记核实的。返回 {编号: 标题}。"""
+    return {
+        e["art"]: e["title"]
+        for e in events
+        if e.get("active")
+        and e["kind"] in MUST_READ
+        and e["actor"] in ("公司", "主体待核")
+        and not (e.get("body_checked") or e.get("verified") or e.get("clearance"))
+        and not RELAYED.search(e["title"])
+        and need_text(e["title"], e["kind"])
+    }
 
 
 def exclusions(info, events):

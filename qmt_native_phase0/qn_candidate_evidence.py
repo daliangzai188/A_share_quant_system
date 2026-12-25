@@ -17,7 +17,7 @@ from qmt_native_phase0.qn_disclosures import (
 from qmt_native_phase0 import qn_candidate_clearance as clearance
 from qmt_native_phase0.qn_candidate_documents import issuer
 from qmt_native_phase0.qn_candidate_pdf import documents, read_pdf
-from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date
+from qmt_native_phase0.qn_candidate_rules import exclusions, findings, need_text, halt_date, unread
 
 from qmt_native_phase0.qn_candidate_finance import (
     MOVE_DATES, MOVE_SESSIONS, RECENT_DAYS, review_financials,
@@ -404,7 +404,7 @@ def summarize(code, signal, buy, observed, info, notices, events, issues, source
     return dict(code=code, signal=signal, buy=buy, red=red, observed_at=observed.isoformat(), data=info,
                 status="资料不足" if issues else "已核对", level=level,
                 grade=LEVELS[level] if level else "资料不足" if issues else "未发现所查线索",
-                reasons=[s for _, s in ordered], issues=sorted(set(issues)), events=events)
+                reasons=[s for _, s in ordered], issues=sorted(set(issues)), events=events, unread=unread(events))
 
 
 def inspect_candidate(source, code, signal, buy, observed, *, index_job=None):

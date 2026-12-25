@@ -139,6 +139,28 @@ def payload(covered, red=None, signal=S, buy=B):
     )
 
 
+@pytest.mark.parametrize("title", [
+    "关于公司收到立案告知书", "关于公司及相关责任人收到行政处罚决定书的公告", "关于收到行政处罚事先(听证)告知书的公告",
+    "重整计划(草案)", "关于申请撤销公司股票退市风险警示的公告", "关于公司股票可能被终止上市的风险提示公告",
+])
+def test_unread_original_gets_no_permission(title):
+    lost = inspect(title)
+    assert list(lost["unread"].values()) == ["示例:" + title]
+    assert gate.blocked(lost, STOCK) and not gate.failed(lost, STOCK)
+    read = inspect(title, "公司收到通知，内容见原文。")
+    assert read["unread"] == {} and not gate.blocked(read, STOCK)
+
+
+@pytest.mark.parametrize("title", [
+    "联合资信评估股份有限公司关于示例股份有限公司被中国证券监督管理委员会立案的公告", "独立董事关于公司股票是否存在被实施其他风险警示的独立意见",
+    "关于公司招股说明书等申请文件如存在虚假记载之回购承诺事项", "关于董事收到行政处罚决定书的公告", "关于子公司收到行政处罚决定书的公告",
+    "关于收到浙江证监局责令改正决定的整改报告", "2024年年度审计报告", "关于股票复牌的公告", "关于收到结案告知书的公告",
+])
+def test_other_unread_titles_only_keep_the_note(title):
+    stock = inspect(title)
+    assert stock["unread"] == {} and not gate.blocked(stock, STOCK)
+
+
 def install(monkeypatch, value):
     monkeypatch.setattr(risk, "_stamp", lambda: value["buy"] + "092000")
     fake = SimpleNamespace(candidate_risk_feed=lambda: risk.encode(value))
@@ -159,7 +181,7 @@ def test_receipt_integrity_no_reuse_or_early_read(monkeypatch, raw):
 
 
 def test_yellow_or_orange_does_not_block_and_m_keeps_rank(monkeypatch):
-    stock = dict(inspect("关于公司收到立案告知书"), legs=["M递补2"])
+    stock = dict(inspect("关于公司收到立案告知书", "公司收到通知，内容见原文。"), legs=["M递补2"])
     assert stock["level"] == 2 and not stock["red"]
     stock["observed_at"] = clock(B + "0834").isoformat()
     val = gate.receipt(report({STOCK: stock}, "PREOPEN", clock(B + "0840")), {})

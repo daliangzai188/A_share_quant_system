@@ -90,10 +90,24 @@ def _carry(red, ledger, alias, stock):
         ledger.setdefault(alias, {}).setdefault(reason, set()).update(_sources(stock, reason))
 
 
+def failed(stock, code):
+    """整次查询失败的原因。"""
+    return [s for s in stock["issues"]
+            if s.startswith(("本轮取证时间不足", "取证异常", "公告未核全", "公告索引待核 " + code))]
+
+
 def blocked(stock, code):
-    """报告的可用性与风险分开。部分资料不全保留提示，整次查询失败则没有本票凭据。"""
-    return any(s.startswith(("本轮取证时间不足", "取证异常", "公告未核全", "公告索引待核 " + code))
-               for s in stock["issues"])
+    """报告的可用性与风险分开。整次查询失败，或立案、处罚、重整、退市警示的原文没读到，都没有本票凭据；其它资料不全只保留提示。"""
+    return bool(failed(stock, code) or stock.get("unread"))
+
+
+def carry_read(stocks, prior):
+    """同一批次前面读到过的原文算读过：当时没有风险就不用再等，有风险的由 receipt 承接，不会丢。"""
+    for code, stock in stocks.items():
+        before = (prior.get("stocks") or {}).get(code) or {}
+        read = {e["art"] for e in stock.get("events", []) if e.get("body_checked")} | set(before.get("read") or ())
+        stock["read"] = sorted(read)
+        stock["unread"] = {k: v for k, v in (stock.get("unread") or {}).items() if k not in read}
 
 
 def receipt(report, old):

@@ -115,6 +115,66 @@ def test_never_ran_or_only_backups(tmp_path):
     assert holiday.sent == []
 
 
+PENALTY = "铭利达:关于收到行政处罚决定书的公告"
+
+
+class Reader(Desk):
+    """有一份处罚公告。readable 给出每一轮能不能读到原文。"""
+    date, facts, readable = "20240105", (), staticmethod(lambda now: False)
+
+    def gather(self, root, picks, signal, buy, stage, prior, clock):
+        self.calls.append((clock().strftime("%H%M%S"), sorted(picks)))
+        read = self.readable(clock())
+        row = event("AN20240104000001", self.date, PENALTY, kind="处罚决定待核", level=2, active=2, code=CODE, case="",
+                    available_at=self.date, verified=False, body_checked=read, facts=list(self.facts) if read else [])
+        info = dict(aliases=[CODE], audit={}, removed="")
+        stock = review.summarize(CODE, signal, buy, clock(), info, [], [row], [] if read else ["公告正文待核 " + row["art"]])
+        return {CODE: dict(stock, **picks[CODE])}
+
+    def night(self, start="2100", end="2230"):
+        self.now = dt.datetime.strptime(S + start, "%Y%m%d%H%M").replace(tzinfo=review.BJ)
+        while self.now.strftime("%H%M") < end:
+            review.run(self.root, self.root, review.window(self.now, DAYS), DAYS, self.cache, clock=lambda: self.now,
+                       read=lambda *a: (self.picks, []), gather=self.gather, writer=self.receipts.append)
+            review.alert_unread(self.root, DAYS, self.now, self.push)
+            self.now += dt.timedelta(seconds=60)
+
+
+def test_unread_penalty_warns_at_night_and_is_not_bought(tmp_path):
+    desk = Reader(tmp_path)
+    desk.night()
+    assert len(desk.calls) == review.MAX_TRIES  # 扫描件反复读也读不出，夜间不空转
+    assert len(desk.sent) == 1 and PENALTY in desk.sent[0][2] and "08:30 前登记" in desk.sent[0][2]
+    desk.sent.clear()
+    desk.play("0832", "0935")
+    assert desk.verdict() == PENDING and "091000" <= desk.calls[-1][0] < "091200"
+    assert [when for when, *_ in desk.sent] == ["0900", "0912"]
+    assert all("《%s》没读到原文" % PENALTY in body for _, _, body, _ in desk.sent)
+
+
+def test_unread_penalty_is_released_once_read(tmp_path):
+    desk = Reader(tmp_path)
+    desk.readable = lambda now: now.strftime("%H%M") >= "0850"
+    desk.play("0832", "0930")
+    assert desk.verdict() == "" and desk.sent == [] and desk.calls[-1][0] < "085300"
+
+
+@pytest.mark.parametrize("facts,verdict", [((), ""), (("公司财务造假或财报重大虚假记载",), "公司财务造假或财报重大虚假记载")])
+def test_original_read_at_night_still_counts_in_the_morning(tmp_path, facts, verdict):
+    desk = Reader(tmp_path)
+    desk.facts, desk.readable = facts, lambda now: now.strftime("%Y%m%d") == S
+    desk.night()
+    desk.play("0832", "0930")
+    assert desk.sent == [] and (desk.verdict() == "" if not verdict else verdict in desk.verdict())
+
+
+def test_same_day_notice_does_not_offer_registration(tmp_path):
+    desk = Reader(tmp_path)
+    desk.date = B
+    desk.night()
+    assert len(desk.sent) == 1 and "登记" not in desk.sent[0][2]
+
+
 def event(art, date, title, **more):
     return dict(dict(art=art, date=date, title=title, actor="公司", kind="", active=1, red=[]), **more)
 
